@@ -1,0 +1,15 @@
+.venv/
+.runtime/
+.copilot-tracking/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+*.pdf
+*.xml
+*.dmg
+*.exe
+*.jar
+*.sqlite*
+!examples/*.json

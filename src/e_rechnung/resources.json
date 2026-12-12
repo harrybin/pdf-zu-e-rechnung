@@ -1,0 +1,57 @@
+{
+  "profile": "ZUGFeRD 2.5.2 / Factur-X 1.09.2 EN 16931 (Pilot)",
+  "cen": "CEN CII D16B 1.3.17",
+  "sources": {
+    "xsd": {
+      "url": "https://raw.githubusercontent.com/dealerweb/einvoice/4964ba647e19b6c3aa5cddef9ca79812f3fa0421/resources/ferd/schema/EN16931/",
+      "version": "1.09.2",
+      "license": "Apache-2.0"
+    },
+    "profile": {
+      "url": "https://raw.githubusercontent.com/StackForge-EU/factur-x/5a1a0029bc85ed8efab2b711422b5a19899893e2/schema/en16931/_XSLT_EN16931/",
+      "version": "1.09.2",
+      "license": "Apache-2.0"
+    },
+    "cen": {
+      "url": "https://github.com/ConnectingEurope/eInvoicing-EN16931/releases/download/validation-1.3.17/en16931-cii-1.3.17.zip",
+      "archive_sha256": "e5f3235824b6b38454b1d54cf3f14e01efb5b33971fbefc4e64997d0ef619e89",
+      "version": "1.3.17",
+      "license": "EUPL-1.2"
+    }
+  },
+  "tools": {
+    "veraPDF": {
+      "version": "1.30.4",
+      "license": "GPL-3.0-or-later OR MPL-2.0",
+      "url": "https://software.verapdf.org/releases/1.30/verapdf-greenfield-1.30.4-installer.zip",
+      "archive_sha256": "04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23",
+      "local_path": "verapdf/bin/cli-1.30.4.jar",
+      "sha256": "61f833f6766ca277784fe70b2048161b2ca65ee0de2f3ba092b822ba883c63ac"
+    },
+    "Ghostscript Windows AMD64": {
+      "version": "10.08.1",
+      "license": "AGPL-3.0-or-later OR commercial",
+      "url": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10081/gs10081w64.exe",
+      "archive_sha256": "e661bfbbbbbd3935a5b6f26dd5e5856e3b1434288178a1132be1cdd5fc28adb8",
+      "local_path": "ghostscript/bin/gswin64c.exe",
+      "sha256": "88daecc0b6477cf9695c80d2247854a18d8852032ac78b4c9038b45968c76d5f",
+      "dll_sha256": "5e9c29df83628ed199a8fd9d69baeb89eed8cc793c6d0eababb89b8b2dfd1e52"
+    },
+    "Ghostscript sRGB ICC": {
+      "version": "Ghostscript 10.08.1 distribution",
+      "license": "Separate vendor profile terms; not redistributed",
+      "source": "Ghostscript Windows AMD64 archive",
+      "local_path": "ghostscript/iccprofiles/srgb.icc",
+      "sha256": "eddaf344b5edea13269e0d20055f335610e5e0b6e33e6e536f2701bc18c5f7d5"
+    }
+  },
+  "assets": {
+    "schema": ["xsd", "profile/Factur-X_1.09.2_EN16931.xsd", "cb98b34e59398fcd8d48f29963a3fd6f4c49af9a8307569f4a1ced634f1aa885"],
+    "qualified": ["xsd", "profile/Factur-X_1.09.2_EN16931_urn_un_unece_uncefact_data_standard_QualifiedDataType_100.xsd", "4bd1753b1f078ecc50468ec90e505a63a72c6c1f2449a893f37c72a2e933fe04"],
+    "reusable": ["xsd", "profile/Factur-X_1.09.2_EN16931_urn_un_unece_uncefact_data_standard_ReusableAggregateBusinessInformationEntity_100.xsd", "d6bf8e38c3d5595c670655ccb7ee89655ae244943aaf09a31758160caabc7894"],
+    "unqualified": ["xsd", "profile/Factur-X_1.09.2_EN16931_urn_un_unece_uncefact_data_standard_UnqualifiedDataType_100.xsd", "60ee4d11da40c7ec42a4da1fb77b5d7bbffcdce42afd863fcd9da9334765315c"],
+    "profile": ["profile", "profile/FACTUR-X_EN16931.xslt", "f63f8d50fc3dacd154eda1a7a926277d3a2d175d0d9b5f7ff12fcb5ed7ba9aae"],
+    "codedb": ["profile", "profile/FACTUR-X_EN16931_codedb.xml", "dd3856984b69e25d5ba6312ec7c8f68e4458064a5998bebcfe8ae66de1a21cad"],
+    "cen": ["cen", "cen/xslt/EN16931-CII-validation.xslt", "0757f07909938b1b297b8356ab7b66406c89f1b342325385d6a2def998c817f0"]
+  }
+}

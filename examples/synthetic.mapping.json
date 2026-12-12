@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "selector": {
+    "issuer": {"page": 1, "box": [0.05, 0.02, 0.45, 0.08], "text": "Musterwerk GmbH", "tolerance": 0.01},
+    "anchors": [{"page": 1, "box": [0.05, 0.08, 0.50, 0.11], "text": "Invoice Number", "tolerance": 0.006}]
+  },
+  "fields": {
+    "BT-1": {"page": 1, "box": [0.05, 0.08, 0.50, 0.11], "anchor": "Invoice Number", "parser": "text"},
+    "BT-2": {"page": 1, "box": [0.05, 0.11, 0.50, 0.14], "anchor": "Invoice Date", "parser": "date"},
+    "BT-5": {"page": 1, "box": [0.05, 0.14, 0.50, 0.17], "anchor": "Currency", "parser": "currency"}
+  },
+  "lines": [
+    {
+      "page_start": 1,
+      "page_end": 1,
+      "box": [0.05, 0.22, 0.95, 0.35],
+      "header": "Beschreibung",
+      "columns": {
+        "BT-126": {"x": [0.05, 0.13], "parser": "text", "anchor": "Nr"},
+        "BT-153": {"x": [0.13, 0.38], "parser": "text", "anchor": "Beschreibung"},
+        "BT-129": {"x": [0.38, 0.47], "parser": "number", "anchor": "Menge"},
+        "BT-130": {"x": [0.47, 0.57], "parser": "code", "anchor": "Einheit"},
+        "BT-146": {"x": [0.57, 0.66], "parser": "number", "anchor": "Preis"},
+        "BT-131": {"x": [0.66, 0.77], "parser": "number", "anchor": "Netto"},
+        "BT-152": {"x": [0.77, 0.86], "parser": "number", "anchor": "Satz"},
+        "BT-151": {"x": [0.86, 0.95], "parser": "code", "anchor": "Kat"}
+      }
+    }
+  ]
+}

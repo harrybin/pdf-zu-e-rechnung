@@ -1,0 +1,18 @@
+# Third-party components
+
+The application source license does not apply to third-party packages, validator rules, Java, external tools or ICC profiles. No third-party PDF tool, ICC profile or standards publication is distributed in this source application. Keep the vendors' license and attribution files with any separately acquired distribution.
+
+| Component | Purpose | License / source |
+|---|---|---|
+| pdfplumber / pdfminer.six | PDF words and positions | MIT; [pdfplumber](https://github.com/jsvine/pdfplumber) |
+| factur-x | CII serialization, XMP and hybrid attachment | BSD-3-Clause; [Akretion](https://github.com/akretion/factur-x) |
+| lxml | XML parsing and XSD | BSD-3-Clause (native libraries retain their own licenses); [lxml](https://github.com/lxml/lxml) |
+| SaxonC-HE | Local Schematron XSLT execution | MPL-2.0 for Saxon-HE; [Saxonica](https://www.saxonica.com/saxon-c/index.xml) |
+| pypdf / pypdfium2 / Pillow | PDF object checks and rendering | BSD-3-Clause / Apache-2.0 or BSD-3-Clause for the binding (PDFium and dependencies have separate notices) / HPND; inspect installed wheel notices |
+| jsonschema, iso4217, python-stdnum | Mapping structure and codes | MIT, Public Domain (per wheel metadata), LGPL respectively; pinned in `uv.lock` |
+| FeRD / FNFE-MPE technical files | Profile XSD, XSLT and CodeDB | [FeRD rights and Apache-2.0 technical artifacts](https://www.ferd-net.de/en/ueber-uns/ressourcen-1/veroeffentlichungen/disclaimer-and-rights-of-use-zugferd); no specification prose included |
+| CEN/TC 434 CII validation 1.3.17 | Independent XML checks | [EUPL-1.2 release](https://github.com/ConnectingEurope/eInvoicing-EN16931/releases/tag/validation-1.3.17) |
+| veraPDF CLI, Java | Standalone PDF/A verification | [veraPDF license](https://verapdf.org/license/); Java license per separately installed runtime |
+| Ghostscript and sRGB profile | Standalone PDF/A conversion | [Artifex AGPL or commercial licensing](https://www.ghostscript.com/licensing/); ICC separately supplied under applicable profile terms |
+
+[Resource manifest](src/e_rechnung/resources.json): exact Windows tool archive / observed file hashes, XML input rules, provenance and local paths. `uv.lock` enumerates direct and transitive Python dependencies and their distribution hashes. License compatibility and notices must be resolved separately before redistribution.

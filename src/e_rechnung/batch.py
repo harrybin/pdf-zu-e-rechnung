@@ -1,0 +1,122 @@
+"""Batch state and local approval lifecycle, independent of Tk."""
+
+import logging
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from threading import Event
+
+from .extract import FieldReview, Review, Row, geometry, proposals
+from .invoice import Draft, InvoiceError, Origin, Status, Value, reconcile
+from .mappings import Mapping
+from .pdf import PdfSource
+
+MAX_BATCH = 50
+logger = logging.getLogger(__name__)
+
+
+class Canceled(InvoiceError):
+    """A cooperative cancellation requested by the user."""
+
+
+def check_canceled(cancel: Event) -> None:
+    """Abort at the next safe boundary without treating cancellation as failure."""
+    if cancel.is_set():
+        raise Canceled("Abgebrochen.")
+
+
+class State(StrEnum):
+    """Internal state displayed independently for each document."""
+
+    PENDING = "wartet"
+    REVIEW = "prüfbedürftig"
+    APPROVABLE = "freigabefähig"
+    EXPORTED = "exportiert"
+    FAILED = "fehlgeschlagen"
+    CANCELED = "abgebrochen"
+
+
+@dataclass
+class Document:
+    """One local PDF and its in-memory review state."""
+
+    path: Path
+    state: State = State.PENDING
+    source: PdfSource | None = None
+    rows: tuple[Row, ...] = ()
+    review: Review | None = None
+    draft: Draft = field(default_factory=lambda: Draft({}, ()))
+    imported: Mapping | None = None
+    message: str = ""
+    pdfa: str = "ungeprüft"
+    fidelity: str = "ungeprüft"
+    xml: str = "ungeprüft"
+    ignored: set[str] = field(default_factory=set)
+
+    def apply_review(self, review: Review) -> None:
+        """Seed a clean draft only from unambiguous already learned values."""
+        self.review = review
+        self.draft = Draft(_confirmed(review.header), tuple(_confirmed(line) for line in review.lines))
+        self.ignored.clear()
+        self.refresh_readiness()
+
+    def refresh_readiness(self) -> None:
+        """Flag remaining candidate decisions even for otherwise optional header fields."""
+        try:
+            reconcile(self.draft)
+            if self.review is not None:
+                unresolved = [
+                    key for key, field in self.review.header.items()
+                    if field.candidates and key not in self.draft.header and key not in self.ignored
+                ]
+                if unresolved:
+                    raise InvoiceError(f"Vorschlag für {unresolved[0]} bestätigen oder ausdrücklich auslassen.")
+        except InvoiceError as exc:
+            self.state, self.message = State.REVIEW, str(exc)
+        else:
+            self.state, self.message = State.APPROVABLE, "Fachdaten vollständig; Normprüfung folgt beim Export."
+
+
+def _confirmed(fields: dict[str, FieldReview]) -> dict[str, Value]:
+    return {
+        key: Value(field.candidates[0].text, field.candidates[0].source, Status.CONFIRMED)
+        for key, field in fields.items() if field.state == Status.CONFIRMED
+    }
+
+
+def queue_documents(paths: Iterable[Path]) -> list[Document]:
+    """Enforce the complete batch limit before any file access."""
+    selected = list(paths)
+    if not 1 <= len(selected) <= MAX_BATCH:
+        raise InvoiceError(f"1 bis {MAX_BATCH} PDFs wählen; keine Datei wurde übernommen.")
+    if len({str(path).casefold() for path in selected}) != len(selected):
+        raise InvoiceError("Auswahl enthält doppelte Dateinamen; keine Datei übernommen.")
+    return [Document(path) for path in selected]
+
+
+def inspect_batch(
+    documents: list[Document], learned: list[Mapping], cancel: Event,
+    notify: Callable[[int, Document], None],
+) -> None:
+    """Read each document independently and report progress, even after a bad PDF."""
+    for index, document in enumerate(documents):
+        if cancel.is_set():
+            document.state = State.CANCELED
+        else:
+            try:
+                document.source, raw = PdfSource.open(document.path)
+                document.rows = geometry(raw)
+                document.apply_review(proposals(document.rows, learned))
+            except InvoiceError as exc:
+                document.state, document.message = State.FAILED, str(exc)
+            except Exception as exc:
+                logger.error("document_error stage=inspection type=%s", type(exc).__name__)
+                document.state, document.message = State.FAILED, "Dokument konnte nicht gelesen werden."
+        notify(index, document)
+
+
+def chosen(text: str, review: FieldReview) -> Value:
+    """Attach a precise PDF source only when the chosen value has one evidence location."""
+    origins = {candidate.source for candidate in review.candidates if candidate.text == text}
+    return Value(text, origins.pop() if len(origins) == 1 else Origin("manual"), Status.CONFIRMED)

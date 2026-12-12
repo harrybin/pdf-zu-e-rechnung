@@ -1,0 +1,676 @@
+"""Tk desktop for local per-invoice confirmation and approved batch export."""
+
+import logging
+import os
+import tkinter as tk
+from collections.abc import Callable
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import ImageTk
+
+from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
+from .cii import XmlValidator, manifest
+from .extract import FieldReview, learn, proposals
+from .invoice import HEADER, LINE, Draft, InvoiceError, Status, canonical
+from .mappings import RuleStore, import_mapping
+from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, recover_work
+
+logger = logging.getLogger(__name__)
+EMPTY = FieldReview(Status.MISSING)
+
+
+class Desktop:
+    """Keep Tk on its owning thread; exchange only permission and progress with workers."""
+
+    def __init__(self, root: tk.Tk, app_data: Path, runtime: Path):
+        self.root = root
+        self.runtime = runtime
+        self.work = app_data / "work"
+        self.work.mkdir(mode=0o700, exist_ok=True)
+        if self.work.is_symlink() or self.work.resolve() != self.work:
+            raise InvoiceError("Der PDF-Arbeitsordner darf nicht umgeleitet sein.")
+        recovered = recover_work(self.work)
+        self.store = RuleStore(app_data / "mappings.sqlite")
+        self.validator = XmlValidator(runtime)
+        self.documents: list[Document] = []
+        self.jobs: Queue[Callable[[], None]] = Queue()
+        self.cancel = Event()
+        self.worker: Thread | None = None
+        self.active_index = 0
+        self.busy_status = tk.StringVar(value="Keine PDFs gewählt.")
+        self.info = tk.StringVar()
+        self.editor_label = tk.StringVar()
+        self.value = tk.StringVar()
+        self.commands: list[ttk.Button] = []
+        self._layout()
+        if recovered:
+            self.busy_status.set(f"{recovered} verwaiste(r) Arbeitsordner mit unbekannten Dateien "
+                                 f"in {self.work} bitte manuell prüfen.")
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.after(70, self._drain)
+
+    def _layout(self) -> None:
+        self.root.title("PDF zu E-Rechnung – lokaler EN-16931-Pilot")
+        self.root.geometry("1220x780")
+        bar = ttk.Frame(self.root, padding=8)
+        bar.pack(fill=tk.X)
+        for label, fn in (
+            ("PDFs wählen…", self.open_batch), ("PDF-Text", self.show_text),
+            ("Mapping importieren…", self.load_mapping), ("Zuordnung merken…", self.remember),
+            ("Regeln…", self.manage), ("Als CII-XML…", lambda: self.start_export(True)),
+            ("Als Hybrid-PDF…", lambda: self.start_export(False)),
+        ):
+            button = ttk.Button(bar, text=label, command=lambda action=fn: self._action(action))
+            button.pack(side=tk.LEFT, padx=2)
+            self.commands.append(button)
+        ttk.Button(bar, text="Abbrechen", command=self.cancel.set).pack(side=tk.RIGHT, padx=2)
+        ttk.Label(self.root, textvariable=self.busy_status, padding=(8, 2)).pack(fill=tk.X)
+        ttk.Label(self.root, text=manifest()["profile"], padding=(8, 2)).pack(fill=tk.X)
+        listing = ttk.Frame(self.root, padding=6)
+        listing.pack(fill=tk.X)
+        self.batch = self._tree(listing, (
+            ("file", "PDF", 290), ("state", "Status", 125), ("xml", "CII", 110),
+            ("pdfa", "PDF/A-3b", 100), ("fidelity", "Inhaltstreue", 120), ("msg", "Hinweis", 350),
+        ), 5)
+        self.batch.bind("<<TreeviewSelect>>", lambda _: self._show_document())
+        ttk.Label(self.root, textvariable=self.info, wraplength=1170, padding=(8, 5)).pack(fill=tk.X)
+        fields = ttk.Frame(self.root, padding=(8, 0))
+        fields.pack(fill=tk.BOTH, expand=True)
+        self.fields = self._tree(fields, (
+            ("field", "Feld / Position", 350), ("state", "Prüfstatus", 110),
+            ("text", "Aktueller Wert / Vorschlag", 330), ("source", "Herkunft / Seite", 300),
+        ), 14)
+        self.fields.bind("<<TreeviewSelect>>", lambda _: self._show_field())
+        ttk.Label(self.root, textvariable=self.editor_label, wraplength=1180,
+                  padding=(8, 4)).pack(fill=tk.X)
+        editor = ttk.Frame(self.root, padding=8)
+        editor.pack(fill=tk.X)
+        self.entry = ttk.Combobox(editor, textvariable=self.value, width=48)
+        self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        for label, fn in (
+            ("Wert bestätigen", self.confirm_field), ("Wert auslassen", self.clear_field),
+            ("Eindeutige Vorschläge bestätigen…", self.confirm_unique),
+            ("Position hinzufügen", self.add_line), ("Position entfernen…", self.remove_line),
+        ):
+            button = ttk.Button(editor, text=label, command=lambda action=fn: self._action(action))
+            button.pack(side=tk.LEFT, padx=2)
+            self.commands.append(button)
+
+    @staticmethod
+    def _tree(parent: ttk.Frame, columns: tuple, height: int) -> ttk.Treeview:
+        tree = ttk.Treeview(parent, columns=[key for key, _, _ in columns], show="headings",
+                            selectmode="browse", height=height)
+        scroll = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        for key, label, width in columns:
+            tree.heading(key, text=label)
+            tree.column(key, width=width)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        return tree
+
+    def _action(self, action: Callable[[], None]) -> None:
+        try:
+            action()
+        except InvoiceError as exc:
+            messagebox.showwarning("Lokale Prüfung", str(exc), parent=self.root)
+        except OSError:
+            messagebox.showerror("Lokaler Zugriff", "Datei oder Ordner nicht zugänglich.", parent=self.root)
+
+    def _drain(self) -> None:
+        try:
+            while True:
+                try:
+                    action = self.jobs.get_nowait()
+                except Empty:
+                    break
+                try:
+                    action()
+                except Exception as exc:  # A failing UI callback must not stop the event pump.
+                    logger.error("document_error stage=ui type=%s", type(exc).__name__)
+        finally:
+            self.root.after(70, self._drain)
+
+    def _close(self) -> None:
+        if self.worker is not None:
+            self.cancel.set()
+            self.busy_status.set("Breche an nächster sicherer Stelle ab…")
+            return
+        self.root.destroy()
+
+    def _run(self, task: Callable[[], None]) -> None:
+        self.cancel.clear()
+        for button in self.commands:
+            button.state(["disabled"])
+
+        def guarded() -> None:
+            try:
+                task()
+            except Exception as exc:
+                logger.error("document_error stage=worker type=%s", type(exc).__name__)
+                self.jobs.put(lambda: messagebox.showerror(
+                    "Lokale Verarbeitung", "Vorgang fehlgeschlagen; Ergebnisse pro Datei prüfen.",
+                    parent=self.root,
+                ))
+            finally:
+                self.jobs.put(self._finished)
+
+        self.worker = Thread(target=guarded, daemon=False)
+        self.worker.start()
+
+    def _finished(self) -> None:
+        self.worker = None
+        for button in self.commands:
+            button.state(["!disabled"])
+        self.busy_status.set("Abgebrochen." if self.cancel.is_set() else "Bereit.")
+        self._show_document()
+
+    def open_batch(self) -> None:
+        """Select a complete batch, then extract in one background worker."""
+        selected = filedialog.askopenfilenames(filetypes=[("PDF", "*.pdf")], parent=self.root)
+        if selected:
+            self.load_paths(tuple(Path(path) for path in selected))
+
+    def load_paths(self, paths: tuple[Path, ...]) -> None:
+        """Start the same inspection path for a concrete file selection."""
+        if self.worker is not None:
+            raise InvoiceError("Ein Stapel läuft bereits.")
+        documents = queue_documents(paths)
+        learned = [mapping for _, mapping in self.store.list()]
+        self.documents = documents
+        self.batch.delete(*self.batch.get_children())
+        for index, document in enumerate(documents):
+            self.batch.insert("", tk.END, iid=str(index), values=(document.path.name, document.state))
+        self.batch.selection_set("0")
+        self._run(lambda: inspect_batch(
+            documents, learned, self.cancel,
+            lambda index, _doc: self.jobs.put(lambda i=index: self._update_row(i, "Einlesen")),
+        ))
+
+    def _update_row(self, index: int, step: str = "") -> None:
+        document = self.documents[index]
+        self.batch.item(str(index), values=(document.path.name, document.state, document.xml,
+                                           document.pdfa, document.fidelity, document.message))
+        if step:
+            self.busy_status.set(f"{step}: Datei {index + 1} von {len(self.documents)}")
+        if self.batch.selection() == (str(index),):
+            self._show_document()
+
+    def _document(self) -> Document:
+        selected = self.batch.selection()
+        if not selected or (document := self.documents[int(selected[0])]).review is None:
+            raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
+        return document
+
+    def _show_document(self, selected: str | None = None) -> None:
+        self.fields.delete(*self.fields.get_children())
+        self.entry["values"] = ()
+        self.value.set("")
+        self.editor_label.set("")
+        selection = self.batch.selection()
+        if not selection:
+            self.info.set("")
+            return
+        doc = self.documents[int(selection[0])]
+        if doc.review is None:
+            self.info.set(doc.message or "Extraktion läuft…")
+            return
+        self.info.set(" · ".join((doc.message, *doc.review.notes)).strip(" ·"))
+        for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+            for key, spec in (HEADER if index == -1 else LINE).items():
+                field = self._field(doc, index, key)
+                confirmed = values.get(key)
+                candidate = field.candidates[0] if field.candidates else None
+                origin = confirmed.source if confirmed else candidate.source if candidate else None
+                location = f"{origin.kind}, S. {origin.page}" if origin and origin.page else (
+                    "manuell" if confirmed else ""
+                )
+                name = f"{key} {spec.label}" if index == -1 else f"Pos. {index + 1}: {key} {spec.label}"
+                self.fields.insert("", tk.END, iid=f"{index}:{key}", values=(
+                    name, ("automatisch (gelernt)" if confirmed.source.kind == "learned" else "bestätigt")
+                    if confirmed else "ausgelassen" if (
+                        index < 0 and key in doc.ignored
+                    ) else {
+                        Status.MISSING: "fehlt" if spec.required else "optional",
+                        Status.AMBIGUOUS: "mehrdeutig", Status.SUGGESTED: "Vorschlag",
+                        Status.CONFIRMED: "Vorschlag",
+                    }[field.state], confirmed.text if confirmed else candidate.text if candidate else "",
+                    location,
+                ))
+        if selected is not None and self.fields.exists(selected):
+            self.fields.selection_set(selected)
+            self.fields.see(selected)
+
+    @staticmethod
+    def _field(doc: Document, index: int, key: str) -> FieldReview:
+        if doc.review is None:
+            return EMPTY
+        if index < 0:
+            return doc.review.header.get(key, EMPTY)
+        return doc.review.lines[index].get(key, EMPTY) if index < len(doc.review.lines) else EMPTY
+
+    def _selected_field(self) -> tuple[Document, int, str]:
+        doc = self._document()
+        selected = self.fields.selection()
+        if not selected:
+            raise InvoiceError("Zuerst ein Feld auswählen.")
+        index, key = selected[0].split(":")
+        return doc, int(index), key
+
+    def _show_field(self) -> None:
+        if not self.fields.selection():
+            return
+        doc, index, key = self._selected_field()
+        values = doc.draft.header if index < 0 else doc.draft.lines[index]
+        field = self._field(doc, index, key)
+        self.entry["values"] = tuple(candidate.text for candidate in field.candidates)
+        self.value.set(values[key].text if key in values else (
+            field.candidates[0].text if field.state == Status.SUGGESTED else ""
+        ))
+        sources = []
+        for candidate in field.candidates[:4]:
+            box = ", ".join(f"{coordinate:.3f}" for coordinate in candidate.source.box or ())
+            sources.append(f"{candidate.text} / S. {candidate.source.page} [{box}] / {candidate.score}: {candidate.reason}")
+        self.editor_label.set(" | ".join(sources) if sources else
+                              "Manuell prüfen. Datum JJJJ-MM-TT, Zahlen ohne Gruppierung mit Dezimalpunkt.")
+
+    def _draft_changed(self, doc: Document, selected: str | None = None) -> None:
+        doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"
+        doc.refresh_readiness()
+        self._update_row(int(self.batch.selection()[0]))
+        if selected and self.fields.exists(selected):
+            self.fields.selection_set(selected)
+            self.fields.see(selected)
+
+    def confirm_field(self) -> None:
+        """Confirm the selected value, retaining unique evidence where applicable."""
+        doc, index, key = self._selected_field()
+        try:
+            value = canonical(self.value.get(), (HEADER if index < 0 else LINE)[key].parser)
+        except ValueError as exc:
+            raise InvoiceError(f"{key}: Eingabeformat prüfen.") from exc
+        values = doc.draft.header if index < 0 else doc.draft.lines[index]
+        values[key] = chosen(value, self._field(doc, index, key))
+        if index < 0:
+            doc.ignored.discard(key)
+        self._draft_changed(doc, f"{index}:{key}")
+
+    def clear_field(self) -> None:
+        """Clear a field without confirming or learning the displayed proposal."""
+        doc, index, key = self._selected_field()
+        (doc.draft.header if index < 0 else doc.draft.lines[index]).pop(key, None)
+        if index < 0:
+            doc.ignored.add(key)
+        self._draft_changed(doc, f"{index}:{key}")
+
+    def confirm_unique(self) -> None:
+        """Confirm shown single candidates for the selected invoice, never ambiguities."""
+        doc = self._document()
+        updates = []
+        for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+            for key in HEADER if index < 0 else LINE:
+                field = self._field(doc, index, key)
+                if key not in values and field.state == Status.SUGGESTED and not (
+                    index < 0 and key in doc.ignored
+                ):
+                    updates.append((values, key, chosen(field.candidates[0].text, field)))
+        shown = "\n".join(f"• {key}: {value.text[:60]}" for _, key, value in updates[:15])
+        more = f"\n… und {len(updates) - 15} weitere" if len(updates) > 15 else ""
+        if updates and messagebox.askyesno("Vorschläge geprüft?",
+                f"{len(updates)} sichtbare eindeutige Vorschläge für dieses PDF bestätigen?\n\n{shown}{more}",
+                parent=self.root):
+            for values, key, value in updates:
+                values[key] = value
+            self._draft_changed(doc)
+
+    def add_line(self) -> None:
+        """Add one unconfirmed position for a row not segmented automatically."""
+        doc = self._document()
+        if len(doc.draft.lines) >= 500:
+            raise InvoiceError("Höchstens 500 Positionen im Pilot.")
+        doc.draft = Draft(doc.draft.header, (*doc.draft.lines, {}))
+        self._draft_changed(doc, f"{len(doc.draft.lines) - 1}:BT-126")
+
+    def remove_line(self) -> None:
+        """Explicitly remove a position and its aligned proposal, if present."""
+        doc, index, _ = self._selected_field()
+        if index < 0:
+            raise InvoiceError("Feld in der zu entfernenden Position auswählen.")
+        if messagebox.askyesno("Position entfernen", f"Position {index + 1} entfernen?",
+                               parent=self.root):
+            doc.draft = Draft(doc.draft.header, doc.draft.lines[:index] + doc.draft.lines[index + 1:])
+            if doc.review is not None and index < len(doc.review.lines):
+                old = doc.review
+                doc.review = type(old)(old.header, old.lines[:index] + old.lines[index + 1:], old.notes)
+            self._draft_changed(doc)
+
+    def show_text(self) -> None:
+        """Display extracted original text locally, with original page boundaries."""
+        doc = self._document()
+        window = tk.Toplevel(self.root)
+        window.title("PDF-Text (lokal)")
+        text = tk.Text(window, wrap=tk.WORD, width=105, height=28)
+        text.pack(fill=tk.BOTH, expand=True)
+        for row in doc.rows:
+            text.insert(tk.END, f"S. {row.page}: {row.text}\n")
+        text.configure(state=tk.DISABLED)
+
+    def load_mapping(self) -> None:
+        """Bind an imported mapping preview only to the selected document."""
+        doc = self._document()
+        path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")], parent=self.root)
+        if not path:
+            return
+        mapping = import_mapping(Path(path))
+        if any(doc.draft.header) or any(doc.draft.lines):
+            if not messagebox.askyesno("Vorschau ersetzt Angaben",
+                                      "Neue Vorschau laden und die bisherigen Eingaben verwerfen?",
+                                      parent=self.root):
+                return
+        learned = [rule for _, rule in self.store.list()]
+        review = proposals(doc.rows, learned, mapping)
+        doc.imported = mapping
+        doc.apply_review(review)
+        self._draft_changed(doc)
+
+    def remember(self, replace: str | None = None) -> None:
+        """Persist only layout rules after separate explicit consent."""
+        doc = self._document()
+        if doc.review is None:
+            return
+        mapping = learn(doc.rows, doc.review, doc.draft, doc.imported)
+        action = "Gewählte Regel durch das aktuelle Layout ersetzen?" if replace else (
+            "Bestätigte Layoutregeln und den Ausstelleranker lokal speichern?"
+        )
+        if messagebox.askyesno("Zuordnung lokal merken", action + " "
+                              "Rechnungsnummern, Beträge und Entwürfe werden nicht gespeichert.",
+                              parent=self.root):
+            self.store.remember(mapping, replace=replace)
+            self.busy_status.set("Layoutregel lokal gemerkt.")
+
+    def manage(self) -> None:
+        """List and remove independently identified learned rules."""
+        rules = self.store.list()
+        window = tk.Toplevel(self.root)
+        window.title("Gespeicherte Regeln")
+        for key, mapping in rules:
+            ttk.Label(window, text=f"{mapping['selector']['issuer']['text']} · {key[:12]}").pack(anchor=tk.W)
+
+            def remove(rule_id=key) -> None:
+                if messagebox.askyesno("Regel entfernen", f"Zuordnung {rule_id[:12]} löschen?",
+                                       parent=window):
+                    self._action(lambda: self.store.remove(rule_id))
+                    window.destroy()
+
+            ttk.Button(window, text="Entfernen…", command=remove).pack(anchor=tk.W)
+
+            def replace(rule_id=key) -> None:
+                self._action(lambda: self.remember(rule_id))
+                window.destroy()
+
+            ttk.Button(window, text="Durch aktuelles Layout ersetzen…", command=replace).pack(anchor=tk.W)
+        if not rules:
+            ttk.Label(window, text="Keine bestätigten Layoutregeln gespeichert.").pack(padx=10, pady=10)
+
+    def start_export(self, xml_only: bool) -> None:
+        """Confirm each eligible document individually and choose a local destination."""
+        for doc in self.documents:
+            if doc.state in {State.FAILED, State.CANCELED} and doc.review is not None:
+                previous = doc.message
+                doc.refresh_readiness()
+                if doc.state == State.APPROVABLE:
+                    doc.message = f"Erneuter Versuch; zuvor: {previous}"
+        ready = [(index, doc) for index, doc in enumerate(self.documents) if doc.state == State.APPROVABLE]
+        if not ready:
+            raise InvoiceError("Keine freigabefähigen Belege; fehlende Angaben und Positionen prüfen.")
+        tools = None if xml_only else PdfTools.discover(self.runtime)
+        mode = "CII-XML (kein ZUGFeRD, keine XRechnung)" if xml_only else "Hybrid-PDF"
+        chosen_documents = self._approve_batch(ready, mode)
+        if not chosen_documents:
+            return
+        result = filedialog.askdirectory(parent=self.root)
+        if not result:
+            return
+        destination = local_directory(Path(result))
+        self._run(lambda: self._export_all(chosen_documents, destination, tools, xml_only))
+
+    def _approve_batch(self, ready: list[tuple[int, Document]], mode: str) -> list[tuple[int, Document]]:
+        """Show every eligible PDF with its automatic share; the user releases each one explicitly."""
+        window = tk.Toplevel(self.root)
+        window.title(f"Stapel freigeben – {mode}")
+        window.transient(self.root)
+        ttk.Label(window, padding=8, wraplength=760, text=(
+            "Nur Belege anhaken, deren Daten, Sonderfälle und Positionszahl mit dem PDF abgeglichen sind. "
+            "„automatisch“ zählt Werte, die aus gelernten Regeln ohne Rückfrage übernommen wurden."
+        )).pack(fill=tk.X)
+        listing = ttk.Frame(window)
+        listing.pack(fill=tk.BOTH, expand=True, padx=8)
+        canvas = tk.Canvas(listing, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(listing, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        rows = ttk.Frame(canvas)
+        rows_window = canvas.create_window((0, 0), window=rows, anchor=tk.NW)
+        rows.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(rows_window, width=event.width))
+
+        selected: list[tuple[tk.BooleanVar, tuple[int, Document]]] = []
+        for item in ready:
+            _, doc = item
+            values = [*doc.draft.header.values(), *(v for line in doc.draft.lines for v in line.values())]
+            automatic = sum(value.source.kind == "learned" for value in values)
+            variable = tk.BooleanVar(value=False)
+            ttk.Checkbutton(rows, variable=variable, text=(
+                f"{doc.path.name} · {len(doc.draft.lines)} Position(en) · {automatic} automatisch"
+                + (f" · {doc.message}" if doc.message.startswith("Erneuter") else "")
+            )).pack(anchor=tk.W, padx=10)
+            selected.append((variable, item))
+        decision: list[tuple[int, Document]] = []
+
+        def release() -> None:
+            decision.extend(item for variable, item in selected if variable.get())
+            window.destroy()
+
+        bar = ttk.Frame(window, padding=8)
+        bar.pack(fill=tk.X)
+        ttk.Button(bar, text="Angehakte freigeben", command=release).pack(side=tk.LEFT)
+        ttk.Button(bar, text="Abbrechen", command=window.destroy).pack(side=tk.LEFT, padx=4)
+        window.update_idletasks()
+        width = min(max(window.winfo_reqwidth(), 560), window.winfo_screenwidth() - 40)
+        height = min(window.winfo_reqheight(), window.winfo_screenheight() - 120)
+        window.geometry(f"{max(1, width)}x{max(1, height)}")
+        window.grab_set()
+        self.root.wait_window(window)
+        return decision
+
+    def _export_all(self, ready: list[tuple[int, Document]], destination: Path,
+                    tools: PdfTools | None, xml_only: bool) -> None:
+        for index, doc in ready:
+            if doc.source is None:
+                doc.state, doc.message = State.FAILED, "Original nicht mehr verfügbar; neu laden."
+                self.jobs.put(lambda i=index: self._update_row(i, "Export"))
+                continue
+
+            def progress(text: str, i=index, current=doc) -> None:
+                if text.startswith("CII geprüft"):
+                    current.xml = "bestanden"
+                elif text.startswith("PDF/A-3b: "):
+                    current.pdfa = text.split(": ", 1)[1]
+                elif text.startswith("Inhaltstreue: "):
+                    current.fidelity = text.split(": ", 1)[1]
+                self.jobs.put(lambda: self._update_row(i, "Normprüfung"))
+
+            try:
+                doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"
+                result = export(doc.source, doc.draft, destination, self.validator, tools=tools,
+                                xml_only=xml_only, work_directory=self.work, progress=progress,
+                                check_cancel=lambda: check_canceled(self.cancel),
+                                review=self._visual_review)
+                doc.state = State.EXPORTED
+                doc.message = ("CII geprüft, kein PDF: " if xml_only else "Hybrid geprüft: ") + result.path.name
+                warnings = (*result.xml.profile_warnings, *result.xml.cen_warnings)
+                if warnings:
+                    doc.xml = "bestanden mit Warnungen"
+                    doc.message += f" · Warnungen: {', '.join(warnings[:8])}"
+            except Canceled:
+                doc.state, doc.message = State.CANCELED, "Abgebrochen; keine neue Datei."
+            except InvoiceError as exc:
+                doc.state = State.FAILED
+                doc.message = str(exc)
+            except Exception as exc:
+                logger.error("document_error stage=export type=%s", type(exc).__name__)
+                doc.state, doc.message = State.FAILED, "Prüfung fehlgeschlagen; keine neue Datei."
+            self.jobs.put(lambda i=index: self._update_row(i, "Export"))
+
+    def _visual_review(self, before: Path, after: Path, pages: int) -> bool:
+        answer: Queue[bool] = Queue()
+        self.jobs.put(lambda: self._visual_dialog(before, after, pages, answer))
+        while True:
+            try:
+                decision = answer.get(timeout=.2)
+                break
+            except Empty:
+                # Abbrechen must end the export even if the dialog never answers.
+                check_canceled(self.cancel)
+        check_canceled(self.cancel)
+        return decision
+
+    def _visual_dialog(self, before: Path, after: Path, pages: int, answer: Queue[bool]) -> None:
+        try:
+            self._visual_window(before, after, pages, answer)
+        except Exception as exc:
+            logger.error("document_error stage=visual type=%s", type(exc).__name__)
+            answer.put(False)
+
+    def _visual_window(self, before: Path, after: Path, pages: int, answer: Queue[bool]) -> None:
+        if self.cancel.is_set():
+            answer.put(False)
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Visueller Abgleich – Original (links) / Ausgabedatei (rechts)")
+        window.geometry("1140x820")
+        bar = ttk.Frame(window)
+        bar.pack(fill=tk.X)
+        canvas = tk.Canvas(window)
+        vertical = ttk.Scrollbar(window, orient=tk.VERTICAL, command=canvas.yview)
+        horizontal = ttk.Scrollbar(window, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        vertical.pack(side=tk.RIGHT, fill=tk.Y)
+        horizontal.pack(side=tk.BOTTOM, fill=tk.X)
+        canvas.pack(fill=tk.BOTH, expand=True)
+        cursor = 0
+        visited: set[int] = set()
+        label = tk.StringVar()
+        render_result: Queue[tuple[int, list]] = Queue()
+        images = []
+        closed = False
+        pending = 0
+        closing: bool | None = None
+
+        def close(value: bool) -> None:
+            nonlocal closed, closing
+            if pending:
+                closing = value
+                return
+            if not closed:
+                closed = True
+                answer.put(value)
+                window.destroy()
+
+        def load_image(index: int) -> None:
+            try:
+                output = preview_pair(before, after, index)
+            except Exception:  # Any render failure means: no approval for this page.
+                output = []
+            render_result.put((index, output))
+
+        def show(index: int) -> None:
+            nonlocal cursor, pending
+            if closing is not None or not 0 <= index < pages:
+                return
+            cursor = index
+            pending += 1
+            label.set(f"Seite {cursor + 1}/{pages} · {len(visited)} bestätigt · Darstellung lädt")
+            mark.state(["disabled"])
+            Thread(target=load_image, args=(index,), daemon=True).start()
+
+        def poll() -> None:
+            nonlocal images, pending
+            if closed:
+                return
+            if self.cancel.is_set():
+                close(False)
+                if closed:
+                    return
+            try:
+                index, output = render_result.get_nowait()
+                pending -= 1
+                if closing is not None and not pending:
+                    close(closing)
+                    return
+                if index == cursor:
+                    if not output:
+                        label.set("Darstellung fehlgeschlagen; keine Freigabe.")
+                    else:
+                        canvas.delete("all")
+                        images = [ImageTk.PhotoImage(image) for image in output]
+                        canvas.create_image(2, 2, anchor=tk.NW, image=images[0])
+                        canvas.create_image(12 + images[0].width(), 2, anchor=tk.NW, image=images[1])
+                        canvas.configure(scrollregion=canvas.bbox("all"))
+                        canvas.yview_moveto(0)
+                        mark.state(["!disabled"])
+                        label.set(f"Seite {cursor + 1}/{pages} · {len(visited)} bestätigt")
+            except Empty:
+                pass
+            window.after(70, poll)
+
+        def accept_page() -> None:
+            visited.add(cursor)
+            label.set(f"Seite {cursor + 1}/{pages} · {len(visited)} bestätigt")
+            if len(visited) == pages:
+                accept.state(["!disabled"])
+
+        ttk.Button(bar, text="Zurück", command=lambda: show(cursor - 1)).pack(side=tk.LEFT)
+        ttk.Button(bar, text="Weiter", command=lambda: show(cursor + 1)).pack(side=tk.LEFT)
+        mark = ttk.Button(bar, text="Seite inhaltlich gleich", command=accept_page)
+        mark.pack(side=tk.LEFT)
+        accept = ttk.Button(bar, text="Alle Seiten freigeben", command=lambda: close(True))
+        accept.pack(side=tk.LEFT)
+        accept.state(["disabled"])
+        ttk.Button(bar, text="Nicht freigeben", command=lambda: close(False)).pack(side=tk.LEFT)
+        ttk.Label(bar, textvariable=label).pack(side=tk.LEFT, padx=6)
+        window.protocol("WM_DELETE_WINDOW", lambda: close(False))
+        show(0)
+        poll()
+
+
+def _runtime() -> Path:
+    """Locate validation resources independently of the current working directory."""
+    if configured := os.environ.get("ERECHNUNG_RESOURCES"):
+        return Path(configured).resolve()
+    candidates = (Path.cwd() / ".runtime", Path(__file__).resolve().parents[2] / ".runtime")
+    return next((path.resolve() for path in candidates if path.is_dir()), candidates[0].resolve())
+
+
+def main() -> None:
+    """Start the local graphical pilot."""
+    root = tk.Tk()
+    try:
+        root_path = app_directory()
+        runtime = _runtime()
+        Desktop(root, root_path, runtime)
+    except (InvoiceError, OSError) as exc:
+        messagebox.showerror("Start fehlgeschlagen",
+                             str(exc) if isinstance(exc, InvoiceError) else "Lokale Appdaten nicht zugänglich.",
+                             parent=root)
+        root.destroy()
+        return
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

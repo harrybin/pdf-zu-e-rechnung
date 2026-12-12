@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling==1.28.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pdf-zu-e-rechnung"
+version = "0.1.0"
+description = "Local PDF invoice review and EN 16931 pilot export"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "factur-x==7.10",
+    "iso4217==1.16.20260101",
+    "jsonschema==4.26.0",
+    "lxml==6.1.1",
+    "pdfplumber==0.11.11",
+    "pillow==13.0.0",
+    "pypdf==6.7.5",
+    "pypdfium2==5.15.2",
+    "python-stdnum==2.2",
+    "saxonche==13.1.1",
+]
+
+[dependency-groups]
+dev = ["pytest==9.0.2", "reportlab==4.4.10", "ruff==0.15.7"]
+
+[project.gui-scripts]
+e-rechnung = "e_rechnung.desktop:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/e_rechnung"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "norm: requires the pinned external normative validation resources",
+    "ui: requires a desktop capable of displaying Tk",
+]
+
+[tool.ruff]
+line-length = 100

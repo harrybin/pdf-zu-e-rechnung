@@ -1,0 +1,133 @@
+"""Verify publication, input boundaries and real tools independently of the desktop."""
+
+import os
+import subprocess
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+from pypdf import PdfReader, PdfWriter
+
+from e_rechnung.cii import XmlValidator, cii_bytes
+from e_rechnung.invoice import InvoiceError, reconcile
+from e_rechnung.pdf import PdfSource, PdfTools, check_attachment, export, pdfa_valid, publish, recover_work
+
+RUNTIME = Path(os.environ.get("ERECHNUNG_RESOURCES", ".runtime")).resolve()
+
+
+def test_exclusive_publication(tmp_path):
+    source = tmp_path / "source.pdf"
+    source.write_bytes(b"untouched")
+    target = tmp_path / "file.cii.xml"
+    publish(b"complete", target, source, lambda: None)
+    with pytest.raises(InvoiceError, match="bereits vorhanden"):
+        publish(b"overwrite", tmp_path / target.name.upper(), source, lambda: None)
+    with pytest.raises(InvoiceError, match="Original"):
+        publish(b"overwrite", tmp_path / source.name.upper(), source, lambda: None)
+
+    def cancel():
+        raise InvoiceError("Abgebrochen")
+
+    with pytest.raises(InvoiceError, match="Abgebrochen"):
+        publish(b"cancel", tmp_path / "canceled.xml", source, cancel)
+    assert {file.name for file in tmp_path.iterdir()} == {source.name, target.name}
+    assert target.read_bytes() == b"complete"
+    assert source.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("kind", ["encrypted", "attachment", "signed", "inherited-signature", "file-annotation"])
+def test_input_boundaries(sample, tmp_path, kind):
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+
+    writer = PdfWriter(clone_from=sample)
+    if kind == "encrypted":
+        writer.encrypt("synthetic")
+    elif kind == "attachment":
+        writer.add_attachment("factur-x.xml", b"<fake/>")
+    elif kind == "signed":
+        writer.root_object[NameObject("/Perms")] = DictionaryObject()
+    else:
+        page = writer.pages[0]
+        annotation = DictionaryObject({NameObject("/Type"): NameObject("/Annot")})
+        if kind == "file-annotation":
+            annotation[NameObject("/Subtype")] = NameObject("/FileAttachment")
+        else:
+            parent = writer._add_object(DictionaryObject({
+                NameObject("/FT"): NameObject("/Sig"), NameObject("/T"): TextStringObject("Sig")}))
+            annotation[NameObject("/Subtype")] = NameObject("/Widget")
+            annotation[NameObject("/Parent")] = parent
+        page[NameObject("/Annots")] = ArrayObject([writer._add_object(annotation)])
+    target = tmp_path / f"{kind}.pdf"
+    writer.write(target)
+    with pytest.raises(InvoiceError, match="Verschlüsselt|Anlagen|Signatur"):
+        PdfSource.open(target)
+
+
+def test_crash_staging_is_recovered(tmp_path, monkeypatch):
+    monkeypatch.setattr("e_rechnung.pdf._is_running", lambda _pid: False)
+    output, work = tmp_path / "out", tmp_path / "work"
+    output.mkdir()
+    work.mkdir()
+    staged = output / ".e-rechnung-abc123.tmp"
+    staged.write_bytes(b"complete invoice bytes")
+    (work / "staging-4242-abc123.txt").write_text(str(staged), encoding="utf-8")
+    (work / "job-4242-abcdefgh").mkdir()
+    (work / "job-4242-abcdefgh" / "unknown.bin").write_bytes(b"x")
+    assert recover_work(work) == 1
+    assert not staged.exists() and not list(work.glob("staging-*"))
+
+
+@pytest.mark.parametrize(("exit_code", "report"), [
+    (0, b""),
+    (0, b"<report><jobs/></report>"),
+    (3, b'<report><jobs><job><validationReport profileName="PDF/A-3b validation profile" '
+        b'isCompliant="true"/></job></jobs></report>'),
+])
+def test_verapdf_missing_or_inconsistent_evidence_is_not_a_pass(tmp_path, monkeypatch, exit_code, report):
+    monkeypatch.setattr("e_rechnung.pdf._run", lambda *_: subprocess.CompletedProcess(
+        [], exit_code, report, b""))
+    tools = PdfTools(tmp_path / "fake-java", tmp_path / "fake-jar")
+    with pytest.raises(InvoiceError, match="veraPDF"):
+        pdfa_valid(tmp_path / "fake.pdf", tools)
+
+
+@pytest.mark.norm
+def test_verified_hybrid_and_cii(draft, sample, tmp_path):
+    original_digest = sha256(sample.read_bytes()).digest()
+    source, _ = PdfSource.open(sample)
+    tools = PdfTools.discover(RUNTIME)
+    events = []
+    options = dict(tools=tools, work_directory=tmp_path, check_cancel=lambda: None,
+                   progress=events.append)
+    validator = XmlValidator(RUNTIME)
+    assert not pdfa_valid(sample, tools)
+    cii = export(source, draft, tmp_path, validator, xml_only=True, **options)
+    assert cii.path.read_bytes() == cii_bytes(reconcile(draft)) and cii.pdfa is None
+
+    def synthetic_visual_check(before, after, count):
+        assert count == len(PdfReader(before).pages) == len(PdfReader(after).pages) == 1
+        assert PdfReader(before).pages[0].extract_text().split() == PdfReader(after).pages[0].extract_text().split()
+        return True
+
+    hybrid = export(source, draft, tmp_path, validator, xml_only=False,
+                    review=synthetic_visual_check, **options)
+    assert hybrid.pdfa is True and pdfa_valid(hybrid.path, tools)
+    check_attachment(hybrid.path, cii.path.read_bytes())
+    with pytest.raises(InvoiceError, match="weicht ab"):
+        check_attachment(hybrid.path, b"wrong")
+    assert sha256(sample.read_bytes()).digest() == original_digest
+    assert not list(tmp_path.glob("job-*"))
+
+
+@pytest.mark.norm
+def test_failed_gates_publish_nothing(draft, sample, tmp_path):
+    source, _ = PdfSource.open(sample)
+    tools = PdfTools.discover(RUNTIME)
+    options = dict(work_directory=tmp_path, check_cancel=lambda: None, progress=lambda _: None,
+                   xml_only=False)
+    validator = XmlValidator(RUNTIME)
+    with pytest.raises(InvoiceError, match="Ghostscript"):
+        export(source, draft, tmp_path, validator, tools=PdfTools(tools.java, tools.verapdf), **options)
+    with pytest.raises(InvoiceError, match="Bild abweichend"):
+        export(source, draft, tmp_path, validator, tools=tools, review=lambda *_: False, **options)
+    assert not list(tmp_path.glob("*.zugferd.pdf")) and not list(tmp_path.glob(".e-rechnung-*"))
