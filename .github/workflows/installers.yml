@@ -1,0 +1,74 @@
+name: Build installers
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/installers.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: "0.9.3"
+      - run: uv sync --locked --group build
+      - run: uv run --locked python scripts\install_validation.py
+      - run: uv run --offline --locked --group build python scripts\package_app.py
+      - name: Check packaged application
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath '.\dist\PDF-zu-E-Rechnung\PDF-zu-E-Rechnung.exe' -ArgumentList '--packaging-smoke-test' -PassThru
+          if (-not $process.WaitForExit(60000)) { Stop-Process -Id $process.Id; throw "App self-test timed out" }
+          if ($process.ExitCode -ne 0) { throw "App self-test failed: $($process.ExitCode)" }
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
+          Invoke-WebRequest 'https://github.com/dotnetbundler/NsisToolset/releases/download/v3.12-r1/nsis-toolset-3.12-r1.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '41F15B7F7E3A0349185606EDE939C7B2E5B31FF76F0EB479143D6659EF1EDDBC') { throw 'NSIS checksum mismatch' }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\nsis"
+          & "$env:RUNNER_TEMP\nsis\makensis.cmd" scripts\windows-installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-installer
+          path: dist/PDF-zu-E-Rechnung-Setup.exe
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: "0.9.3"
+      - run: uv sync --locked --group build
+      - run: uv run --locked python scripts/install_validation.py
+      - run: uv run --offline --locked --group build python scripts/package_app.py
+      - name: Check packaged application
+        run: dist/PDF-zu-E-Rechnung.app/Contents/MacOS/PDF-zu-E-Rechnung --packaging-smoke-test
+      - name: Build disk image
+        run: |
+          mkdir "$RUNNER_TEMP/dmg"
+          cp -R "dist/PDF-zu-E-Rechnung.app" "$RUNNER_TEMP/dmg/"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          hdiutil create -volname "PDF zu E-Rechnung" -srcfolder "$RUNNER_TEMP/dmg" -format UDZO "dist/PDF-zu-E-Rechnung-$(uname -m).dmg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-installer
+          path: dist/*.dmg
+          if-no-files-found: error

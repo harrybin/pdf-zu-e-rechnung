@@ -2001,7 +2001,11 @@ def _runtime() -> Path:
     """Locate validation resources independently of the current working directory."""
     if configured := os.environ.get("ERECHNUNG_RESOURCES"):
         return Path(configured).resolve()
-    candidates = (Path.cwd() / ".runtime", Path(__file__).resolve().parents[2] / ".runtime")
+    candidates = (
+        *((Path(sys._MEIPASS) / ".runtime",) if getattr(sys, "frozen", False) else ()),
+        Path.cwd() / ".runtime",
+        Path(__file__).resolve().parents[2] / ".runtime",
+    )
     return next((path.resolve() for path in candidates if path.is_dir()), candidates[0].resolve())
 
 

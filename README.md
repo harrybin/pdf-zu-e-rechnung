@@ -2,6 +2,21 @@
 
 Lokaler Desktop-Pilot für gewöhnliche Text-PDF-Rechnungen. Er liest bis zu **50 PDFs**, zeigt Vorschläge mit Fundstellen, fragt fehlende oder mehrdeutige Daten ab und kann bestätigte Layoutregeln wiederverwenden. Belegverarbeitung und Export bleiben lokal; der optionale KI-Mapping-Klick sendet Seitenbilder an GitHub Copilot. Der Hybridexport hat die Testbaseline **ZUGFeRD 2.5.2 / Factur-X 1.09.2 EN 16931**. Eine separat über die Programmschnittstelle ausgegebene CII-XML ist keine XRechnung und kein Hybrid-PDF.
 
+## Installer
+
+Der GitHub-Actions-Workflow **Build installers** lässt sich manuell starten, läuft auch bei Änderungen an seiner eigenen Definition, baut Windows und macOS jeweils nativ und stellt die Ergebnisse als Workflow-Artefakte bereit. Der Windows-Installer installiert ohne Administratorrechte im Benutzerprofil und legt einen Startmenüeintrag sowie eine Deinstallation an. Auf macOS wird die App aus dem DMG nach „Programme“ gezogen. Die erzeugten Pakete sind nicht mit einem Herausgeberzertifikat signiert oder von Apple notarisiert; Windows SmartScreen bzw. macOS Gatekeeper können sie deshalb blockieren. macOS ist noch nicht fachlich abgenommen. Vor einer Weiterverteilung sind die Lizenzhinweise und Lizenzvereinbarkeit gemäß [THIRD-PARTY.md](THIRD-PARTY.md) zu prüfen.
+
+Die Installer enthalten Python, die App und die hashgeprüften XML-Prüfressourcen, aber **kein Java, veraPDF, Ghostscript oder ICC-Profil**. Für Hybrid-PDF müssen diese weiterhin getrennt bereitgestellt werden wie unten beschrieben. Bei einer installierten App die einzelnen Werkzeugpfade über `ERECHNUNG_VERAPDF_JAR`, `ERECHNUNG_GHOSTSCRIPT` und `ERECHNUNG_ICC` konfigurieren; `ERECHNUNG_JAVA` ist optional. `ERECHNUNG_RESOURCES` überschreibt dagegen den gesamten eingebauten XML-Ressourcenordner. macOS-Finder-Apps übernehmen Shell-Umgebungsvariablen normalerweise nicht: Für diese Konfiguration die App aus einer passend eingerichteten Terminalumgebung starten. Auch mit Installer bleiben sämtliche Exportprüfungen verpflichtend.
+
+Zum lokalen Bauen Python 3.13, `uv` und die öffentlichen Prüfressourcen wie unten installieren. Danach im jeweiligen Zielbetriebssystem:
+
+```powershell
+uv sync --locked --group build
+uv run --offline --locked --group build python scripts\package_app.py
+```
+
+Auf macOS denselben Befehl mit `scripts/package_app.py` verwenden. Das Windows-Bundle liegt anschließend unter `dist\PDF-zu-E-Rechnung`; mit NSIS 3 kann `scripts\windows-installer.nsi` zum Setup kompiliert werden. Der Workflow erstellt auf macOS zusätzlich ein DMG. Es werden ausschließlich die im Ressourcenmanifest gelisteten, vor dem Build SHA-256-geprüften XML-Dateien übernommen, keine Dateien aus dem Arbeits- oder Belegordner.
+
 ## Windows: einrichten und starten
 
 Voraussetzungen: Python **3.13** mit Tkinter (z. B. python.org) und [uv](https://docs.astral.sh/uv/). Aus dem Projektordner zunächst die öffentlichen Abhängigkeiten und Prüfregeln bereitstellen:

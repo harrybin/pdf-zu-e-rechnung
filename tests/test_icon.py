@@ -1,14 +1,16 @@
 """Verify Windows icon sizes, subtle relief and taskbar identity."""
 
 import ctypes
+import runpy
 import sys
 from importlib.resources import files
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-from e_rechnung.desktop import _set_windows_app_id
+from e_rechnung.desktop import _runtime, _set_windows_app_id
 
 
 def test_packaged_icon_and_relief():
@@ -18,6 +20,32 @@ def test_packaged_icon_and_relief():
     with assets.joinpath("app-relief.png").open("rb") as stream, Image.open(stream) as relief:
         low, high = relief.getchannel("A").getextrema()
         assert low == 0 and 0 < high <= 28
+
+
+def test_frozen_resources_are_independent_of_working_directory(monkeypatch, tmp_path):
+    bundle = tmp_path / "bundle"
+    resources = bundle / ".runtime"
+    resources.mkdir(parents=True)
+    monkeypatch.delenv("ERECHNUNG_RESOURCES", raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert _runtime() == resources
+    override = tmp_path / "custom"
+    monkeypatch.setenv("ERECHNUNG_RESOURCES", str(override))
+    assert _runtime() == override
+
+
+def test_packaging_rejects_modified_validation_asset(monkeypatch, tmp_path):
+    from e_rechnung.cii import manifest
+    _, relative, _ = next(iter(manifest()["assets"].values()))
+    asset = tmp_path / relative
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(b"invalid")
+    monkeypatch.setattr(sys, "argv", ["package_app.py", "--resources", str(tmp_path)])
+    with pytest.raises(SystemExit, match="hash mismatch"):
+        runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "package_app.py"),
+                       run_name="__main__")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows taskbar integration")
