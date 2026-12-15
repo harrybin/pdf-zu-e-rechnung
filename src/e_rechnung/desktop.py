@@ -1,5 +1,6 @@
 """Tk desktop for local per-invoice confirmation and approved batch export."""
 
+import json
 import logging
 import os
 import tkinter as tk
@@ -11,11 +12,12 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
 
+from .ai import AISuggestion, SYSTEM_PROMPT, list_models, mapping_diff, rule_context, suggest_mapping
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
-from .extract import FieldReview, learn, proposals
+from .extract import FieldReview, learn, matches, proposals
 from .invoice import HEADER, LINE, Draft, InvoiceError, Status, canonical
-from .mappings import RuleStore, import_mapping
+from .mappings import Mapping, RuleStore, import_mapping
 from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, recover_work
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,8 @@ class Desktop:
         self.cancel = Event()
         self.worker: Thread | None = None
         self.active_index = 0
+        self.ai_keys: dict[str, str] = {}
+        self.ai_models: dict[str, list[str]] = {}
         self.busy_status = tk.StringVar(value="Keine PDFs gewählt.")
         self.info = tk.StringVar()
         self.editor_label = tk.StringVar()
@@ -60,7 +64,8 @@ class Desktop:
         for label, fn in (
             ("PDFs wählen…", self.open_batch), ("PDF-Text", self.show_text),
             ("Mapping importieren…", self.load_mapping), ("Zuordnung merken…", self.remember),
-            ("Regeln…", self.manage), ("Als CII-XML…", lambda: self.start_export(True)),
+            ("Regeln…", self.manage), ("KI-Mapping…", self.ai_mapping),
+            ("Als CII-XML…", lambda: self.start_export(True)),
             ("Als Hybrid-PDF…", lambda: self.start_export(False)),
         ):
             button = ttk.Button(bar, text=label, command=lambda action=fn: self._action(action))
@@ -280,7 +285,8 @@ class Desktop:
     def _draft_changed(self, doc: Document, selected: str | None = None) -> None:
         doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"
         doc.refresh_readiness()
-        self._update_row(int(self.batch.selection()[0]))
+        index = self.documents.index(doc)
+        self._update_row(index)
         if selected and self.fields.exists(selected):
             self.fields.selection_set(selected)
             self.fields.see(selected)
@@ -392,28 +398,348 @@ class Desktop:
             self.busy_status.set("Layoutregel lokal gemerkt.")
 
     def manage(self) -> None:
-        """List and remove independently identified learned rules."""
+        """Compare, restore and remove local rule revisions."""
         rules = self.store.list()
         window = tk.Toplevel(self.root)
         window.title("Gespeicherte Regeln")
+        retention = tk.StringVar(value=str(self.store.retention()))
+        setting = ttk.Frame(window, padding=8)
+        setting.pack(fill=tk.X)
+        ttk.Label(setting, text="Versionen je Regel aufbewahren (3–20):").pack(side=tk.LEFT)
+        ttk.Spinbox(setting, from_=3, to=20, width=4, textvariable=retention).pack(
+            side=tk.LEFT, padx=4
+        )
+
+        def save_retention() -> None:
+            try:
+                count = int(retention.get())
+            except ValueError:
+                messagebox.showwarning("Regelversionen", "Eine ganze Zahl von 3 bis 20 eingeben.",
+                                       parent=window)
+                return
+            self._action(lambda: self.store.set_retention(count))
+
+        ttk.Button(setting, text="Aufbewahrung speichern", command=save_retention).pack(
+            side=tk.LEFT, padx=4
+        )
         for key, mapping in rules:
-            ttk.Label(window, text=f"{mapping['selector']['issuer']['text']} · {key[:12]}").pack(anchor=tk.W)
+            versions = self.store.versions(key)
+            group = ttk.LabelFrame(
+                window,
+                text=f"{mapping['selector']['issuer']['text']} · {key[:12]} "
+                     f"· {len(versions)} Version(en)",
+                padding=6,
+            )
+            group.pack(fill=tk.X, padx=8, pady=4)
+            revision_labels = tuple(str(version.revision) for version in versions)
+            first_revision = tk.StringVar(
+                value=revision_labels[-2] if len(revision_labels) > 1 else revision_labels[-1]
+            )
+            second_revision = tk.StringVar(value=revision_labels[-1])
+            ttk.Label(group, text="Vergleichen:").pack(side=tk.LEFT)
+            first = ttk.Combobox(group, textvariable=first_revision, values=revision_labels,
+                                 state="readonly", width=5)
+            first.pack(side=tk.LEFT, padx=3)
+            ttk.Label(group, text="mit").pack(side=tk.LEFT)
+            second = ttk.Combobox(group, textvariable=second_revision, values=revision_labels,
+                                  state="readonly", width=5)
+            second.pack(side=tk.LEFT, padx=3)
+
+            def compare(
+                rule_versions=versions, old=first_revision, new=second_revision
+            ) -> None:
+                selected = {version.revision: version for version in rule_versions}
+                try:
+                    before = selected[int(old.get())]
+                    after = selected[int(new.get())]
+                except (ValueError, KeyError):
+                    messagebox.showwarning("Regelversionen", "Zwei vorhandene Versionen auswählen.",
+                                           parent=window)
+                    return
+                diff = mapping_diff(before.mapping, after.mapping)
+                view = tk.Toplevel(window)
+                view.title(f"Regelvergleich: Version {before.revision} → {after.revision}")
+                text = tk.Text(view, wrap=tk.NONE, width=100, height=32)
+                scroll = ttk.Scrollbar(view, orient=tk.VERTICAL, command=text.yview)
+                text.configure(yscrollcommand=scroll.set)
+                scroll.pack(side=tk.RIGHT, fill=tk.Y)
+                text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+                if diff:
+                    text.insert("1.0", diff)
+                else:
+                    text.insert("1.0", "Keine Unterschiede zwischen den Versionen.")
+                text.configure(state=tk.DISABLED)
+
+            ttk.Button(group, text="Vergleichen", command=compare).pack(side=tk.LEFT, padx=4)
+            ttk.Label(group, text="Wiederherstellen:").pack(side=tk.LEFT, padx=(8, 2))
+            restore_revision = tk.StringVar(value=revision_labels[-1])
+            restore = ttk.Combobox(group, textvariable=restore_revision, values=revision_labels,
+                                   state="readonly", width=5)
+            restore.pack(side=tk.LEFT)
+
+            def restore_version(rule_id=key, selected_revision=restore_revision) -> None:
+                try:
+                    revision = int(selected_revision.get())
+                    self.store.restore(rule_id, revision)
+                except (InvoiceError, ValueError) as exc:
+                    messagebox.showwarning("Regelversionen", str(exc), parent=window)
+                    return
+                window.destroy()
+                self.manage()
+
+            ttk.Button(group, text="Als neue Version wiederherstellen…",
+                       command=restore_version).pack(side=tk.LEFT, padx=4)
 
             def remove(rule_id=key) -> None:
                 if messagebox.askyesno("Regel entfernen", f"Zuordnung {rule_id[:12]} löschen?",
                                        parent=window):
-                    self._action(lambda: self.store.remove(rule_id))
+                    try:
+                        self.store.remove(rule_id)
+                    except InvoiceError as exc:
+                        messagebox.showwarning("Regel entfernen", str(exc), parent=window)
+                        return
                     window.destroy()
+                    self.manage()
 
-            ttk.Button(window, text="Entfernen…", command=remove).pack(anchor=tk.W)
+            ttk.Button(group, text="Alle Versionen entfernen…", command=remove).pack(
+                side=tk.LEFT, padx=4
+            )
 
             def replace(rule_id=key) -> None:
                 self._action(lambda: self.remember(rule_id))
                 window.destroy()
 
-            ttk.Button(window, text="Durch aktuelles Layout ersetzen…", command=replace).pack(anchor=tk.W)
+            ttk.Button(group, text="Durch aktuelles Layout ersetzen…", command=replace).pack(
+                side=tk.LEFT, padx=4
+            )
         if not rules:
-            ttk.Label(window, text="Keine bestätigten Layoutregeln gespeichert.").pack(padx=10, pady=10)
+            ttk.Label(window, text="Keine bestätigten Layoutregeln gespeichert.").pack(
+                padx=10, pady=10
+            )
+
+    def ai_mapping(self) -> None:
+        """Preview rule-only context before an explicit provider request."""
+        if self.worker is not None:
+            raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
+        self._document()
+        window = tk.Toplevel(self.root)
+        window.title("KI-Regelvorschlag")
+        window.transient(self.root)
+        window.grab_set()
+        provider = tk.StringVar(value="openai")
+        api_key = tk.StringVar()
+        model = tk.StringVar()
+        ttk.Label(window, text="Anbieter").grid(row=0, column=0, sticky=tk.W, padx=8, pady=4)
+        provider_box = ttk.Combobox(
+            window, textvariable=provider, values=("openai", "anthropic"), state="readonly",
+            width=24,
+        )
+        provider_box.grid(row=0, column=1, sticky=tk.W, padx=8, pady=4)
+        ttk.Label(window, text="API-Key").grid(row=1, column=0, sticky=tk.W, padx=8, pady=4)
+        key_entry = ttk.Entry(window, textvariable=api_key, show="*", width=48)
+        key_entry.grid(row=1, column=1, sticky=tk.EW, padx=8, pady=4)
+        ttk.Label(window, text="Der Schlüssel bleibt bis Programmende im Arbeitsspeicher.").grid(
+            row=2, column=0, columnspan=2, sticky=tk.W, padx=8, pady=2
+        )
+        ttk.Label(window, text="Modell").grid(row=3, column=0, sticky=tk.W, padx=8, pady=4)
+        model_box = ttk.Combobox(
+            window, textvariable=model, values=(), state="readonly", width=48
+        )
+        model_box.grid(row=3, column=1, sticky=tk.EW, padx=8, pady=4)
+        window.columnconfigure(1, weight=1)
+
+        def update_provider(_event=None) -> None:
+            selected = provider.get()
+            api_key.set(self.ai_keys.get(selected, ""))
+            models = self.ai_models.get(selected, [])
+            model_box.configure(values=models)
+            model.set(models[0] if models else "")
+
+        def load_models() -> None:
+            if self.worker is not None:
+                return
+            selected, secret = provider.get(), api_key.get()
+            if not secret.strip():
+                messagebox.showwarning("KI-Anmeldung", "API-Key eingeben.", parent=window)
+                return
+            self.ai_keys[selected] = secret
+            fetch_button.state(["disabled"])
+
+            def task() -> None:
+                try:
+                    models = list_models(selected, secret)
+                except InvoiceError as exc:
+                    if not self.cancel.is_set():
+                        self.jobs.put(lambda error=str(exc): self._ai_error(error))
+                else:
+                    if not self.cancel.is_set():
+                        self.jobs.put(lambda: update_models(selected, models))
+                finally:
+                    self.jobs.put(
+                        lambda: fetch_button.state(["!disabled"])
+                        if window.winfo_exists() else None
+                    )
+
+            def update_models(selected_provider: str, available: list[str]) -> None:
+                self.ai_models[selected_provider] = available
+                if window.winfo_exists() and provider.get() == selected_provider:
+                    model_box.configure(values=available)
+                    model.set(available[0])
+                    self.busy_status.set(f"{len(available)} Modelle von {selected_provider} geladen.")
+
+            self._run(task)
+
+        def preview_and_send() -> None:
+            if self.worker is not None:
+                return
+            selected, secret, selected_model = provider.get(), api_key.get(), model.get()
+            if not secret.strip() or selected_model not in self.ai_models.get(selected, []):
+                messagebox.showwarning(
+                    "KI-Regelvorschlag", "API-Key eingeben und Modellliste abrufen.",
+                    parent=window,
+                )
+                return
+            doc = self._document()
+            if doc.review is None:
+                raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
+            current = learn(doc.rows, doc.review, doc.draft, doc.imported)
+            all_rules = [rule for _, rule in self.store.list()]
+            issuer = current["selector"]["issuer"]["text"].casefold()
+            relevant = [
+                rule for rule in all_rules
+                if rule["selector"]["issuer"]["text"].casefold() == issuer
+            ]
+            context = rule_context(current, relevant)
+            self.ai_keys[selected] = secret
+            preview = tk.Toplevel(window)
+            preview.title(f"KI-Regelvorschau – {selected} / {selected_model}")
+            preview.transient(window)
+            preview.grab_set()
+            ttk.Label(
+                preview, wraplength=800, padding=8,
+                text=(f"Nur die folgende Systemanweisung und Regel-Spezifikation gehen an {selected}. "
+                      "PDF, extrahierter PDF-Text und Rechnungsentwurf bleiben lokal. "
+                      "Die Übertragung startet erst mit dem Button unten."),
+            ).pack(fill=tk.X)
+            content = tk.Text(preview, wrap=tk.NONE, width=110, height=34)
+            vertical = ttk.Scrollbar(preview, orient=tk.VERTICAL, command=content.yview)
+            horizontal = ttk.Scrollbar(preview, orient=tk.HORIZONTAL, command=content.xview)
+            content.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+            vertical.pack(side=tk.RIGHT, fill=tk.Y)
+            horizontal.pack(side=tk.BOTTOM, fill=tk.X)
+            content.pack(fill=tk.BOTH, expand=True)
+            content.insert(
+                "1.0", "Systemanweisung:\n" + SYSTEM_PROMPT + "\n\nRegelkontext:\n"
+                + json.dumps(context, ensure_ascii=False, indent=2)
+            )
+            content.configure(state=tk.DISABLED)
+            actions = ttk.Frame(preview, padding=8)
+            actions.pack(fill=tk.X)
+
+            def send() -> None:
+                preview.destroy()
+                window.destroy()
+
+                def task() -> None:
+                    try:
+                        if self.cancel.is_set():
+                            return
+                        result = suggest_mapping(selected, secret, selected_model, context)
+                    except InvoiceError as exc:
+                        if not self.cancel.is_set():
+                            self.jobs.put(lambda error=str(exc): self._ai_error(error))
+                    else:
+                        if not self.cancel.is_set():
+                            self.jobs.put(lambda: self._show_ai_diff(
+                                doc, current, relevant, result, selected, selected_model
+                            ))
+
+                self._run(task)
+
+            ttk.Button(actions, text=f"Regeln an {selected} senden",
+                       command=send).pack(side=tk.LEFT)
+            ttk.Button(actions, text="Abbrechen", command=preview.destroy).pack(
+                side=tk.LEFT, padx=4
+            )
+
+        fetch_button = ttk.Button(window, text="Modelle abrufen…", command=load_models)
+        fetch_button.grid(row=4, column=0, padx=8, pady=8, sticky=tk.W)
+        ttk.Button(window, text="Regelvorschau…", command=preview_and_send).grid(
+            row=4, column=1, padx=8, pady=8, sticky=tk.E
+        )
+        provider_box.bind("<<ComboboxSelected>>", update_provider)
+        update_provider()
+
+    def _ai_error(self, message: str) -> None:
+        messagebox.showwarning("KI-Regelvorschlag", message, parent=self.root)
+
+    def _show_ai_diff(
+        self, doc: Document, current: Mapping, relevant: list[Mapping],
+        suggestion: AISuggestion, provider: str, model: str,
+    ) -> None:
+        """Show model changes as plain text and require explicit local acceptance."""
+        window = tk.Toplevel(self.root)
+        window.title(f"KI-Diff – {provider} / {model}")
+        window.geometry("980x700")
+        duplicate_count = sum(
+            mapping_diff(current, rule) == ""
+            for rule in relevant
+        )
+        message = f"Anbieter: {provider} · Modell: {model}"
+        if duplicate_count:
+            message += f" · {duplicate_count} identische Bestandsregel(n) erkannt"
+        message += "\nKI-Hinweise (ungeprüft): " + (
+            " | ".join(suggestion.notes) if suggestion.notes else "keine"
+        )
+        ttk.Label(window, text=message, wraplength=950, padding=8).pack(fill=tk.X)
+        applicable = matches(doc.rows, suggestion.mapping)
+        if not applicable:
+            ttk.Label(
+                window, text="Der Vorschlag passt nicht eindeutig zum ausgewählten PDF; "
+                "er kann nicht übernommen werden.", padding=8,
+            ).pack(fill=tk.X)
+        content = tk.Text(window, wrap=tk.NONE, width=110, height=32)
+        vertical = ttk.Scrollbar(window, orient=tk.VERTICAL, command=content.yview)
+        horizontal = ttk.Scrollbar(window, orient=tk.HORIZONTAL, command=content.xview)
+        content.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        vertical.pack(side=tk.RIGHT, fill=tk.Y)
+        horizontal.pack(side=tk.BOTTOM, fill=tk.X)
+        content.pack(fill=tk.BOTH, expand=True)
+        diff = mapping_diff(current, suggestion.mapping)
+        content.insert("1.0", diff or "Keine Regeländerungen vorgeschlagen.")
+        content.configure(state=tk.DISABLED)
+        actions = ttk.Frame(window, padding=8)
+        actions.pack(fill=tk.X)
+
+        def accept() -> None:
+            if any(doc.draft.header.values()) or any(doc.draft.lines):
+                if not messagebox.askyesno(
+                    "Vorschau ersetzen",
+                    "Den KI-Vorschlag als neue Mapping-Vorschau verwenden und bisherige "
+                    "Bestätigungen für dieses PDF verwerfen?",
+                    parent=window,
+                ):
+                    return
+            try:
+                review = proposals(doc.rows, relevant, suggestion.mapping)
+            except InvoiceError as exc:
+                self._ai_error(str(exc))
+                return
+            doc.imported = suggestion.mapping
+            doc.apply_review(review)
+            self.batch.selection_set(str(self.documents.index(doc)))
+            self._draft_changed(doc)
+            window.destroy()
+
+        use_button = ttk.Button(
+            actions, text="Für dieses PDF als Vorschau übernehmen", command=accept
+        )
+        use_button.pack(side=tk.LEFT)
+        if not applicable or not diff:
+            use_button.state(["disabled"])
+        ttk.Button(actions, text="Nicht übernehmen", command=window.destroy).pack(
+            side=tk.LEFT, padx=4
+        )
 
     def start_export(self, xml_only: bool) -> None:
         """Confirm each eligible document individually and choose a local destination."""

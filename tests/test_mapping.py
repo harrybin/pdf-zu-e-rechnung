@@ -1,6 +1,8 @@
 """Exercise deterministic extraction, conflicting evidence and durable layout rules."""
 
 import json
+import sqlite3
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -80,6 +82,69 @@ def test_pdf_geometry_learns_from_a_confirmed_value_without_storing_it(sample, t
     assert proposals(drift, [mapping]).header["BT-1"].state == Status.SUGGESTED
     RuleStore(db).remove(key)
     assert RuleStore(db).list() == []
+
+
+def test_rule_versions_compare_restore_and_obey_retention(tmp_path):
+    store = RuleStore(tmp_path / "versions.sqlite")
+    original = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+    first_key = store.remember(original)
+    edited = deepcopy(original)
+    edited["selector"]["anchors"][0]["text"] = "Invoice Date"
+    second_key = store.remember(edited, replace=first_key)
+
+    history = store.versions(second_key)
+    assert [version.revision for version in history] == [1, 2]
+    assert [version.mapping for version in history] == [original, edited]
+
+    restored_key = store.restore(second_key, 1)
+    assert store.list() == [(restored_key, original)]
+    assert [version.revision for version in store.versions(restored_key)] == [1, 2, 3]
+    with pytest.raises(InvoiceError, match="zwischen 3 und 20"):
+        store.set_retention(2)
+
+    for label in ("Invoice Due Date", "Currency Code", "Gross Total Amount"):
+        changed = deepcopy(original)
+        changed["selector"]["anchors"][0]["text"] = label
+        current_key = store.list()[0][0]
+        restored_key = store.remember(changed, replace=current_key)
+    store.set_retention(3)
+    assert [version.revision for version in store.versions(restored_key)] == [4, 5, 6]
+    assert store.retention() == 3
+
+
+def test_legacy_rule_database_migrates_to_history(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    mapping = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+    body = mapping_bytes(mapping)
+    from hashlib import sha256
+
+    key = sha256(body).hexdigest()
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "CREATE TABLE mappings (id TEXT PRIMARY KEY, version INTEGER NOT NULL, body BLOB NOT NULL)"
+        )
+        connection.execute("INSERT INTO mappings VALUES (?, 1, ?)", (key, body))
+
+    store = RuleStore(path)
+    assert store.list() == [(key, mapping)]
+    versions = store.versions(key)
+    assert len(versions) == 1
+    assert versions[0].revision == 1 and versions[0].mapping == mapping
+
+
+def test_remembering_a_historical_mapping_starts_a_distinct_rule_family(tmp_path):
+    store = RuleStore(tmp_path / "reused-content.sqlite")
+    original = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+    old_key = store.remember(original)
+    edited = deepcopy(original)
+    edited["selector"]["anchors"][0]["text"] = "Invoice Date"
+    current_key = store.remember(edited, replace=old_key)
+
+    assert store.remember(original) == old_key
+    active = dict(store.list())
+    assert active == {old_key: original, current_key: edited}
+    assert [version.revision for version in store.versions(old_key)] == [1]
+    assert [version.revision for version in store.versions(current_key)] == [1, 2]
 
 
 def test_ambiguous_values_and_unsupported_types_stay_unconfirmed():
