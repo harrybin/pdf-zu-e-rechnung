@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import tkinter as tk
+import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from queue import Empty, Queue
@@ -12,7 +13,17 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
 
-from .ai import AISuggestion, SYSTEM_PROMPT, list_models, mapping_diff, rule_context, suggest_mapping
+from .ai import (
+    COPILOT_PROVIDER,
+    AISuggestion,
+    CopilotDeviceCode,
+    SYSTEM_PROMPT,
+    copilot_device_login,
+    list_models,
+    mapping_diff,
+    rule_context,
+    suggest_mapping,
+)
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
 from .extract import FieldReview, learn, matches, proposals
@@ -48,6 +59,7 @@ class Desktop:
         self.active_index = 0
         self.ai_keys: dict[str, str] = {}
         self.ai_models: dict[str, list[str]] = {}
+        self.ai_signed_in = False
         self.busy_status = tk.StringVar(value="Keine PDFs gewählt.")
         self.info = tk.StringVar(value=EMPTY_GUIDANCE)
         self.editor_label = tk.StringVar()
@@ -807,20 +819,30 @@ class Desktop:
         window.title("KI-Regelvorschlag")
         window.transient(self.root)
         window.grab_set()
-        provider = tk.StringVar(value="openai")
+        providers = {
+            "OpenAI": "openai",
+            "Anthropic": "anthropic",
+            "GitHub Copilot": COPILOT_PROVIDER,
+        }
+        provider = tk.StringVar(value="OpenAI")
         api_key = tk.StringVar()
         model = tk.StringVar()
         ttk.Label(window, text="Anbieter").grid(row=0, column=0, sticky=tk.W, padx=8, pady=4)
         provider_box = ttk.Combobox(
-            window, textvariable=provider, values=("openai", "anthropic"), state="readonly",
+            window, textvariable=provider,
+            values=tuple(providers), state="readonly",
             width=24,
         )
         provider_box.grid(row=0, column=1, sticky=tk.W, padx=8, pady=4)
-        ttk.Label(window, text="API-Key").grid(row=1, column=0, sticky=tk.W, padx=8, pady=4)
+        key_label = ttk.Label(window, text="API-Key")
+        key_label.grid(row=1, column=0, sticky=tk.W, padx=8, pady=4)
         key_entry = ttk.Entry(window, textvariable=api_key, show="*", width=48)
         key_entry.grid(row=1, column=1, sticky=tk.EW, padx=8, pady=4)
-        ttk.Label(window, text="Der Schlüssel bleibt bis Programmende im Arbeitsspeicher.").grid(
-            row=2, column=0, columnspan=2, sticky=tk.W, padx=8, pady=2
+        help_text = tk.StringVar(
+            value="Der Schlüssel bleibt bis Programmende im Arbeitsspeicher."
+        )
+        ttk.Label(window, textvariable=help_text).grid(
+            row=2, column=0, columnspan=3, sticky=tk.W, padx=8, pady=2
         )
         ttk.Label(window, text="Modell").grid(row=3, column=0, sticky=tk.W, padx=8, pady=4)
         model_box = ttk.Combobox(
@@ -829,21 +851,138 @@ class Desktop:
         model_box.grid(row=3, column=1, sticky=tk.EW, padx=8, pady=4)
         window.columnconfigure(1, weight=1)
 
+        def selected_provider() -> str:
+            return providers[provider.get()]
+
         def update_provider(_event=None) -> None:
-            selected = provider.get()
-            api_key.set(self.ai_keys.get(selected, ""))
+            selected = selected_provider()
+            if selected == COPILOT_PROVIDER:
+                key_label.configure(text="GitHub-Status")
+                key_entry.configure(state="readonly", show="")
+                api_key.set(
+                    "GitHub-Konto im Copilot SDK angemeldet"
+                    if self.ai_signed_in else "Anmeldung und Konto werden vom SDK verwaltet"
+                )
+                help_text.set(
+                    "Die App startet die Geräteanmeldung und lädt die SDK-Laufzeit bei Bedarf."
+                )
+                login_button.state(["!disabled"])
+                login_button.configure(text="Mit GitHub anmelden…")
+            else:
+                key_label.configure(text="API-Key")
+                key_entry.configure(state="normal", show="*")
+                api_key.set(self.ai_keys.get(selected, ""))
+                help_text.set("Der Schlüssel bleibt bis Programmende im Arbeitsspeicher.")
+                login_button.state(["disabled"])
             models = self.ai_models.get(selected, [])
             model_box.configure(values=models)
             model.set(models[0] if models else "")
 
+        def login_github() -> None:
+            auth_window = tk.Toplevel(window)
+            auth_window.title("GitHub-Geräteanmeldung")
+            auth_window.transient(window)
+            auth_window.grab_set()
+            status = tk.StringVar(
+                value="Copilot-Laufzeit wird geprüft und bei Bedarf installiert…"
+            )
+            code = tk.StringVar(value="")
+            ttk.Label(auth_window, textvariable=status, wraplength=440, padding=8).pack(fill=tk.X)
+            ttk.Label(auth_window, text="Bestätigungscode", padding=(8, 4)).pack(anchor=tk.W)
+            ttk.Label(auth_window, textvariable=code, font=("TkDefaultFont", 18, "bold"),
+                      padding=(8, 4)).pack(anchor=tk.W)
+            actions = ttk.Frame(auth_window, padding=8)
+            actions.pack(fill=tk.X)
+            open_button = ttk.Button(
+                actions, text="GitHub-Anmeldung öffnen",
+                command=lambda: webbrowser.open(flow.verification_uri) if flow else None,
+                state=tk.DISABLED,
+            )
+            open_button.pack(side=tk.LEFT)
+
+            def copy_code() -> None:
+                if flow is not None:
+                    auth_window.clipboard_clear()
+                    auth_window.clipboard_append(flow.user_code)
+                    status.set("Code kopiert. Auf GitHub bestätigen.")
+
+            copy_button = ttk.Button(
+                actions, text="Code kopieren", command=copy_code, state=tk.DISABLED
+            )
+            copy_button.pack(side=tk.LEFT, padx=4)
+
+            def cancel_login() -> None:
+                self.cancel.set()
+                status.set("Anmeldung wird abgebrochen…")
+
+            ttk.Button(actions, text="Abbrechen", command=cancel_login).pack(side=tk.RIGHT)
+            auth_window.protocol("WM_DELETE_WINDOW", cancel_login)
+            flow = None
+
+            def show_flow(device_flow: CopilotDeviceCode) -> None:
+                nonlocal flow
+                if not auth_window.winfo_exists():
+                    return
+                flow = device_flow
+                code.set(device_flow.user_code)
+                status.set(
+                    f"Öffne {device_flow.verification_uri} und bestätige den Code. "
+                    "Die Anmeldung läuft danach automatisch weiter."
+                )
+                open_button.state(["!disabled"])
+                copy_button.state(["!disabled"])
+
+            def finish_login() -> None:
+                if auth_window.winfo_exists():
+                    auth_window.destroy()
+                self.ai_signed_in = True
+                if window.winfo_exists() and selected_provider() == COPILOT_PROVIDER:
+                    update_provider()
+                self.busy_status.set("GitHub-Anmeldung im Copilot SDK abgeschlossen.")
+
+            def fail_login(error: str) -> None:
+                if auth_window.winfo_exists():
+                    auth_window.destroy()
+                if window.winfo_exists():
+                    update_provider()
+                    self._ai_error(error)
+
+            def task() -> None:
+                try:
+                    copilot_device_login(
+                        self.cancel,
+                        lambda device_flow: self.jobs.put(
+                            lambda: show_flow(device_flow)
+                        ),
+                    )
+                except InvoiceError as exc:
+                    self.jobs.put(lambda error=str(exc): fail_login(error))
+                else:
+                    if not self.cancel.is_set():
+                        self.jobs.put(finish_login)
+                    else:
+                        self.jobs.put(lambda: auth_window.destroy()
+                                      if auth_window.winfo_exists() else None)
+
+            login_button.state(["disabled"])
+            self._run(task)
+
         def load_models() -> None:
             if self.worker is not None:
                 return
-            selected, secret = provider.get(), api_key.get()
-            if not secret.strip():
-                messagebox.showwarning("KI-Anmeldung", "API-Key eingeben.", parent=window)
+            selected = selected_provider()
+            secret = (
+                self.ai_keys.get(selected, "")
+                if selected == COPILOT_PROVIDER else api_key.get()
+            )
+            if selected != COPILOT_PROVIDER and not secret.strip():
+                message = (
+                    "API-Key eingeben."
+                )
+                messagebox.showwarning("KI-Anmeldung", message, parent=window)
                 return
-            self.ai_keys[selected] = secret
+            if selected != COPILOT_PROVIDER:
+                self.ai_keys[selected] = secret
             fetch_button.state(["disabled"])
 
             def task() -> None:
@@ -861,23 +1000,39 @@ class Desktop:
                         if window.winfo_exists() else None
                     )
 
-            def update_models(selected_provider: str, available: list[str]) -> None:
-                self.ai_models[selected_provider] = available
-                if window.winfo_exists() and provider.get() == selected_provider:
+            def update_models(provider_id: str, available: list[str]) -> None:
+                self.ai_models[provider_id] = available
+                if provider_id == COPILOT_PROVIDER:
+                    self.ai_signed_in = True
+                if window.winfo_exists() and selected_provider() == provider_id:
                     model_box.configure(values=available)
                     model.set(available[0])
-                    self.busy_status.set(f"{len(available)} Modelle von {selected_provider} geladen.")
+                    if provider_id == COPILOT_PROVIDER:
+                        update_provider()
+                    provider_name = next(
+                        name for name, value in providers.items() if value == provider_id
+                    )
+                    self.busy_status.set(f"{len(available)} Modelle von {provider_name} geladen.")
 
             self._run(task)
 
         def preview_and_send() -> None:
             if self.worker is not None:
                 return
-            selected, secret, selected_model = provider.get(), api_key.get(), model.get()
-            if not secret.strip() or selected_model not in self.ai_models.get(selected, []):
+            selected, selected_model = selected_provider(), model.get()
+            secret = (
+                self.ai_keys.get(selected, "")
+                if selected == COPILOT_PROVIDER else api_key.get()
+            )
+            if (
+                selected != COPILOT_PROVIDER and not secret.strip()
+            ) or selected_model not in self.ai_models.get(selected, []):
+                message = (
+                    "Modellliste abrufen."
+                    if selected == COPILOT_PROVIDER else "API-Key eingeben und Modellliste abrufen."
+                )
                 messagebox.showwarning(
-                    "KI-Regelvorschlag", "API-Key eingeben und Modellliste abrufen.",
-                    parent=window,
+                    "KI-Regelvorschlag", message, parent=window,
                 )
                 return
             doc = self._document()
@@ -891,14 +1046,17 @@ class Desktop:
                 if rule["selector"]["issuer"]["text"].casefold() == issuer
             ]
             context = rule_context(current, relevant)
-            self.ai_keys[selected] = secret
+            if selected != COPILOT_PROVIDER:
+                self.ai_keys[selected] = secret
+            provider_name = next(name for name, value in providers.items() if value == selected)
             preview = tk.Toplevel(window)
-            preview.title(f"KI-Regelvorschau – {selected} / {selected_model}")
+            preview.title(f"KI-Regelvorschau – {provider_name} / {selected_model}")
             preview.transient(window)
             preview.grab_set()
             ttk.Label(
                 preview, wraplength=800, padding=8,
-                text=(f"Nur die folgende Systemanweisung und Regel-Spezifikation gehen an {selected}. "
+                text=(f"Nur die folgende Systemanweisung und Regel-Spezifikation gehen an "
+                      f"{provider_name}. "
                       "PDF, extrahierter PDF-Text und Rechnungsentwurf bleiben lokal. "
                       "Die Übertragung startet erst mit dem Button unten."),
             ).pack(fill=tk.X)
@@ -937,7 +1095,7 @@ class Desktop:
 
                 self._run(task)
 
-            ttk.Button(actions, text=f"Regeln an {selected} senden",
+            ttk.Button(actions, text=f"Regeln an {provider_name} senden",
                        command=send).pack(side=tk.LEFT)
             ttk.Button(actions, text="Abbrechen", command=preview.destroy).pack(
                 side=tk.LEFT, padx=4
@@ -948,6 +1106,8 @@ class Desktop:
         ttk.Button(window, text="Regelvorschau…", command=preview_and_send).grid(
             row=4, column=1, padx=8, pady=8, sticky=tk.E
         )
+        login_button = ttk.Button(window, text="Mit GitHub anmelden…", command=login_github)
+        login_button.grid(row=1, column=2, padx=8, pady=4, sticky=tk.E)
         provider_box.bind("<<ComboboxSelected>>", update_provider)
         update_provider()
 
@@ -960,13 +1120,14 @@ class Desktop:
     ) -> None:
         """Show model changes as plain text and require explicit local acceptance."""
         window = tk.Toplevel(self.root)
-        window.title(f"KI-Diff – {provider} / {model}")
         window.geometry("980x700")
         duplicate_count = sum(
             mapping_diff(current, rule) == ""
             for rule in relevant
         )
-        message = f"Anbieter: {provider} · Modell: {model}"
+        provider_name = "GitHub Copilot" if provider == COPILOT_PROVIDER else provider
+        window.title(f"KI-Diff – {provider_name} / {model}")
+        message = f"Anbieter: {provider_name} · Modell: {model}"
         if duplicate_count:
             message += f" · {duplicate_count} identische Bestandsregel(n) erkannt"
         message += "\nKI-Hinweise (ungeprüft): " + (

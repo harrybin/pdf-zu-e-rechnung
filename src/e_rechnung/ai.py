@@ -1,12 +1,15 @@
-"""Explicit, rule-only suggestions from fixed OpenAI and Anthropic API endpoints."""
+"""Explicit, rule-only suggestions from OpenAI, Anthropic, or GitHub Copilot."""
 
+import asyncio
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import unified_diff
 from importlib.resources import files
+from threading import Event
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .invoice import HEADER, LINE, InvoiceError
@@ -19,6 +22,7 @@ API_URLS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
 }
+COPILOT_PROVIDER = "github-copilot"
 SYSTEM_PROMPT = (
     "Du prüfst ausschließlich deklarative PDF-Layoutregeln, keine Rechnungen. "
     "Die Eingabe enthält kein PDF, keinen extrahierten PDF-Text und keine Rechnungsentwürfe. "
@@ -39,13 +43,22 @@ class AISuggestion:
     notes: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class CopilotDeviceCode:
+    """GitHub device code exposed by the Copilot SDK."""
+
+    user_code: str
+    verification_uri: str
+    expires_in: int | None
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
 
 
 def _provider(provider: str) -> str:
-    if provider not in API_URLS:
+    if provider not in {*API_URLS, COPILOT_PROVIDER}:
         raise InvoiceError("Unbekannter KI-Anbieter.")
     return provider
 
@@ -104,9 +117,195 @@ def _request_json(
     return parsed
 
 
+def _copilot_client():
+    import os
+
+    from .pdf import app_directory
+
+    os.environ["COPILOT_SKIP_CLI_DOWNLOAD"] = "0"
+    try:
+        from copilot import CopilotClient, RuntimeConnection
+    except ImportError as exc:
+        raise InvoiceError("GitHub Copilot SDK fehlt; Abhängigkeiten installieren.") from exc
+    base_directory = app_directory() / "copilot"
+    base_directory.mkdir(mode=0o700, exist_ok=True)
+    attributes = getattr(base_directory.lstat(), "st_file_attributes", 0)
+    if base_directory.is_symlink() or attributes & 0x400:
+        raise InvoiceError("Der Copilot-SDK-Ordner darf nicht umgeleitet sein.")
+    runtime = RuntimeConnection.for_default(base_directory=str(base_directory))
+    return CopilotClient(mode="empty", runtime=runtime)
+
+
+def _run_copilot(operation):
+    try:
+        return asyncio.run(operation)
+    except InvoiceError:
+        raise
+    except Exception as exc:
+        raise InvoiceError(
+            f"GitHub Copilot SDK fehlgeschlagen ({type(exc).__name__}); "
+            "Anmeldung, Internetverbindung und SDK-Laufzeit prüfen."
+        ) from exc
+
+
+def _copilot_models() -> list[str]:
+    async def fetch() -> list[str]:
+        async with _copilot_client() as client:
+            models = await client.list_models()
+            return sorted({
+                model.id for model in models
+                if isinstance(model.id, str)
+                and re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", model.id)
+            })
+
+    models = _run_copilot(fetch())
+    if not models or len(models) > MAX_MODEL_COUNT:
+        raise InvoiceError("GitHub Copilot lieferte keine gültige Modellliste.")
+    return models
+
+
+def _copilot_suggestion(model: str, content: str) -> str:
+    async def fetch() -> str:
+        async with _copilot_client() as client:
+            async with await client.create_session(
+                model=model,
+                system_message={"mode": "replace", "content": SYSTEM_PROMPT},
+                tools={"available_tools": []},
+            ) as session:
+                response = await session.send_and_wait(content, timeout=120)
+        if response is None:
+            raise InvoiceError("GitHub Copilot lieferte keinen Regelvorschlag.")
+        data = response.data
+        text = getattr(data, "content", None)
+        if not isinstance(text, str) or not text.strip() or getattr(data, "tool_requests", None):
+            raise InvoiceError("GitHub Copilot lieferte keinen reinen Text-Regelvorschlag.")
+        return text
+
+    return _run_copilot(fetch())
+
+
+def copilot_device_login(
+    cancel: Event, on_device_code: Callable[[CopilotDeviceCode], None],
+) -> None:
+    """Authenticate and store a GitHub account through the SDK-managed device flow."""
+    async def sign_in() -> None:
+        from copilot._generated.rpc import (
+            AccountAuthenticateAdvanceRequest,
+            AccountAuthenticateBeginRequest,
+            AccountAuthenticateBeginRequestKind,
+            AccountAuthenticateFailure,
+            AccountAuthenticateFlow,
+            AccountAuthenticateStepKind,
+            AuthenticateMethod,
+            LoginProviderKind,
+        )
+
+        async with _copilot_client() as client:
+            if cancel.is_set():
+                raise InvoiceError("GitHub-Anmeldung abgebrochen.")
+            providers = await client.rpc.account.auth_provider.list()
+            if not any(provider.available and provider.kind == LoginProviderKind.GIT_HUB
+                       for provider in providers):
+                raise InvoiceError("GitHub-Geräteanmeldung ist in dieser SDK-Laufzeit nicht verfügbar.")
+            if cancel.is_set():
+                raise InvoiceError("GitHub-Anmeldung abgebrochen.")
+            flow = await client.rpc.account.authenticate.begin(AccountAuthenticateBeginRequest(
+                kind=AccountAuthenticateBeginRequestKind.GIT_HUB,
+                method=AuthenticateMethod.DEVICE_CODE,
+            ))
+            flow_active = True
+
+            async def advance() -> object:
+                nonlocal flow_active
+                task = asyncio.create_task(client.rpc.account.authenticate.advance(
+                    AccountAuthenticateAdvanceRequest(flow_id=flow.flow_id)
+                ))
+                while not task.done():
+                    if cancel.is_set():
+                        try:
+                            await client.rpc.account.authenticate.cancel(
+                                AccountAuthenticateFlow(flow_id=flow.flow_id)
+                            )
+                            flow_active = False
+                        finally:
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                        raise InvoiceError("GitHub-Anmeldung abgebrochen.")
+                    await asyncio.sleep(0.1)
+                if cancel.is_set():
+                    await client.rpc.account.authenticate.cancel(
+                        AccountAuthenticateFlow(flow_id=flow.flow_id)
+                    )
+                    flow_active = False
+                    raise InvoiceError("GitHub-Anmeldung abgebrochen.")
+                return task.result()
+
+            try:
+                while True:
+                    step = await advance()
+                    if step.kind == AccountAuthenticateStepKind.DEVICE_CODE:
+                        uri = step.verification_uri
+                        code = step.user_code
+                        if not isinstance(uri, str) or not isinstance(code, str):
+                            raise InvoiceError("Copilot SDK lieferte ungültige Geräteanmeldedaten.")
+                        try:
+                            parsed_uri = urlparse(uri)
+                        except ValueError as exc:
+                            raise InvoiceError(
+                                "Copilot SDK lieferte ungültige Geräteanmeldedaten."
+                            ) from exc
+                        if (
+                            parsed_uri.scheme != "https" or parsed_uri.netloc != "github.com"
+                            or parsed_uri.path != "/login/device" or parsed_uri.query
+                            or parsed_uri.fragment
+                            or not re.fullmatch(r"[A-Za-z0-9]{4}-[A-Za-z0-9]{4}", code)
+                        ):
+                            raise InvoiceError("Copilot SDK lieferte ungültige Geräteanmeldedaten.")
+                        on_device_code(CopilotDeviceCode(code, uri, step.expires_in))
+                        continue
+                    if step.kind == AccountAuthenticateStepKind.COMPLETED:
+                        flow_active = False
+                        return
+                    if step.kind == AccountAuthenticateStepKind.PLAINTEXT_CONSENT_REQUIRED:
+                        raise InvoiceError(
+                            "GitHub-Anmeldung erfordert unverschlüsselte Token-Speicherung; "
+                            "diese wird nicht automatisch erlaubt."
+                        )
+                    if step.kind == AccountAuthenticateStepKind.FAILED:
+                        flow_active = False
+                        messages = {
+                            AccountAuthenticateFailure.CANCELLED: "GitHub-Anmeldung abgebrochen.",
+                            AccountAuthenticateFailure.GITHUB_VERIFICATION_UNAVAILABLE:
+                                "GitHub-Geräteanmeldung ist derzeit nicht verfügbar.",
+                            AccountAuthenticateFailure.INTERACTION_REQUIRED:
+                                "GitHub-Anmeldung benötigt weitere Eingaben.",
+                            AccountAuthenticateFailure.STORAGE_DECLINED:
+                                "GitHub-Konto wurde nicht gespeichert.",
+                            AccountAuthenticateFailure.TENANT_DENIED:
+                                "GitHub-Anmeldung wurde durch eine Organisationsrichtlinie abgelehnt.",
+                            AccountAuthenticateFailure.UNAVAILABLE:
+                                "GitHub-Anmeldung ist nicht verfügbar.",
+                        }
+                        raise InvoiceError(messages.get(
+                            step.reason, "GitHub-Anmeldung ist fehlgeschlagen."
+                        ))
+                    raise InvoiceError(
+                        "Copilot SDK lieferte einen nicht unterstützten Anmeldeschritt."
+                    )
+            finally:
+                if flow_active:
+                    await client.rpc.account.authenticate.cancel(
+                        AccountAuthenticateFlow(flow_id=flow.flow_id)
+                    )
+
+    _run_copilot(sign_in())
+
+
 def list_models(provider: str, api_key: str) -> list[str]:
     """Fetch a provider's available model identifiers only after the user requests it."""
     provider = _provider(provider)
+    if provider == COPILOT_PROVIDER:
+        return _copilot_models()
     key = _credentials(api_key)
     path = "/models"
     if provider == "anthropic":
@@ -222,12 +421,14 @@ def suggest_mapping(
 ) -> AISuggestion:
     """Send only the user-previewed mapping context and validate the model response."""
     provider = _provider(provider)
-    key = _credentials(api_key)
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", model):
         raise InvoiceError("Ungültige Modellkennung.")
     content = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     if len(content.encode("utf-8")) > MAX_CONTEXT_BYTES:
         raise InvoiceError("Regelvorschau überschreitet 192 KiB.")
+    if provider == COPILOT_PROVIDER:
+        return _answer(_copilot_suggestion(model, content))
+    key = _credentials(api_key)
     if provider == "openai":
         response = _request_json(provider, key, "/chat/completions", {
             "model": model,
@@ -242,7 +443,7 @@ def suggest_mapping(
             text = response["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise InvoiceError("OpenAI-Antwort enthält keinen Regelvorschlag.") from exc
-    else:
+    elif provider == "anthropic":
         response = _request_json(provider, key, "/messages", {
             "model": model,
             "system": SYSTEM_PROMPT,

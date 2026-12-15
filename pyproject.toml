@@ -12,6 +12,7 @@ dependencies = [
     "iso4217==1.16.20260101",
     "jsonschema==4.26.0",
     "lxml==6.1.1",
+    "microsoft-copilot-sdk==2.0.12",
     "pdfplumber==0.11.11",
     "pillow==13.0.0",
     "pypdf==6.7.5",
