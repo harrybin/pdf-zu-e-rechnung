@@ -19,6 +19,7 @@ dependencies = [
     "pypdfium2==5.15.2",
     "python-stdnum==2.2",
     "saxonche==13.1.1",
+    "tkinterdnd2==0.7.0",
 ]
 
 [dependency-groups]

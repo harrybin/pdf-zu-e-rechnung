@@ -3,15 +3,18 @@
 import json
 import logging
 import os
+import sys
 import tkinter as tk
 import webbrowser
 from collections.abc import Callable
+from importlib.resources import as_file, files
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
+from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from .ai import (
     COPILOT_PROVIDER,
@@ -57,7 +60,6 @@ class Desktop:
         self.cancel = Event()
         self.worker: Thread | None = None
         self.active_index = 0
-        self.ai_keys: dict[str, str] = {}
         self.ai_models: dict[str, list[str]] = {}
         self.ai_signed_in = False
         self.busy_status = tk.StringVar(value="Keine PDFs gewählt.")
@@ -65,7 +67,7 @@ class Desktop:
         self.editor_label = tk.StringVar()
         self.value = tk.StringVar()
         self.batch_count = tk.StringVar(value="0 / 50 PDFs")
-        self.commands: list[ttk.Button] = []
+        self.commands: list[ttk.Button | ttk.Menubutton] = []
         self.workflow_steps: list[tuple[ttk.Frame, ttk.Label, ttk.Label, ttk.Label]] = []
         self._layout()
         if recovered:
@@ -76,6 +78,13 @@ class Desktop:
 
     def _layout(self) -> None:
         self.root.title("PDF zu E-Rechnung – lokaler EN-16931-Pilot")
+        with as_file(files("e_rechnung").joinpath("app-icon.png")) as path:
+            self._window_icon = tk.PhotoImage(master=self.root, file=str(path))
+            self.root.iconphoto(True, self._window_icon)
+        if sys.platform == "win32":
+            with as_file(files("e_rechnung").joinpath("app-icon.ico")) as path:
+                self.root.iconbitmap(str(path))
+                self.root.iconbitmap(default=str(path))
         self.root.geometry("1220x780")
         self.root.minsize(1000, 700)
         self._configure_theme()
@@ -117,21 +126,29 @@ class Desktop:
             self.commands.append(button)
 
         add_action("PDFs wählen…", self.open_batch, "Primary.TButton")
-        add_action("PDF-Text", self.show_text)
-        add_action("Mapping importieren…", self.load_mapping)
-        add_action("Zuordnung merken…", self.remember)
-        add_action("Regeln verwalten", self.manage)
-        add_action("Mappings per KI erstellen…", self.ai_mapping)
+        add_action("Mappings per KI erstellen…", self.ai_mapping, "Primary.TButton")
         ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=7)
         add_action("CII-XML freigeben…", lambda: self.start_export(True), "Export.TButton")
         add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
+        more = ttk.Menubutton(bar, text="Weitere Aktionen")
+        menu = tk.Menu(more, tearoff=False)
+        for label, action in (
+            ("Zuordnung merken…", self.remember),
+            ("Regeln verwalten", self.manage),
+            ("Mapping importieren…", self.load_mapping),
+            ("PDF-Text", self.show_text),
+        ):
+            menu.add_command(label=label, command=lambda fn=action: self._action(fn))
+        more.configure(menu=menu)
+        more.pack(side=tk.LEFT, padx=3)
+        self.commands.append(more)
         ttk.Button(bar, text="Abbrechen", command=self.cancel.set).pack(side=tk.RIGHT, padx=3)
 
         listing = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
         listing.pack(fill=tk.X, padx=14, pady=(0, 8))
         listing_heading = ttk.Frame(listing, style="Surface.TFrame")
         listing_heading.pack(fill=tk.X, pady=(0, 5))
-        ttk.Label(listing_heading, text="Belegstapel", style="SectionTitle.TLabel").pack(
+        ttk.Label(listing_heading, text="Belegstapel - PDFs hierher ziehen", style="SectionTitle.TLabel").pack(
             side=tk.LEFT
         )
         ttk.Label(
@@ -141,6 +158,9 @@ class Desktop:
             ("file", "PDF", 290), ("state", "Status", 125), ("xml", "CII", 110),
             ("pdfa", "PDF/A-3b", 100), ("fidelity", "Inhaltstreue", 120), ("msg", "Hinweis", 350),
         ), 3)
+        for target in (listing, listing_heading, *listing_heading.winfo_children(), self.batch):
+            target.drop_target_register(DND_FILES)
+            target.dnd_bind("<<Drop>>", self._drop_pdfs)
         self.batch.bind("<<TreeviewSelect>>", lambda _: self._show_document())
         ttk.Label(
             self.root, textvariable=self.info, style="Info.TLabel",
@@ -398,13 +418,15 @@ class Desktop:
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         return tree
 
-    def _action(self, action: Callable[[], None]) -> None:
+    def _action(self, action: Callable[[], None]) -> bool:
         try:
             action()
+            return True
         except InvoiceError as exc:
             messagebox.showwarning("Lokale Prüfung", str(exc), parent=self.root)
         except OSError:
             messagebox.showerror("Lokaler Zugriff", "Datei oder Ordner nicht zugänglich.", parent=self.root)
+        return False
 
     def _drain(self) -> None:
         try:
@@ -460,6 +482,18 @@ class Desktop:
         selected = filedialog.askopenfilenames(filetypes=[("PDF", "*.pdf")], parent=self.root)
         if selected:
             self.load_paths(tuple(Path(path) for path in selected))
+
+    def _drop_pdfs(self, event) -> str:
+        def load() -> None:
+            try:
+                paths = tuple(Path(path) for path in self.root.tk.splitlist(event.data))
+            except tk.TclError as exc:
+                raise InvoiceError("Die abgelegten Dateien konnten nicht gelesen werden.") from exc
+            if not paths or any(path.suffix.casefold() != ".pdf" for path in paths):
+                raise InvoiceError("Bitte ausschließlich PDF-Dateien ablegen; keine Datei übernommen.")
+            self.load_paths(paths)
+
+        return COPY if self._action(load) else REFUSE_DROP
 
     def load_paths(self, paths: tuple[Path, ...]) -> None:
         """Start the same inspection path for a concrete file selection."""
@@ -819,62 +853,39 @@ class Desktop:
         window.title("Mappings per KI erstellen")
         window.transient(self.root)
         window.grab_set()
-        providers = {
-            "OpenAI": "openai",
-            "Anthropic": "anthropic",
-            "GitHub Copilot": COPILOT_PROVIDER,
-        }
-        provider = tk.StringVar(value="OpenAI")
-        api_key = tk.StringVar()
         model = tk.StringVar()
-        ttk.Label(window, text="Anbieter").grid(row=0, column=0, sticky=tk.W, padx=8, pady=4)
-        provider_box = ttk.Combobox(
-            window, textvariable=provider,
-            values=tuple(providers), state="readonly",
-            width=24,
+        ttk.Label(
+            window,
+            text=(
+                "GitHub Copilot prüft und verbessert vorhandene Layoutregeln.\n"
+                "1. Aussteller und mindestens ein eindeutig gefundenes Feld im PDF bestätigen.\n"
+                "2. Bei GitHub anmelden und Modelle abrufen.\n"
+                "3. Regelvorschau prüfen und das Senden ausdrücklich bestätigen.\n"
+                "4. KI-Vorschlag übernehmen, Werte prüfen und unter "
+                "Weitere Aktionen > Zuordnung merken speichern.\n"
+                "Ein vollständiges Mapping kann ohne Rechnungstext nicht garantiert werden."
+            ),
+            wraplength=650,
+            justify=tk.LEFT,
+        ).grid(row=0, column=0, columnspan=3, sticky=tk.W, padx=8, pady=8)
+        status = tk.StringVar()
+        ttk.Label(window, textvariable=status).grid(
+            row=1, column=0, columnspan=2, sticky=tk.W, padx=8, pady=4
         )
-        provider_box.grid(row=0, column=1, sticky=tk.W, padx=8, pady=4)
-        key_label = ttk.Label(window, text="API-Key")
-        key_label.grid(row=1, column=0, sticky=tk.W, padx=8, pady=4)
-        key_entry = ttk.Entry(window, textvariable=api_key, show="*", width=48)
-        key_entry.grid(row=1, column=1, sticky=tk.EW, padx=8, pady=4)
-        help_text = tk.StringVar(
-            value="Der Schlüssel bleibt bis Programmende im Arbeitsspeicher."
-        )
-        ttk.Label(window, textvariable=help_text).grid(
-            row=2, column=0, columnspan=3, sticky=tk.W, padx=8, pady=2
-        )
-        ttk.Label(window, text="Modell").grid(row=3, column=0, sticky=tk.W, padx=8, pady=4)
+        ttk.Label(window, text="Modell").grid(row=2, column=0, sticky=tk.W, padx=8, pady=4)
         model_box = ttk.Combobox(
             window, textvariable=model, values=(), state="readonly", width=48
         )
-        model_box.grid(row=3, column=1, sticky=tk.EW, padx=8, pady=4)
+        model_box.grid(row=2, column=1, sticky=tk.EW, padx=8, pady=4)
         window.columnconfigure(1, weight=1)
 
-        def selected_provider() -> str:
-            return providers[provider.get()]
-
-        def update_provider(_event=None) -> None:
-            selected = selected_provider()
-            if selected == COPILOT_PROVIDER:
-                key_label.configure(text="GitHub-Status")
-                key_entry.configure(state="readonly", show="")
-                api_key.set(
-                    "GitHub-Konto im Copilot SDK angemeldet"
-                    if self.ai_signed_in else "Anmeldung und Konto werden vom SDK verwaltet"
-                )
-                help_text.set(
-                    "Die App startet die Geräteanmeldung und lädt die SDK-Laufzeit bei Bedarf."
-                )
-                login_button.state(["!disabled"])
-                login_button.configure(text="Mit GitHub anmelden…")
-            else:
-                key_label.configure(text="API-Key")
-                key_entry.configure(state="normal", show="*")
-                api_key.set(self.ai_keys.get(selected, ""))
-                help_text.set("Der Schlüssel bleibt bis Programmende im Arbeitsspeicher.")
-                login_button.state(["disabled"])
-            models = self.ai_models.get(selected, [])
+        def update_status() -> None:
+            status.set(
+                "GitHub-Konto im Copilot SDK angemeldet"
+                if self.ai_signed_in else "GitHub-Anmeldung wird vom Copilot SDK verwaltet."
+            )
+            login_button.state(["!disabled"])
+            models = self.ai_models.get(COPILOT_PROVIDER, [])
             model_box.configure(values=models)
             model.set(models[0] if models else "")
 
@@ -936,16 +947,22 @@ class Desktop:
                 if auth_window.winfo_exists():
                     auth_window.destroy()
                 self.ai_signed_in = True
-                if window.winfo_exists() and selected_provider() == COPILOT_PROVIDER:
-                    update_provider()
+                if window.winfo_exists():
+                    update_status()
                 self.busy_status.set("GitHub-Anmeldung im Copilot SDK abgeschlossen.")
 
             def fail_login(error: str) -> None:
                 if auth_window.winfo_exists():
                     auth_window.destroy()
                 if window.winfo_exists():
-                    update_provider()
+                    update_status()
                     self._ai_error(error)
+
+            def finish_cancel() -> None:
+                if auth_window.winfo_exists():
+                    auth_window.destroy()
+                if window.winfo_exists():
+                    update_status()
 
             def task() -> None:
                 try:
@@ -961,8 +978,7 @@ class Desktop:
                     if not self.cancel.is_set():
                         self.jobs.put(finish_login)
                     else:
-                        self.jobs.put(lambda: auth_window.destroy()
-                                      if auth_window.winfo_exists() else None)
+                        self.jobs.put(finish_cancel)
 
             login_button.state(["disabled"])
             self._run(task)
@@ -970,69 +986,39 @@ class Desktop:
         def load_models() -> None:
             if self.worker is not None:
                 return
-            selected = selected_provider()
-            secret = (
-                self.ai_keys.get(selected, "")
-                if selected == COPILOT_PROVIDER else api_key.get()
-            )
-            if selected != COPILOT_PROVIDER and not secret.strip():
-                message = (
-                    "API-Key eingeben."
-                )
-                messagebox.showwarning("KI-Anmeldung", message, parent=window)
-                return
-            if selected != COPILOT_PROVIDER:
-                self.ai_keys[selected] = secret
             fetch_button.state(["disabled"])
 
             def task() -> None:
                 try:
-                    models = list_models(selected, secret)
+                    models = list_models(COPILOT_PROVIDER, "")
                 except InvoiceError as exc:
                     if not self.cancel.is_set():
                         self.jobs.put(lambda error=str(exc): self._ai_error(error))
                 else:
                     if not self.cancel.is_set():
-                        self.jobs.put(lambda: update_models(selected, models))
+                        self.jobs.put(lambda: update_models(models))
                 finally:
                     self.jobs.put(
                         lambda: fetch_button.state(["!disabled"])
                         if window.winfo_exists() else None
                     )
 
-            def update_models(provider_id: str, available: list[str]) -> None:
-                self.ai_models[provider_id] = available
-                if provider_id == COPILOT_PROVIDER:
-                    self.ai_signed_in = True
-                if window.winfo_exists() and selected_provider() == provider_id:
-                    model_box.configure(values=available)
-                    model.set(available[0])
-                    if provider_id == COPILOT_PROVIDER:
-                        update_provider()
-                    provider_name = next(
-                        name for name, value in providers.items() if value == provider_id
-                    )
-                    self.busy_status.set(f"{len(available)} Modelle von {provider_name} geladen.")
+            def update_models(available: list[str]) -> None:
+                self.ai_models[COPILOT_PROVIDER] = available
+                self.ai_signed_in = True
+                if window.winfo_exists():
+                    update_status()
+                    self.busy_status.set(f"{len(available)} GitHub-Copilot-Modelle geladen.")
 
             self._run(task)
 
         def preview_and_send() -> None:
             if self.worker is not None:
                 return
-            selected, selected_model = selected_provider(), model.get()
-            secret = (
-                self.ai_keys.get(selected, "")
-                if selected == COPILOT_PROVIDER else api_key.get()
-            )
-            if (
-                selected != COPILOT_PROVIDER and not secret.strip()
-            ) or selected_model not in self.ai_models.get(selected, []):
-                message = (
-                    "Modellliste abrufen."
-                    if selected == COPILOT_PROVIDER else "API-Key eingeben und Modellliste abrufen."
-                )
+            selected_model = model.get()
+            if selected_model not in self.ai_models.get(COPILOT_PROVIDER, []):
                 messagebox.showwarning(
-                    "KI-Regelvorschlag", message, parent=window,
+                    "KI-Regelvorschlag", "Zuerst die Modellliste abrufen.", parent=window,
                 )
                 return
             doc = self._document()
@@ -1046,17 +1032,14 @@ class Desktop:
                 if rule["selector"]["issuer"]["text"].casefold() == issuer
             ]
             context = rule_context(current, relevant)
-            if selected != COPILOT_PROVIDER:
-                self.ai_keys[selected] = secret
-            provider_name = next(name for name, value in providers.items() if value == selected)
             preview = tk.Toplevel(window)
-            preview.title(f"KI-Regelvorschau – {provider_name} / {selected_model}")
+            preview.title(f"KI-Regelvorschau – GitHub Copilot / {selected_model}")
             preview.transient(window)
             preview.grab_set()
             ttk.Label(
                 preview, wraplength=800, padding=8,
-                text=(f"Nur die folgende Systemanweisung und Regel-Spezifikation gehen an "
-                      f"{provider_name}. "
+                text=("Nur die folgende Systemanweisung und Regel-Spezifikation gehen an "
+                      "GitHub Copilot. "
                       "PDF, extrahierter PDF-Text und Rechnungsentwurf bleiben lokal. "
                       "Die Übertragung startet erst mit dem Button unten."),
             ).pack(fill=tk.X)
@@ -1083,33 +1066,33 @@ class Desktop:
                     try:
                         if self.cancel.is_set():
                             return
-                        result = suggest_mapping(selected, secret, selected_model, context)
+                        result = suggest_mapping(COPILOT_PROVIDER, "", selected_model, context)
                     except InvoiceError as exc:
                         if not self.cancel.is_set():
                             self.jobs.put(lambda error=str(exc): self._ai_error(error))
                     else:
                         if not self.cancel.is_set():
                             self.jobs.put(lambda: self._show_ai_diff(
-                                doc, current, relevant, result, selected, selected_model
+                                doc, current, relevant, result, COPILOT_PROVIDER, selected_model
                             ))
 
                 self._run(task)
 
-            ttk.Button(actions, text=f"Regeln an {provider_name} senden",
+            ttk.Button(actions, text="Regeln an GitHub Copilot senden",
                        command=send).pack(side=tk.LEFT)
             ttk.Button(actions, text="Abbrechen", command=preview.destroy).pack(
                 side=tk.LEFT, padx=4
             )
 
         fetch_button = ttk.Button(window, text="Modelle abrufen…", command=load_models)
-        fetch_button.grid(row=4, column=0, padx=8, pady=8, sticky=tk.W)
-        ttk.Button(window, text="Regelvorschau…", command=preview_and_send).grid(
-            row=4, column=1, padx=8, pady=8, sticky=tk.E
+        fetch_button.grid(row=3, column=0, padx=8, pady=8, sticky=tk.W)
+        ttk.Button(window, text="Regelvorschau und KI-Anfrage…",
+                   command=lambda: self._action(preview_and_send)).grid(
+            row=3, column=1, padx=8, pady=8, sticky=tk.E
         )
         login_button = ttk.Button(window, text="Mit GitHub anmelden…", command=login_github)
         login_button.grid(row=1, column=2, padx=8, pady=4, sticky=tk.E)
-        provider_box.bind("<<ComboboxSelected>>", update_provider)
-        update_provider()
+        update_status()
 
     def _ai_error(self, message: str) -> None:
         messagebox.showwarning("KI-Regelvorschlag", message, parent=self.root)
@@ -1132,6 +1115,10 @@ class Desktop:
             message += f" · {duplicate_count} identische Bestandsregel(n) erkannt"
         message += "\nKI-Hinweise (ungeprüft): " + (
             " | ".join(suggestion.notes) if suggestion.notes else "keine"
+        )
+        message += (
+            "\nNach der Übernahme die Werte prüfen und bestätigen; anschließend über "
+            "Weitere Aktionen > Zuordnung merken lokal speichern."
         )
         ttk.Label(window, text=message, wraplength=950, padding=8).pack(fill=tk.X)
         applicable = matches(doc.rows, suggestion.mapping)
@@ -1173,67 +1160,12 @@ class Desktop:
             self._draft_changed(doc)
             window.destroy()
 
-        def accept_and_remember() -> None:
-            if not messagebox.askyesno(
-                "Vollständiges KI-Mapping merken",
-                "Eindeutige Vorschläge prüfen und das vollständige Mapping samt Layoutregel "
-                "lokal speichern? Mehrdeutige oder fehlende Werte werden nicht bestätigt.",
-                parent=window,
-            ):
-                return
-            if any(doc.draft.header.values()) or any(doc.draft.lines):
-                if not messagebox.askyesno(
-                    "Vorschau ersetzen",
-                    "Bestehende Bestätigungen für dieses PDF vor dem KI-Mapping verwerfen?",
-                    parent=window,
-                ):
-                    return
-                doc.draft = Draft({}, ())
-            try:
-                review = proposals(doc.rows, relevant, suggestion.mapping)
-                doc.imported = suggestion.mapping
-                doc.apply_review(review)
-
-                updates = []
-                for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
-                    for key in HEADER if index < 0 else LINE:
-                        field = self._field(doc, index, key)
-                        if key not in values and field.state == Status.SUGGESTED:
-                            updates.append((values, key, chosen(field.candidates[0].text, field)))
-                for values, key, value in updates:
-                    values[key] = value
-                self._draft_changed(doc)
-
-                mapping = learn(doc.rows, doc.review, doc.draft, doc.imported)
-                self.store.remember(mapping)
-                learned = [rule for _, rule in self.store.list()]
-                doc.imported = None
-                doc.apply_review(proposals(doc.rows, learned))
-                self.batch.selection_set(str(self.documents.index(doc)))
-                self._draft_changed(doc)
-            except InvoiceError as exc:
-                self._ai_error(str(exc))
-                return
-            self.busy_status.set(
-                "Vollständiges KI-Mapping geprüft und Layoutregel lokal gespeichert. "
-                "Der nächste Durchlauf kann die Regel ohne KI verwenden."
-            )
-            window.destroy()
-
         use_button = ttk.Button(
             actions, text="Für dieses PDF als Vorschau übernehmen", command=accept
         )
         use_button.pack(side=tk.LEFT)
-        if not applicable or not diff:
+        if not applicable:
             use_button.state(["disabled"])
-        remember_button = ttk.Button(
-            actions,
-            text="Als vollständige Regel übernehmen und speichern",
-            command=accept_and_remember,
-        )
-        remember_button.pack(side=tk.LEFT, padx=4)
-        if not applicable or not diff:
-            remember_button.state(["disabled"])
         ttk.Button(actions, text="Nicht übernehmen", command=window.destroy).pack(
             side=tk.LEFT, padx=4
         )
@@ -1481,7 +1413,7 @@ def _runtime() -> Path:
 
 def main() -> None:
     """Start the local graphical pilot."""
-    root = tk.Tk()
+    root = TkinterDnD.Tk()
     try:
         root_path = app_directory()
         runtime = _runtime()

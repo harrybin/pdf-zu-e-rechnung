@@ -1,6 +1,7 @@
 """Validate batch limits, failure isolation and the native Windows UI start path."""
 
 import shutil
+import sys
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -10,10 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 from reportlab.pdfgen import canvas
+from tkinterdnd2 import TkinterDnD
 
-from e_rechnung.batch import State, inspect_batch, queue_documents
+from e_rechnung.ai import COPILOT_PROVIDER, AISuggestion
+from e_rechnung.batch import State, chosen, inspect_batch, queue_documents
 from e_rechnung.desktop import Desktop
-from e_rechnung.invoice import InvoiceError
+from e_rechnung.extract import proposals
+from e_rechnung.invoice import InvoiceError, Origin, Status, Value
 
 
 def test_batch_50_and_51_are_handled_without_partial_intake(sample, tmp_path):
@@ -45,11 +49,28 @@ def test_blank_page_is_not_an_invoice(tmp_path):
 
 
 @pytest.mark.ui
-def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path):
-    root = tk.Tk()
+def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
     root.withdraw()
     try:
+        icons = []
+        bitmaps = []
+        iconphoto, iconbitmap = root.iconphoto, root.iconbitmap
+
+        def capture_icon(*args, **kwargs):
+            icons.append((args, kwargs))
+            return iconphoto(*args, **kwargs)
+
+        def capture_bitmap(*args, **kwargs):
+            bitmaps.append((args, kwargs))
+            return iconbitmap(*args, **kwargs)
+
+        monkeypatch.setattr(root, "iconphoto", capture_icon)
+        monkeypatch.setattr(root, "iconbitmap", capture_bitmap)
         app = Desktop(root, tmp_path, tmp_path)
+        assert icons == [((True, app._window_icon), {})]
+        if sys.platform == "win32":
+            assert len(bitmaps) == 2 and bitmaps[1][1]["default"].endswith("app-icon.ico")
         assert "textbasierte PDFs" in app.info.get()
         assert any(
             button.cget("text").startswith("Mappings per KI erstellen")
@@ -92,8 +113,146 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path):
 
 
 @pytest.mark.ui
+def test_drop_loads_multiple_pdfs_and_rejects_invalid_batches(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        assert app.batch.dnd_bind("<<Drop>>")
+        first = tmp_path / "first invoice.pdf"
+        second = tmp_path / "second invoice.PDF"
+        shutil.copyfile(sample, first)
+        shutil.copyfile(sample, second)
+        warnings = []
+        monkeypatch.setattr(
+            "e_rechnung.desktop.messagebox.showwarning",
+            lambda _title, message, **_kwargs: warnings.append(message),
+        )
+
+        def drop(paths):
+            data = root.tk.call("format", "%s", root.tk.call("list", *map(str, paths)))
+            return app._drop_pdfs(SimpleNamespace(data=data))
+
+        assert drop([first, second]) == "copy"
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        assert [doc.path for doc in app.documents] == [first, second]
+        assert all(doc.state == State.REVIEW for doc in app.documents)
+
+        assert drop([first, tmp_path / "not-a-pdf.txt"]) == "refuse_drop"
+        assert drop([first, first]) == "refuse_drop"
+        assert drop([tmp_path / f"{index}.pdf" for index in range(51)]) == "refuse_drop"
+        assert len(warnings) == 3
+        assert [doc.path for doc in app.documents] == [first, second]
+        assert drop([first]) == "copy"
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        assert [doc.path for doc in app.documents] == [first]
+        assert app.documents[0].state == State.REVIEW
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        root.geometry("1000x700")
+        root.deiconify()
+        root.update()
+        buttons = {button.cget("text"): button for button in app.commands}
+        assert buttons["Mappings per KI erstellen…"].winfo_ismapped()
+        assert buttons["Weitere Aktionen"].winfo_ismapped()
+        for label in ("Mappings per KI erstellen…", "Weitere Aktionen"):
+            button = buttons[label]
+            assert button.winfo_rootx() + button.winfo_width() <= root.winfo_rootx() + root.winfo_width()
+        assert "PDF-Text" not in buttons
+        menu = root.nametowidget(buttons["Weitere Aktionen"].cget("menu"))
+        assert {menu.entrycget(i, "label") for i in range(menu.index("end") + 1)} == {
+            "PDF-Text", "Mapping importieren…", "Zuordnung merken…", "Regeln verwalten",
+        }
+
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        app.ai_models[COPILOT_PROVIDER] = ["test-model"]
+        warnings = []
+        monkeypatch.setattr(
+            "e_rechnung.desktop.messagebox.showwarning",
+            lambda _title, message, **_kwargs: warnings.append(message),
+        )
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: True)
+        calls = []
+
+        def fake_suggestion(provider, key, model, context):
+            calls.append((provider, key, model))
+            return AISuggestion(context["current_mapping"], ())
+
+        monkeypatch.setattr("e_rechnung.desktop.suggest_mapping", fake_suggestion)
+        buttons["Mappings per KI erstellen…"].invoke()
+        window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        children = window.winfo_children()
+        labels = [str(w.cget("text")) for w in children if isinstance(w, ttk.Label)]
+        assert any("GitHub Copilot" in text for text in labels)
+        assert not any("OpenAI" in text or "Anthropic" in text for text in labels)
+        assert not any(isinstance(w, ttk.Entry) and not isinstance(w, ttk.Combobox)
+                       for w in children)
+        preview = next(w for w in children if isinstance(w, ttk.Button)
+                       and w.cget("text") == "Regelvorschau und KI-Anfrage…")
+        preview.invoke()
+        assert warnings and "Aussteller bestätigen" in warnings[-1]
+        assert calls == []
+
+        doc = app.documents[0]
+        doc.draft.header["BT-27"] = Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)
+        doc.draft.header["BT-1"] = chosen("SYN-001", doc.review.header["BT-1"])
+        preview.invoke()
+        context_window = next(w for w in window.winfo_children() if isinstance(w, tk.Toplevel))
+        assert calls == []
+        actions = next(w for w in context_window.winfo_children() if isinstance(w, ttk.Frame))
+        send = next(w for w in actions.winfo_children() if isinstance(w, ttk.Button)
+                    and w.cget("text") == "Regeln an GitHub Copilot senden")
+        send.invoke()
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert calls == [(COPILOT_PROVIDER, "", "test-model")]
+        diff = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        action_frame = next(w for w in diff.winfo_children() if isinstance(w, ttk.Frame))
+        accept = next(w for w in action_frame.winfo_children() if isinstance(w, ttk.Button)
+                      and w.cget("text") == "Für dieses PDF als Vorschau übernehmen")
+        assert "disabled" not in accept.state()
+        accept.invoke()
+        assert doc.imported is not None
+        assert "BT-1" not in doc.draft.header
+        assert app.store.list() == []
+        for key, value in (("BT-27", "Musterwerk GmbH"), ("BT-1", "SYN-001")):
+            app.fields.selection_set(f"-1:{key}")
+            app.value.set(value)
+            app.confirm_field()
+        app.remember()
+        stored = [mapping for _, mapping in app.store.list()]
+        assert len(stored) == 1
+        assert proposals(doc.rows, stored).header["BT-1"].state == Status.CONFIRMED
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
 def test_release_dialog_keeps_50_documents_and_actions_reachable(tmp_path):
-    root = tk.Tk()
+    root = TkinterDnD.Tk()
     root.withdraw()
     try:
         app = Desktop(root, tmp_path, tmp_path)
@@ -154,7 +313,7 @@ def test_release_dialog_keeps_50_documents_and_actions_reachable(tmp_path):
 @pytest.mark.ui
 @pytest.mark.norm
 def test_native_desktop_exports_an_approved_one_file_batch(sample, draft, tmp_path, monkeypatch):
-    root = tk.Tk()
+    root = TkinterDnD.Tk()
     root.withdraw()
     try:
         app = Desktop(root, tmp_path, Path(".runtime").resolve())
