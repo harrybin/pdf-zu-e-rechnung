@@ -10,6 +10,7 @@ The application source license does not apply to third-party packages, validator
 | SaxonC-HE | Local Schematron XSLT execution | MPL-2.0 for Saxon-HE; [Saxonica](https://www.saxonica.com/saxon-c/index.xml) |
 | pypdf / pypdfium2 / Pillow | PDF object checks and rendering | BSD-3-Clause / Apache-2.0 or BSD-3-Clause for the binding (PDFium and dependencies have separate notices) / HPND; inspect installed wheel notices |
 | jsonschema, iso4217, python-stdnum | Mapping structure and codes | MIT, Public Domain (per wheel metadata), LGPL respectively; pinned in `uv.lock` |
+| Microsoft Copilot SDK | Optional GitHub Copilot integration | MIT; [GitHub Copilot SDK](https://github.com/github/copilot-sdk); bundled runtime has separate notices |
 | FeRD / FNFE-MPE technical files | Profile XSD, XSLT and CodeDB | [FeRD rights and Apache-2.0 technical artifacts](https://www.ferd-net.de/en/ueber-uns/ressourcen-1/veroeffentlichungen/disclaimer-and-rights-of-use-zugferd); no specification prose included |
 | CEN/TC 434 CII validation 1.3.17 | Independent XML checks | [EUPL-1.2 release](https://github.com/ConnectingEurope/eInvoicing-EN16931/releases/tag/validation-1.3.17) |
 | veraPDF CLI, Java | Standalone PDF/A verification | [veraPDF license](https://verapdf.org/license/); Java license per separately installed runtime |
