@@ -9,9 +9,77 @@ from pathlib import Path
 import pytest
 
 from e_rechnung.batch import Document, chosen
-from e_rechnung.extract import Row, Word, geometry, learn, proposals
+from e_rechnung.extract import Row, Word, geometry, learn, map_region, proposals
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import RuleStore, mapping_bytes, parse_mapping
+
+
+def test_region_rule_is_previewed_persisted_and_reused_without_invoice_values(sample, tmp_path):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, ())
+    row = next(row for row in rows if "Invoice Number:" in row.text)
+    mapping = map_region(rows, draft, None, "BT-1", row.page, row.box)
+    review = proposals(rows, imported=mapping)
+    assert review.header["BT-1"].state == Status.SUGGESTED
+    assert review.header["BT-1"].candidates[0].text == "SYN-001"
+    assert b"SYN-001" not in mapping_bytes(mapping)
+    draft.header["BT-1"] = chosen("SYN-001", review.header["BT-1"])
+    store = RuleStore(tmp_path / "regions.sqlite")
+    store.remember(learn(rows, review, draft, mapping))
+    changed = tuple(replace(row, words=tuple(
+        replace(word, text="SYN-999") if word.text == "SYN-001" else word
+        for word in row.words
+    )) for row in rows)
+    reused = proposals(changed, [store.list()[0][1]])
+    assert reused.header["BT-1"].candidates[0].text == "SYN-999"
+    assert reused.header["BT-1"].state == Status.CONFIRMED
+
+
+def test_value_only_region_stays_unconfirmed_and_preserves_existing_rules(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({"BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)}, ())
+    number = next(row for row in rows if "Invoice Number:" in row.text)
+    original = map_region(rows, draft, None, "BT-1", 1, number.box)
+    date_row = next(row for row in rows if "Invoice Date:" in row.text)
+    mapping = map_region(rows, draft, original, "BT-2", 1, date_row.words[-1].box)
+    assert "BT-2" not in original["fields"]
+    assert mapping["fields"]["BT-1"] == original["fields"]["BT-1"]
+    assert "anchor" not in mapping["fields"]["BT-2"]
+    review = proposals(rows, [mapping])
+    assert review.header["BT-2"].state != Status.CONFIRMED
+    assert any(c.text == "2026-11-05" for c in review.header["BT-2"].candidates)
+
+
+def test_region_requires_confirmed_issuer_single_row_and_matching_parser(sample):
+    rows = geometry(sample.read_bytes())
+    row = next(row for row in rows if "Invoice Number:" in row.text)
+    with pytest.raises(InvoiceError, match="Verkäufernamen"):
+        map_region(rows, Draft({}, ()), None, "BT-1", 1, row.box)
+    draft = Draft({"BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)}, ())
+    for box in ((0, 0, 1, 1), (.9, .8, 1, .9)):
+        with pytest.raises(InvoiceError, match="Genau eine Textzeile"):
+            map_region(rows, draft, None, "BT-1", 1, box)
+    with pytest.raises(InvoiceError, match="passenden Wert"):
+        map_region(rows, draft, None, "BT-110", 1, row.box)
+    duplicate = (*rows, next(row for row in rows if row.text == "Musterwerk GmbH"))
+    with pytest.raises(InvoiceError, match="nicht eindeutig"):
+        map_region(duplicate, draft, None, "BT-1", 1, row.box)
+
+
+def test_region_on_table_cell_creates_a_column_rule_not_a_fixed_line_value(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({"BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)}, ())
+    cell_row = next(row for row in rows if "Montage" in row.text)
+    cell = next(word for word in cell_row.words if word.text == "Montage")
+    mapping = map_region(rows, draft, None, "BT-153", 1, cell.box)
+    assert mapping["lines"][0]["columns"]["BT-153"]["anchor"] == "Beschreibung"
+    assert b"Montage" not in mapping_bytes(mapping)
+    assert b"Beratung" not in mapping_bytes(mapping)
+    review = proposals(rows, imported=mapping)
+    assert [line["BT-153"].candidates[0].text for line in review.lines] == ["Montage", "Beratung"]
+    assert all(line["BT-153"].state == Status.SUGGESTED for line in review.lines)
 
 
 @pytest.mark.parametrize("problem", [

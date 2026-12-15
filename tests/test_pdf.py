@@ -10,9 +10,41 @@ from pypdf import PdfReader, PdfWriter
 
 from e_rechnung.cii import XmlValidator, cii_bytes
 from e_rechnung.invoice import InvoiceError, reconcile
-from e_rechnung.pdf import PdfSource, PdfTools, check_attachment, export, pdfa_valid, publish, recover_work
+from e_rechnung.extract import geometry
+from e_rechnung.pdf import (
+    PdfSource, PdfTools, check_attachment, export, pdfa_valid, preview_page, publish, recover_work,
+)
 
 RUNTIME = Path(os.environ.get("ERECHNUNG_RESOURCES", ".runtime")).resolve()
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_preview_coordinates_match_extraction_for_cropped_rotated_pages(sample, tmp_path, rotation):
+    writer = PdfWriter(clone_from=sample)
+    page = writer.pages[0]
+    page.cropbox.lower_left = (20, 200)
+    page.cropbox.upper_right = (570, 780)
+    page.rotate(rotation)
+    cropped = tmp_path / "synthetic-cropped.pdf"
+    writer.write(cropped)
+    original = cropped.read_bytes()
+    source, data = PdfSource.open(cropped)
+    image, count = preview_page(source, 0)
+    assert count == 1
+    expected = (600, 800) if rotation % 180 == 0 else (800, 600)
+    assert image.width / image.height == pytest.approx(expected[0] / expected[1])
+    gray = image.convert("L")
+    for row in geometry(data):
+        x0, y0, x1, y1 = row.box
+        region = gray.crop((int(x0 * image.width), int(y0 * image.height),
+                            int(x1 * image.width) + 1, int(y1 * image.height) + 1))
+        assert region.getextrema()[0] < 180
+    assert cropped.read_bytes() == original
+    with pytest.raises(InvoiceError, match="Seite nicht vorhanden"):
+        preview_page(source, 1)
+    cropped.write_bytes(b"%PDF-changed synthetic fixture")
+    with pytest.raises(InvoiceError):
+        preview_page(source, 0)
 
 
 def test_exclusive_publication(tmp_path):
