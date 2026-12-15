@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import zipfile
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib.resources import files
+from io import BytesIO
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 from uuid import uuid4
@@ -19,6 +21,7 @@ from .invoice import HEADER, LINE, InvoiceError, Parser
 
 MAX_MAPPING_BYTES = 256 * 1024
 MAX_MAPPINGS = 200
+MAX_BUNDLE_BYTES = (MAX_MAPPINGS + 1) * MAX_MAPPING_BYTES
 PARSER_FAMILY = {
     "decimal-comma": "number", "decimal-point": "number", "date-dmy": "date", "date-mdy": "date"
 }
@@ -77,6 +80,7 @@ class Mapping(TypedDict):
     selector: Selector
     fields: dict[str, Rule]
     lines: list[Table]
+    omitted: NotRequired[list[str]]
 
 
 @dataclass(frozen=True)
@@ -135,8 +139,11 @@ def parse_mapping(data: bytes) -> Mapping:
     if not validator.is_valid(parsed) or type(parsed["version"]) is not int:
         raise InvoiceError("Mapping: Struktur stimmt nicht mit Schema v1 überein.")
     mapping = cast(Mapping, parsed)
-    if not mapping["fields"] and not mapping["lines"]:
+    if not mapping["fields"] and not mapping["lines"] and not mapping.get("omitted"):
         raise InvoiceError("Mapping enthält keine Feld- oder Tabellenregeln.")
+    if any(key not in HEADER or HEADER[key].required or key in mapping["fields"]
+           for key in mapping.get("omitted", [])):
+        raise InvoiceError("Mapping: Nur nicht zugeordnete optionale Kopffelder dürfen ausgelassen werden.")
     for mark in [mapping["selector"]["issuer"], *mapping["selector"]["anchors"]]:
         _box(mark["box"])
         _literal(mark["text"])
@@ -189,6 +196,63 @@ def import_mapping(path: Path) -> Mapping:
         raise InvoiceError("Mapping-Datei lokal öffnen fehlgeschlagen.") from exc
 
 
+def mapping_bundle(preview: Mapping | None, rules: list[Mapping]) -> bytes:
+    """Create an exchange archive containing only validated current mappings."""
+    if len(rules) > MAX_MAPPINGS or preview is None and not rules:
+        raise InvoiceError("Keine Zuordnungen zum Export vorhanden oder zu viele Regeln.")
+    output = BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        if preview is not None:
+            archive.writestr("mapping.json", mapping_bytes(parse_mapping(mapping_bytes(preview))))
+        seen = set()
+        for rule in rules:
+            body = mapping_bytes(parse_mapping(mapping_bytes(rule)))
+            digest = sha256(body).hexdigest()
+            if digest not in seen:
+                archive.writestr(f"rules/{digest}.json", body)
+                seen.add(digest)
+    if output.tell() > MAX_BUNDLE_BYTES:
+        raise InvoiceError("Regelarchiv ist zu groß.")
+    return output.getvalue()
+
+
+def import_bundle(path: Path) -> tuple[Mapping | None, list[Mapping]]:
+    """Validate a bounded exchange archive without extracting files."""
+    from .pdf import local_directory
+
+    try:
+        source = path.resolve(strict=True)
+        local_directory(source.parent)
+        with source.open("rb") as stream:
+            data = stream.read(MAX_BUNDLE_BYTES + 1)
+        if len(data) > MAX_BUNDLE_BYTES:
+            raise InvoiceError("Regelarchiv ist zu groß.")
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if not entries or len(entries) > MAX_MAPPINGS + 1:
+                raise InvoiceError("Regelarchiv enthält zu viele oder keine Dateien.")
+            if len({entry.filename for entry in entries}) != len(entries):
+                raise InvoiceError("Regelarchiv enthält doppelte Dateinamen.")
+            preview = None
+            rules = []
+            for entry in entries:
+                match = re.fullmatch(r"rules/([0-9a-f]{64})\.json", entry.filename)
+                if (entry.filename != "mapping.json" and match is None
+                        or entry.file_size > MAX_MAPPING_BYTES or entry.flag_bits & 1
+                        or (entry.external_attr >> 16) & 0o170000 == 0o120000):
+                    raise InvoiceError("Regelarchiv enthält unzulässige Dateien.")
+                mapping = parse_mapping(archive.read(entry))
+                if match is not None:
+                    if sha256(mapping_bytes(mapping)).hexdigest() != match.group(1):
+                        raise InvoiceError("Regelarchiv enthält eine inkonsistente Regelkennung.")
+                    rules.append(mapping)
+                else:
+                    preview = mapping
+            return preview, rules
+    except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
+        raise InvoiceError("Regelarchiv konnte nicht gelesen werden.") from exc
+
+
 class RuleStore:
     """Persist only confirmed layout descriptions, never a draft or extracted values."""
 
@@ -230,6 +294,10 @@ class RuleStore:
                 "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
             connection.execute(
+                "CREATE TABLE IF NOT EXISTS pending_mappings "
+                "(id TEXT PRIMARY KEY, body BLOB NOT NULL)"
+            )
+            connection.execute(
                 "INSERT OR IGNORE INTO mapping_settings VALUES ('retention', '10')"
             )
             connection.execute(
@@ -241,6 +309,43 @@ class RuleStore:
             connection.close()
             raise
         return connection
+
+    def stage(self, mappings: list[Mapping]) -> int:
+        """Store imported mappings as untrusted previews, atomically."""
+        bodies = [mapping_bytes(parse_mapping(mapping_bytes(mapping))) for mapping in mappings]
+        try:
+            with closing(self._connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                inserted = 0
+                for body in bodies:
+                    inserted += connection.execute(
+                        "INSERT OR IGNORE INTO pending_mappings (id, body) VALUES (?, ?)",
+                        (sha256(body).hexdigest(), body),
+                    ).rowcount
+                count, = connection.execute("SELECT COUNT(*) FROM pending_mappings").fetchone()
+                if count > MAX_MAPPINGS + 1:
+                    raise InvoiceError("Zu viele ungeprüfte Importe; zuerst Importe entfernen.")
+            return inserted
+        except sqlite3.Error as exc:
+            raise InvoiceError("Importe konnten nicht lokal vorgemerkt werden.") from exc
+
+    def pending(self) -> list[tuple[str, Mapping]]:
+        """List imported mappings that have not been approved as rules."""
+        try:
+            with closing(self._connect()) as connection:
+                rows = connection.execute("SELECT id, body FROM pending_mappings ORDER BY id").fetchall()
+        except sqlite3.Error as exc:
+            raise InvoiceError("Importe konnten nicht gelesen werden.") from exc
+        return [(key, parse_mapping(body)) for key, body in rows]
+
+    def remove_pending(self, key: str) -> None:
+        """Remove one untrusted import without affecting confirmed rules."""
+        try:
+            with closing(self._connect()) as connection, connection:
+                if not connection.execute("DELETE FROM pending_mappings WHERE id=?", (key,)).rowcount:
+                    raise InvoiceError("Import existiert nicht mehr.")
+        except sqlite3.Error as exc:
+            raise InvoiceError("Import konnte nicht entfernt werden.") from exc
 
     @staticmethod
     def _trim_versions(

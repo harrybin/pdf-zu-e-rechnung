@@ -2,6 +2,8 @@
 
 import tkinter as tk
 from collections.abc import Callable
+from importlib.resources import files
+from math import sqrt
 from tkinter import ttk
 
 from PIL import Image, ImageTk
@@ -9,6 +11,9 @@ from PIL import Image, ImageTk
 from .extract import Box, Row
 from .invoice import InvoiceError
 from .pdf import PdfSource, preview_page
+
+ZOOM_LEVELS = (1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0)
+MAX_PREVIEW_PIXELS = 12_000_000
 
 
 class PdfPreview(ttk.Frame):
@@ -30,7 +35,11 @@ class PdfPreview(ttk.Frame):
         self.photo: ImageTk.PhotoImage | None = None
         self.extent = (0, 0, 1, 1)
         self.start: tuple[float, float] | None = None
+        self.pick_field = ""
         self.pending_resize: str | None = None
+        self.zoom = 1.0
+        self.zoom_label = tk.StringVar(value="100 %")
+        self.render_limit = 0
         self.caption = tk.StringVar(value="Keine PDF-Vorschau")
         controls = ttk.Frame(self)
         controls.pack(fill=tk.X)
@@ -39,20 +48,104 @@ class PdfPreview(ttk.Frame):
         ttk.Label(controls, textvariable=self.caption).pack(side=tk.LEFT, padx=4)
         ttk.Button(controls, text="▶", width=3,
                    command=lambda: action(lambda: self.turn(1))).pack(side=tk.LEFT)
-        ttk.Label(
-            self, text="Blau: zugeordnet · Orange gestrichelt: ohne Regel\n"
-            "Rot: Text ohne Zuordnung · Dick: ausgewähltes Feld\n"
-            "Feld auf Text ziehen oder Feld wählen und Rechteck aufziehen.\n"
-            "Vorher Verkäufername (BT-27) bestätigen. Doppelklick auf Markierung: Feld wählen.",
-            wraplength=420,
-        ).pack(fill=tk.X, pady=4)
-        self.canvas = tk.Canvas(self, background="#d7e0ed", highlightthickness=0, width=420)
-        self.canvas.pack(fill=tk.BOTH, expand=True)
+        ttk.Button(controls, text="−", width=3,
+                   command=lambda: self._change_zoom(-1)).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(controls, textvariable=self.zoom_label, width=6, anchor=tk.CENTER).pack(side=tk.LEFT)
+        ttk.Button(controls, text="+", width=3,
+                   command=lambda: self._change_zoom(1)).pack(side=tk.LEFT)
+        ttk.Button(controls, text="Einpassen", command=self._fit).pack(side=tk.LEFT, padx=4)
+        self.legend_visible = True
+        self.legend_button = ttk.Button(controls, text="Legende ausblenden", command=self._toggle_legend)
+        self.legend_button.pack(side=tk.RIGHT)
+        viewport = ttk.Frame(self)
+        viewport.pack(fill=tk.BOTH, expand=True)
+        viewport.rowconfigure(0, weight=1)
+        viewport.columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(
+            viewport, background="#d7e0ed", highlightthickness=0, borderwidth=0, width=420,
+        )
+        with files("e_rechnung").joinpath("app-relief.png").open("rb") as resource:
+            with Image.open(resource) as relief:
+                self.relief = ImageTk.PhotoImage(
+                    relief.resize((320, 320), Image.Resampling.LANCZOS), master=self.canvas,
+                )
+        self.canvas.grid(row=0, column=0, sticky=tk.NSEW)
+        vertical = ttk.Scrollbar(viewport, orient=tk.VERTICAL, command=self.canvas.yview)
+        vertical.grid(row=0, column=1, sticky=tk.NS)
+        horizontal = ttk.Scrollbar(viewport, orient=tk.HORIZONTAL, command=self.canvas.xview)
+        horizontal.grid(row=1, column=0, sticky=tk.EW)
+        self.canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.legend = tk.Label(
+            self.canvas, justify=tk.LEFT, anchor=tk.NW, background="#ffffed",
+            relief=tk.SOLID, borderwidth=1, padx=6, pady=4, wraplength=190,
+            text="Blau: zugeordnet\nOrange gestrichelt: ohne Regel\n"
+            "Rot: Text ohne Zuordnung\nDick: ausgewähltes Feld\n\n"
+            "Feld auf Text ziehen oder Feld wählen und Bereich markieren. "
+            "Für manuelle Regeln zuerst BT-27 bestätigen. "
+            "Doppelklick auf Markierung: Feld wählen.",
+        )
+        self.legend.place(relx=1, x=-4, y=4, anchor=tk.NE)
+        self.pick_hint = tk.Label(
+            self.canvas, justify=tk.LEFT, background="#e8f1ff", relief=tk.SOLID,
+            borderwidth=1, padx=6, pady=4, wraplength=230,
+        )
         self.canvas.bind("<Configure>", self._resize)
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._motion)
         self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.canvas.bind("<MouseWheel>", self._wheel)
+        self.canvas.bind("<Shift-MouseWheel>", self._wheel_horizontal)
+        self.canvas.bind("<Escape>", lambda _event: self.cancel_pick())
         self.focused = ""
+
+    def begin_pick(self, field: str) -> None:
+        """Enable a single explicit click-to-map action."""
+        self.pick_field = field
+        self.focused = field
+        self.pick_hint.configure(
+            text=f"{field.split(':', 1)[1]}: Text im PDF anklicken oder Bereich aufziehen. Esc bricht ab."
+        )
+        self.pick_hint.place(x=4, y=4, anchor=tk.NW)
+        self.canvas.configure(cursor="crosshair")
+        self.canvas.focus_set()
+
+    def cancel_pick(self) -> None:
+        self.pick_field = ""
+        self.pick_hint.place_forget()
+        self.canvas.configure(cursor="")
+
+    def _change_zoom(self, direction: int) -> None:
+        if self.image is None:
+            return
+        if direction > 0:
+            self.zoom = next((level for level in ZOOM_LEVELS if level > self.zoom + 1e-6), ZOOM_LEVELS[-1])
+        else:
+            self.zoom = next((level for level in reversed(ZOOM_LEVELS) if level < self.zoom - 1e-6), 1.0)
+        self.draw()
+
+    def _fit(self) -> None:
+        self.zoom = 1.0
+        self.draw()
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+
+    def _wheel(self, event: tk.Event) -> str:
+        self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _wheel_horizontal(self, event: tk.Event) -> str:
+        self.canvas.xview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _toggle_legend(self) -> None:
+        self.legend_visible = not self.legend_visible
+        if self.legend_visible:
+            self.legend.place(relx=1, x=-4, y=4, anchor=tk.NE)
+        else:
+            self.legend.place_forget()
+        self.legend_button.configure(
+            text="Legende ausblenden" if self.legend_visible else "Legende anzeigen"
+        )
 
     def show(
         self, source: PdfSource | None, rows: tuple[Row, ...],
@@ -62,9 +155,12 @@ class PdfPreview(ttk.Frame):
         changed = source != self.source
         self.source, self.rows, self.overlays, self.focused = source, rows, overlays, focused
         if changed:
+            self.cancel_pick()
             self.page, self.count, self.image = 0, 0, None
+            self.zoom, self.render_limit = 1.0, 0
         if source is not None and self.image is None:
             self.photo = None
+            self.render_limit = 0
             try:
                 self.image, self.count = preview_page(source, self.page)
             except InvoiceError as exc:
@@ -79,6 +175,7 @@ class PdfPreview(ttk.Frame):
         if self.source is not None and 0 <= self.page + offset < self.count:
             self.page += offset
             self.image = None
+            self.render_limit = 0
             self.changed()
 
     def _resize(self, _event: tk.Event) -> None:
@@ -90,16 +187,38 @@ class PdfPreview(ttk.Frame):
         """Fit the page and draw non-obscuring positional outlines."""
         self.pending_resize = None
         self.canvas.delete("all")
-        if self.image is None:
-            return
         width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
-        scale = min(width / self.image.width, height / self.image.height)
+        self.canvas.create_image(
+            width // 2, height // 2, image=self.relief, tags=("background_relief",),
+        )
+        if self.image is None:
+            self.canvas.configure(scrollregion=(0, 0, 0, 0))
+            self.zoom_label.set(f"{self.zoom:.0%}".replace("%", " %"))
+            return
+        fit = min(width / self.image.width, height / self.image.height)
+        scale = min(fit * self.zoom, sqrt(MAX_PREVIEW_PIXELS / (self.image.width * self.image.height)))
+        self.zoom = scale / fit
+        self.zoom_label.set(f"{self.zoom:.0%}".replace("%", " %"))
         size = (max(1, int(self.image.width * scale)), max(1, int(self.image.height * scale)))
+        target = min(3600, ((max(size) + 399) // 400) * 400)
+        if (self.source is not None and target > max(self.image.size)
+                and target > self.render_limit):
+            try:
+                self.image, self.count = preview_page(
+                    self.source, self.page, max_dimension=target,
+                )
+                self.render_limit = target
+            except InvoiceError as exc:
+                self.image = self.photo = None
+                self.caption.set(str(exc))
+                self.canvas.configure(scrollregion=(0, 0, 0, 0))
+                return
         self.photo = ImageTk.PhotoImage(
             self.image.resize(size, Image.Resampling.LANCZOS), master=self.canvas,
         )
-        left, top = (width - size[0]) // 2, (height - size[1]) // 2
+        left, top = max(0, (width - size[0]) // 2), max(0, (height - size[1]) // 2)
         self.extent = (left, top, size[0], size[1])
+        self.canvas.configure(scrollregion=(0, 0, max(width, size[0]), max(height, size[1])))
         self.canvas.create_image(left, top, image=self.photo, anchor=tk.NW)
         for field, box, state in self.overlays:
             x0, y0, x1, y1 = box
@@ -118,7 +237,11 @@ class PdfPreview(ttk.Frame):
     def point(self, x: float, y: float) -> tuple[float, float] | None:
         """Translate widget coordinates, rejecting drops outside the rendered page."""
         left, top, width, height = self.extent
-        if self.image is None or not left <= x <= left + width or not top <= y <= top + height:
+        if (self.image is None or not 0 <= x < self.canvas.winfo_width()
+                or not 0 <= y < self.canvas.winfo_height()):
+            return None
+        x, y = self.canvas.canvasx(x), self.canvas.canvasy(y)
+        if not left <= x <= left + width or not top <= y <= top + height:
             return None
         return ((x - left) / width, (y - top) / height)
 
@@ -166,7 +289,11 @@ class PdfPreview(ttk.Frame):
         if start is None or point is None:
             return
         if abs(start[0] - point[0]) < .005 or abs(start[1] - point[1]) < .005:
+            if self.pick_field:
+                self.cancel_pick()
+                self.action(lambda: self.drop(event.x, event.y))
             return
+        self.cancel_pick()
         box = (min(start[0], point[0]), min(start[1], point[1]),
                max(start[0], point[0]), max(start[1], point[1]))
         self.action(lambda: self.mapped(self.page + 1, box))

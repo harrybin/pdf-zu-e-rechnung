@@ -32,7 +32,7 @@ class Status(StrEnum):
 class Origin:
     """Local reference to PDF evidence or an explicit manual correction."""
 
-    kind: Literal["label", "imported", "learned", "manual"]
+    kind: Literal["label", "imported", "learned", "manual", "ai", "default", "generated"]
     page: int | None = None
     box: tuple[float, float, float, float] | None = None
 

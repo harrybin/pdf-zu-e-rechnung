@@ -5,6 +5,7 @@ from copy import deepcopy
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from io import BytesIO
 from typing import Literal
 
@@ -216,6 +217,91 @@ def _rank(candidates: Iterable[Candidate]) -> FieldReview:
     return FieldReview(Status.CONFIRMED if values[0].source.kind == "learned" else Status.SUGGESTED, values)
 
 
+def merge_ai_suggestions(
+    review: Review, draft: Draft, header: dict[str, str], lines: tuple[dict[str, str], ...],
+    common_line: dict[str, str] | None = None,
+) -> Review:
+    """Keep AI values unconfirmed and merge line values only with unambiguous row identity."""
+    def merge(fields: dict[str, FieldReview], values: dict[str, str]) -> dict[str, FieldReview]:
+        merged = dict(fields)
+        for key, text in values.items():
+            field = merged.get(key, FieldReview(Status.MISSING))
+            if any(candidate.text == text for candidate in field.candidates):
+                continue
+            candidate = Candidate(text, Origin("ai"), 0, "KI-Vorschlag oder Annahme, fachlich prüfen")
+            merged[key] = _rank((*field.candidates, candidate))
+        return merged
+
+    updated_header = merge(review.header, header)
+    updated_lines = list(review.lines)
+    notes = list(review.notes)
+    if header or lines or common_line:
+        notes.append("KI-Feldvorschläge und Standardannahmen sind ungeprüft; mit dem PDF abgleichen.")
+    if lines and not updated_lines and not any(draft.lines):
+        updated_lines = [merge({key: FieldReview(Status.MISSING) for key in LINE}, line)
+                         for line in lines]
+    elif lines:
+        local_ids = []
+        for index, row in enumerate(updated_lines):
+            confirmed = draft.lines[index].get("BT-126") if index < len(draft.lines) else None
+            field = row.get("BT-126", FieldReview(Status.MISSING))
+            local_ids.append(
+                confirmed.text if confirmed else
+                field.candidates[0].text if len(field.candidates) == 1 else None
+            )
+        ai_ids = [line.get("BT-126") for line in lines]
+        if (all(local_ids) and len(set(local_ids)) == len(local_ids)
+                and all(ai_ids) and len(set(ai_ids)) == len(ai_ids)
+                and set(local_ids) == set(ai_ids)):
+            by_id = dict(zip(ai_ids, lines, strict=True))
+            updated_lines = [merge(row, by_id[number])
+                             for number, row in zip(local_ids, updated_lines, strict=True)]
+        else:
+            notes.append("KI-Positionen nicht eindeutig zuordenbar; Positionen manuell prüfen.")
+    if common_line and updated_lines:
+        conflicting = set()
+        def observed_values(key: str) -> set[str]:
+            observed = {
+                candidate.text for row in updated_lines
+                for candidate in row.get(key, FieldReview(Status.MISSING)).candidates
+            }
+            observed.update(
+                line[key].text for line in draft.lines
+                if key in line and line[key].status == Status.CONFIRMED
+            )
+            observed.update(line[key] for line in lines if key in line)
+            return observed
+
+        for key, text in common_line.items():
+            observed = observed_values(key)
+            if observed - {text}:
+                conflicting.add(key)
+        categories = observed_values("BT-151")
+        rates = observed_values("BT-152")
+        if "BT-152" in common_line:
+            rate = Decimal(common_line["BT-152"])
+            if any(not (category == "S" and rate > 0 or category == "Z" and rate == 0)
+                   for category in categories):
+                conflicting.add("BT-152")
+        if "BT-151" in common_line:
+            category = common_line["BT-151"]
+            if len(rates) > 1 or any(
+                not (category == "S" and Decimal(rate) > 0
+                     or category == "Z" and Decimal(rate) == 0) for rate in rates
+            ):
+                conflicting.add("BT-151")
+        if conflicting & {"BT-151", "BT-152"}:
+            conflicting.update({"BT-151", "BT-152"})
+        if conflicting:
+            notes.append(
+                "Abweichende Positionsangaben: gemeinsame KI-Vorschläge für "
+                + ", ".join(sorted(conflicting & set(common_line))) + " nicht übernommen."
+            )
+        shared = {key: value for key, value in common_line.items() if key not in conflicting}
+        updated_lines = [merge(row, shared) for row in updated_lines]
+    return Review(updated_header, tuple(updated_lines), tuple(notes))
+
+
 def _mark_hits(rows: tuple[Row, ...], mark: Mark) -> int:
     tolerance = mark.get("tolerance", 0)
     x0, y0, x1, y1 = mark["box"]
@@ -420,9 +506,14 @@ def proposals(
 
 
 def learn(
-    rows: tuple[Row, ...], review: Review, draft: Draft, imported: Mapping | None
+    rows: tuple[Row, ...], review: Review, draft: Draft, imported: Mapping | None, *,
+    confirmed_only: bool = False, omitted: set[str] | None = None,
 ) -> Mapping:
     """Build rules from confirmed evidence; never store the old amounts or buyer values."""
+    omitted = omitted or set()
+    if any(key not in HEADER or HEADER[key].required or key in draft.header
+           or review.header.get(key, FieldReview(Status.MISSING)).candidates for key in omitted):
+        raise InvoiceError("Nur optionale Felder ohne Wert können als ausgelassen gelernt werden.")
     seller = draft.header.get("BT-27")
     if seller is None or seller.status != Status.CONFIRMED:
         raise InvoiceError("Vor dem Merken den Aussteller bestätigen.")
@@ -444,7 +535,43 @@ def learn(
         )
 
     if imported is not None and matches(rows, imported):
+        imported = deepcopy(imported)
+        imported.pop("omitted", None)
+        for key in omitted:
+            imported["fields"].pop(key, None)
+        if omitted:
+            imported["omitted"] = sorted(omitted)
+        if not imported["fields"] and not imported["lines"] and not omitted:
+            raise InvoiceError("Keine bestätigten Felder mit eindeutiger PDF-Zuordnung zum Speichern gefunden.")
         preview = proposals(rows, imported=imported)
+        if confirmed_only:
+            subset = parse_mapping(mapping_bytes(imported))
+            subset["fields"] = {
+                key: rule for key, rule in imported["fields"].items()
+                if (choice := draft.header.get(key)) is not None
+                and choice.status == Status.CONFIRMED
+                and (field := preview.header[key]).state == Status.SUGGESTED
+                and choice.text == field.candidates[0].text
+                and field.candidates[0].source.kind == "imported"
+            }
+            subset["lines"] = []
+            for table in imported["lines"]:
+                columns = {}
+                for key, rule in table["columns"].items():
+                    single = {**table, "columns": {key: rule}}
+                    view = _table(rows, single, "imported", strict=True)
+                    if view and matching_lines(view) and all(
+                        key in line and line[key].candidates for line in view
+                    ):
+                        columns[key] = rule
+                if columns:
+                    subset["lines"].append({**table, "columns": columns})
+            if not subset["fields"] and not subset["lines"] and not omitted:
+                raise InvoiceError(
+                    "Keine bestätigten Felder mit eindeutiger PDF-Zuordnung zum Speichern gefunden."
+                )
+            imported = parse_mapping(mapping_bytes(subset))
+            preview = proposals(rows, imported=imported)
         for key in imported["fields"]:
             choice = draft.header.get(key)
             field = preview.header[key]
@@ -480,6 +607,8 @@ def learn(
             "anchors": [],
         }, "fields": {}, "lines": [],
     }
+    if omitted:
+        mapping["omitted"] = sorted(omitted)
     for key, confirmed in draft.header.items():
         if confirmed.status != Status.CONFIRMED:
             continue
@@ -511,7 +640,24 @@ def learn(
             mapping["selector"]["anchors"].append({
                 "page": row.page, "box": region(row), "text": candidate.anchor, "tolerance": .006
             })
-    if not mapping["fields"]:
+    if not mapping["fields"] and omitted:
+        for field in review.header.values():
+            for candidate in field.candidates:
+                if candidate.source.kind != "label" or not candidate.anchor:
+                    continue
+                row = next((row for row in rows
+                            if row.page == candidate.source.page and row.box == candidate.source.box), None)
+                if row is None:
+                    continue
+                mark: Mark = {
+                    "page": row.page, "box": region(row), "text": candidate.anchor, "tolerance": .006,
+                }
+                if _mark_hits(rows, mark) == 1:
+                    mapping["selector"]["anchors"].append(mark)
+                    break
+            if mapping["selector"]["anchors"]:
+                break
+    if not mapping["fields"] and not mapping["selector"]["anchors"]:
         raise InvoiceError("Keine bestätigten Werte mit eindeutigen, stabilen PDF-Labels gefunden.")
     tables = _detected_tables(rows)
     if tables and matching_lines(_heuristic_tables(rows)) and all(
@@ -522,6 +668,101 @@ def learn(
     ):
         mapping["lines"] = tables
     return parse_mapping(mapping_bytes(mapping))
+
+
+def learn_field(
+    rows: tuple[Row, ...], review: Review, draft: Draft, imported: Mapping | None,
+    index: int, key: str,
+) -> Mapping:
+    """Build one field rule without learning unconfirmed neighboring fields."""
+    definitions = HEADER if index < 0 else LINE
+    values = draft.header if index < 0 else draft.lines[index]
+    if key not in definitions or key not in values or values[key].status != Status.CONFIRMED:
+        raise InvoiceError("Zuerst das ausgewählte Feld bestätigen.")
+    if imported is not None and matches(rows, imported):
+        subset = parse_mapping(mapping_bytes(imported))
+        if index < 0:
+            subset["fields"] = {key: subset["fields"][key]} if key in subset["fields"] else {}
+            subset["lines"] = []
+        else:
+            subset["fields"] = {}
+            subset["lines"] = [
+                {**table, "columns": {key: table["columns"][key]}}
+                for table in subset["lines"] if key in table["columns"]
+            ]
+        if subset["fields"] or subset["lines"]:
+            return learn(rows, review, draft, parse_mapping(mapping_bytes(subset)))
+    if index >= 0:
+        field = review.lines[index].get(key, FieldReview(Status.MISSING))
+        candidates = [
+            candidate for candidate in field.candidates
+            if candidate.text == values[key].text and candidate.source.page and candidate.source.box
+        ]
+        if len(candidates) != 1:
+            raise InvoiceError("Positionsfeld benötigt eine eindeutige PDF-Fundstelle.")
+        source = candidates[0].source
+        assert source.page is not None and source.box is not None
+        detected = map_region(rows, draft, None, key, source.page, source.box)
+        return learn_field(rows, review, draft, detected, index, key)
+    selected_header = {name: draft.header[name] for name in {"BT-27", key} if name in draft.header}
+    candidate = learn(rows, review, Draft(selected_header, ()), None)
+    if key not in candidate["fields"]:
+        raise InvoiceError("Für dieses Feld wurde kein eindeutiger stabiler PDF-Anker gefunden.")
+    candidate["fields"] = {key: candidate["fields"][key]}
+    candidate["lines"] = []
+    return parse_mapping(mapping_bytes(candidate))
+
+
+def learn_selected(
+    rows: tuple[Row, ...], review: Review, draft: Draft, imported: Mapping | None,
+    selected: list[tuple[int, str]], omitted: set[str] | None = None,
+) -> Mapping:
+    """Build and validate one mapping from all selected, confirmed fields."""
+    if not selected:
+        raise InvoiceError("Zuerst mindestens ein Feld auswählen.")
+    omitted = {key for index, key in selected if index < 0 and key in (omitted or set())}
+    combined = None
+    for index, key in selected:
+        if index < 0 and key in omitted:
+            continue
+        part = learn_field(rows, review, draft, imported, index, key)
+        if combined is None:
+            combined = deepcopy(part)
+            continue
+        if part["selector"]["issuer"] != combined["selector"]["issuer"]:
+            raise InvoiceError("Ausgewählte Regeln haben unterschiedliche Ausstelleranker.")
+        for anchor in part["selector"]["anchors"]:
+            if anchor not in combined["selector"]["anchors"]:
+                combined["selector"]["anchors"].append(anchor)
+        if len(combined["selector"]["anchors"]) > 8:
+            raise InvoiceError("Zu viele Layoutanker; bitte weniger Felder gleichzeitig auswählen.")
+        for field, rule in part["fields"].items():
+            if field in combined["fields"] and combined["fields"][field] != rule:
+                raise InvoiceError(f"{field}: Ausgewählte Regeln widersprechen sich.")
+            combined["fields"][field] = rule
+        for table in part["lines"]:
+            identity = {key: value for key, value in table.items() if key != "columns"}
+            existing = next(
+                (item for item in combined["lines"]
+                 if {key: value for key, value in item.items() if key != "columns"} == identity),
+                None,
+            )
+            if existing is None:
+                combined["lines"].append(deepcopy(table))
+                continue
+            for field, rule in table["columns"].items():
+                if field in existing["columns"] and existing["columns"][field] != rule:
+                    raise InvoiceError(f"{field}: Ausgewählte Tabellenregeln widersprechen sich.")
+                existing["columns"][field] = rule
+    if combined is None:
+        combined = learn(rows, review, draft, imported, confirmed_only=True, omitted=omitted)
+        combined["fields"] = {}
+        combined["lines"] = []
+        return parse_mapping(mapping_bytes(combined))
+    combined = parse_mapping(mapping_bytes(combined))
+    if not matches(rows, combined):
+        raise InvoiceError("Die ausgewählten Regeln passen nicht eindeutig zum PDF-Layout.")
+    return learn(rows, review, draft, combined, omitted=omitted)
 
 
 def map_region(
@@ -573,6 +814,12 @@ def map_region(
         rule: Rule = {"page": page, "box": list(box), "parser": parser}
         if label:
             rule["anchor"] = label
+        if key in result.get("omitted", []):
+            remaining = [item for item in result["omitted"] if item != key]
+            if remaining:
+                result["omitted"] = remaining
+            else:
+                result.pop("omitted")
         result["fields"][key] = rule
     else:
         tables = [table for table in result["lines"]

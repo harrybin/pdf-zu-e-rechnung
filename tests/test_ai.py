@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 import e_rechnung.ai as ai
-from e_rechnung.invoice import InvoiceError
+from e_rechnung.extract import Candidate, FieldReview, Review, merge_ai_suggestions
+from e_rechnung.invoice import Draft, InvoiceError, Origin, Status
 from e_rechnung.mappings import mapping_bytes, parse_mapping
 from e_rechnung.pdf import PdfSource
 
@@ -189,7 +190,10 @@ def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
             calls["prompt"] = json.loads(prompt)
             calls["attachments"] = kwargs["attachments"]
             return SimpleNamespace(data=SimpleNamespace(
-                content=json.dumps({"mapping": mapping, "notes": []}), tool_requests=None,
+                content=json.dumps({
+                    "mapping": mapping, "notes": [],
+                    "values": {"header": {"BT-1": "SYN-001", "BT-5": "eur"}, "lines": []},
+                }), tool_requests=None,
             ))
 
     class FakeClient:
@@ -215,14 +219,106 @@ def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
             return FakeSession()
 
     monkeypatch.setattr(ai, "_copilot_client", FakeClient)
-    assert ai.suggest_visual_mapping(source, Event()).mapping == mapping
-    assert set(calls["prompt"]) == {"mapping_schema", "field_rules"}
+    progress = []
+    result = ai.suggest_visual_mapping(source, Event(), progress.append, layout_hints=[mapping, mapping])
+    assert result.mapping == mapping
+    assert result.header == {"BT-1": "SYN-001", "BT-5": "EUR"}
+    assert progress == [
+        "PDF-Seiten werden für Copilot vorbereitet…",
+        "Ein bildfähiges Copilot-Modell wird gesucht…",
+        "Copilot erstellt das Mapping…",
+        "KI-Mapping wird geprüft…",
+    ]
+    assert set(calls["prompt"]) == {"mapping_schema", "field_rules", "layout_hints"}
+    assert calls["prompt"]["layout_hints"] == [mapping]
     assert "BT-1" in calls["prompt"]["field_rules"]["header"]
     assert calls["session"]["tools"] == {"available_tools": []}
     assert calls["session"]["model"] == "vision-model"
     [image] = calls["attachments"]
     assert image["mimeType"] == "image/png"
     assert base64.b64decode(image["data"]).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_visual_response_accepts_partial_values_and_rejects_bad_fields():
+    response = {
+        "mapping": None, "notes": [], "values": {
+            "header": {"BT-109": "120.50"},
+            "lines": [{"BT-126": "1", "BT-129": "2.00"}],
+        },
+    }
+    result = ai._visual_answer(json.dumps(response))
+    assert result.header == {"BT-109": "120.5"}
+    assert result.lines == ({"BT-126": "1", "BT-129": "2"},)
+    response["values"]["header"]["BT-109"] = "not-a-number"
+    with pytest.raises(InvoiceError, match="BT-109"):
+        ai._visual_answer(json.dumps(response))
+
+
+def test_visual_response_validates_shared_position_values():
+    response = {
+        "mapping": None, "notes": [], "values": {
+            "header": {"BT-5": "eur"}, "lines": [],
+            "common_line": {"BT-130": "HUR", "BT-151": "S", "BT-152": "19.00"},
+        },
+    }
+    parsed = ai._visual_answer(json.dumps(response))
+    assert parsed.header == {"BT-5": "EUR"}
+    assert parsed.common_line == {"BT-130": "HUR", "BT-151": "S", "BT-152": "19"}
+    response["values"]["common_line"]["BT-152"] = "0"
+    with pytest.raises(InvoiceError, match="widersprechen"):
+        ai._visual_answer(json.dumps(response))
+    response["values"]["common_line"] = {"BT-129": "2"}
+    with pytest.raises(InvoiceError, match="ungültiges Format"):
+        ai._visual_answer(json.dumps(response))
+
+
+def test_shared_ai_position_values_do_not_need_row_ids_but_respect_conflicts():
+    review = Review({}, ({}, {}), ())
+    draft = Draft({}, ({}, {}))
+    merged = merge_ai_suggestions(
+        review, draft, {"BT-5": "EUR"}, (),
+        {"BT-130": "HUR", "BT-151": "S", "BT-152": "19"},
+    )
+    assert all(row["BT-152"].state == Status.SUGGESTED for row in merged.lines)
+    assert all(row["BT-130"].candidates[0].source.kind == "ai" for row in merged.lines)
+    assert merged.header["BT-5"].state == Status.SUGGESTED
+
+    conflict = Candidate("7", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label")
+    review = Review({}, ({"BT-152": FieldReview(Status.SUGGESTED, (conflict,))}, {}), ())
+    merged = merge_ai_suggestions(review, draft, {}, (), {"BT-151": "S", "BT-152": "19"})
+    assert merged.lines[0]["BT-152"].candidates[0].text == "7"
+    assert "BT-152" not in merged.lines[1] and "BT-151" not in merged.lines[1]
+    assert any("nicht übernommen" in note for note in merged.notes)
+
+    zero_category = Candidate("Z", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label")
+    review = Review({}, ({"BT-151": FieldReview(Status.SUGGESTED, (zero_category,))}, {}), ())
+    merged = merge_ai_suggestions(review, draft, {}, (), {"BT-152": "19"})
+    assert "BT-152" not in merged.lines[1]
+    assert any("nicht übernommen" in note for note in merged.notes)
+
+
+def test_ai_values_remain_unconfirmed_and_conflicting_rows_are_not_misattributed():
+    local = Candidate("2", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label")
+    review = Review(
+        {"BT-1": FieldReview(Status.SUGGESTED, (local,))},
+        ({"BT-126": FieldReview(Status.SUGGESTED, (local,))},),
+        (),
+    )
+    merged = merge_ai_suggestions(
+        review, Draft({}, ({},)), {"BT-1": "3", "BT-44": "Synthetic buyer"},
+        ({"BT-126": "1", "BT-153": "Synthetic item"},),
+    )
+    assert merged.header["BT-1"].state == Status.AMBIGUOUS
+    assert merged.header["BT-44"].state == Status.SUGGESTED
+    assert merged.header["BT-44"].candidates[0].source.kind == "ai"
+    assert "BT-153" not in merged.lines[0]
+    assert any("nicht eindeutig zuordenbar" in note for note in merged.notes)
+
+    merged = merge_ai_suggestions(
+        review, Draft({}, ({},)), {}, ({"BT-126": "2", "BT-153": "Synthetic item"},),
+    )
+    assert merged.lines[0]["BT-153"].candidates[0].source.kind == "ai"
+    assert merged.lines[0]["BT-153"].state == Status.SUGGESTED
 
 
 def test_visual_mapping_rejects_changed_original_and_cancellation(sample):
