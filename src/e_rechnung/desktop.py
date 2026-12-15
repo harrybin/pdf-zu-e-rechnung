@@ -22,6 +22,10 @@ from .pdf import PdfTools, app_directory, export, local_directory, preview_pair,
 
 logger = logging.getLogger(__name__)
 EMPTY = FieldReview(Status.MISSING)
+EMPTY_GUIDANCE = (
+    "Wählen Sie bis zu 50 textbasierte PDFs. Prüfen Sie Vorschläge und Fundstellen, "
+    "bevor Sie den Export einzeln freigeben."
+)
 
 
 class Desktop:
@@ -45,10 +49,12 @@ class Desktop:
         self.ai_keys: dict[str, str] = {}
         self.ai_models: dict[str, list[str]] = {}
         self.busy_status = tk.StringVar(value="Keine PDFs gewählt.")
-        self.info = tk.StringVar()
+        self.info = tk.StringVar(value=EMPTY_GUIDANCE)
         self.editor_label = tk.StringVar()
         self.value = tk.StringVar()
+        self.batch_count = tk.StringVar(value="0 / 50 PDFs")
         self.commands: list[ttk.Button] = []
+        self.workflow_steps: list[tuple[ttk.Frame, ttk.Label, ttk.Label, ttk.Label]] = []
         self._layout()
         if recovered:
             self.busy_status.set(f"{recovered} verwaiste(r) Arbeitsordner mit unbekannten Dateien "
@@ -59,39 +65,99 @@ class Desktop:
     def _layout(self) -> None:
         self.root.title("PDF zu E-Rechnung – lokaler EN-16931-Pilot")
         self.root.geometry("1220x780")
-        bar = ttk.Frame(self.root, padding=8)
-        bar.pack(fill=tk.X)
-        for label, fn in (
-            ("PDFs wählen…", self.open_batch), ("PDF-Text", self.show_text),
-            ("Mapping importieren…", self.load_mapping), ("Zuordnung merken…", self.remember),
-            ("Regeln…", self.manage), ("KI-Mapping…", self.ai_mapping),
-            ("Als CII-XML…", lambda: self.start_export(True)),
-            ("Als Hybrid-PDF…", lambda: self.start_export(False)),
-        ):
-            button = ttk.Button(bar, text=label, command=lambda action=fn: self._action(action))
-            button.pack(side=tk.LEFT, padx=2)
+        self.root.minsize(1000, 700)
+        self._configure_theme()
+
+        header = ttk.Frame(self.root, style="Hero.TFrame", padding=(18, 12))
+        header.pack(fill=tk.X)
+        identity = ttk.Frame(header, style="Hero.TFrame")
+        identity.pack(side=tk.LEFT)
+        ttk.Label(identity, text="PDF zu E-Rechnung", style="HeroTitle.TLabel").pack(anchor=tk.W)
+        ttk.Label(
+            identity, text="PDF prüfen. Werte bestätigen. Export bewusst freigeben.",
+            style="HeroSubtitle.TLabel",
+        ).pack(anchor=tk.W, pady=(2, 0))
+        ttk.Label(
+            header, text=f"LOKALER PILOT  ·  {manifest()['profile']}",
+            style="HeroBadge.TLabel", padding=(10, 7),
+        ).pack(side=tk.RIGHT, anchor=tk.CENTER)
+
+        workflow = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
+        workflow.pack(fill=tk.X, padx=14, pady=(10, 8))
+        for column in range(3):
+            workflow.columnconfigure(column, weight=1, uniform="workflow")
+        for column, (number, title, detail) in enumerate((
+            ("1", "PDFs auswählen", "Bis zu 50 PDFs pro Stapel"),
+            ("2", "Angaben prüfen", "Vorschläge bleiben unbestätigt"),
+            ("3", "Export freigeben", "Jeden Beleg einzeln auswählen"),
+        )):
+            self._workflow_step(workflow, column, number, title, detail)
+
+        bar = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 7))
+        bar.pack(fill=tk.X, padx=14, pady=(0, 8))
+
+        def add_action(label: str, action: Callable[[], None], style: str = "TButton") -> None:
+            button = ttk.Button(
+                bar, text=label, style=style,
+                command=lambda fn=action: self._action(fn),
+            )
+            button.pack(side=tk.LEFT, padx=3)
             self.commands.append(button)
-        ttk.Button(bar, text="Abbrechen", command=self.cancel.set).pack(side=tk.RIGHT, padx=2)
-        ttk.Label(self.root, textvariable=self.busy_status, padding=(8, 2)).pack(fill=tk.X)
-        ttk.Label(self.root, text=manifest()["profile"], padding=(8, 2)).pack(fill=tk.X)
-        listing = ttk.Frame(self.root, padding=6)
-        listing.pack(fill=tk.X)
+
+        add_action("PDFs wählen…", self.open_batch, "Primary.TButton")
+        add_action("PDF-Text", self.show_text)
+        add_action("Mapping importieren…", self.load_mapping)
+        add_action("Zuordnung merken…", self.remember)
+        add_action("Regeln verwalten", self.manage)
+        add_action("KI-Mapping…", self.ai_mapping)
+        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=7)
+        add_action("CII-XML freigeben…", lambda: self.start_export(True), "Export.TButton")
+        add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
+        ttk.Button(bar, text="Abbrechen", command=self.cancel.set).pack(side=tk.RIGHT, padx=3)
+
+        listing = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
+        listing.pack(fill=tk.X, padx=14, pady=(0, 8))
+        listing_heading = ttk.Frame(listing, style="Surface.TFrame")
+        listing_heading.pack(fill=tk.X, pady=(0, 5))
+        ttk.Label(listing_heading, text="Belegstapel", style="SectionTitle.TLabel").pack(
+            side=tk.LEFT
+        )
+        ttk.Label(
+            listing_heading, textvariable=self.batch_count, style="SectionMeta.TLabel",
+        ).pack(side=tk.RIGHT)
         self.batch = self._tree(listing, (
             ("file", "PDF", 290), ("state", "Status", 125), ("xml", "CII", 110),
             ("pdfa", "PDF/A-3b", 100), ("fidelity", "Inhaltstreue", 120), ("msg", "Hinweis", 350),
-        ), 5)
+        ), 3)
         self.batch.bind("<<TreeviewSelect>>", lambda _: self._show_document())
-        ttk.Label(self.root, textvariable=self.info, wraplength=1170, padding=(8, 5)).pack(fill=tk.X)
-        fields = ttk.Frame(self.root, padding=(8, 0))
-        fields.pack(fill=tk.BOTH, expand=True)
-        self.fields = self._tree(fields, (
+        ttk.Label(
+            self.root, textvariable=self.info, style="Info.TLabel",
+            wraplength=1170, padding=(12, 7),
+        ).pack(fill=tk.X, padx=14, pady=(0, 8))
+
+        fields = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
+        fields.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
+        fields_heading = ttk.Frame(fields, style="Surface.TFrame")
+        fields_heading.pack(fill=tk.X, pady=(0, 5))
+        ttk.Label(fields_heading, text="Angaben & Positionen", style="SectionTitle.TLabel").pack(
+            side=tk.LEFT
+        )
+        ttk.Label(
+            fields_heading, text="Quelle und Prüfstatus je Feld beachten",
+            style="SectionMeta.TLabel",
+        ).pack(side=tk.RIGHT)
+        fields_table = ttk.Frame(fields, style="Surface.TFrame")
+        fields_table.pack(fill=tk.BOTH, expand=True)
+        self.fields = self._tree(fields_table, (
             ("field", "Feld / Position", 350), ("state", "Prüfstatus", 110),
             ("text", "Aktueller Wert / Vorschlag", 330), ("source", "Herkunft / Seite", 300),
-        ), 14)
+        ), 6)
         self.fields.bind("<<TreeviewSelect>>", lambda _: self._show_field())
-        ttk.Label(self.root, textvariable=self.editor_label, wraplength=1180,
-                  padding=(8, 4)).pack(fill=tk.X)
-        editor = ttk.Frame(self.root, padding=8)
+        ttk.Label(
+            fields, textvariable=self.editor_label, style="SectionMeta.TLabel",
+            wraplength=1180, padding=(2, 6),
+        ).pack(fill=tk.X)
+        editor = ttk.Frame(fields, style="Surface.TFrame")
         editor.pack(fill=tk.X)
         self.entry = ttk.Combobox(editor, textvariable=self.value, width=48)
         self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -100,9 +166,207 @@ class Desktop:
             ("Eindeutige Vorschläge bestätigen…", self.confirm_unique),
             ("Position hinzufügen", self.add_line), ("Position entfernen…", self.remove_line),
         ):
-            button = ttk.Button(editor, text=label, command=lambda action=fn: self._action(action))
+            style = "Primary.TButton" if label == "Wert bestätigen" else "TButton"
+            button = ttk.Button(
+                editor, text=label, style=style,
+                command=lambda action=fn: self._action(action),
+            )
             button.pack(side=tk.LEFT, padx=2)
             self.commands.append(button)
+        self._update_workflow()
+
+    def _configure_theme(self) -> None:
+        """Apply a high-contrast color system without changing native widget behavior."""
+        colors = {
+            "canvas": "#edf2fa",
+            "surface": "#ffffff",
+            "ink": "#17243b",
+            "muted": "#53647d",
+            "navy": "#172b4d",
+            "blue": "#2459d3",
+            "blue_hover": "#1947b3",
+            "teal": "#087f74",
+            "teal_hover": "#06665e",
+            "line": "#d7e0ed",
+            "info_bg": "#e8f1ff",
+            "info_ink": "#244a82",
+            "confirmed_bg": "#e4f5ef",
+            "confirmed_ink": "#17644f",
+            "suggested_bg": "#fff3d8",
+            "suggested_ink": "#76500b",
+            "ambiguous_bg": "#fde9e8",
+            "ambiguous_ink": "#8f3535",
+        }
+        self.root.configure(background=colors["canvas"])
+        style = ttk.Style(self.root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure(".", font=("Segoe UI", 9), foreground=colors["ink"])
+        style.configure("TFrame", background=colors["canvas"])
+        style.configure(
+            "Surface.TFrame", background=colors["surface"], relief="solid",
+            borderwidth=1, bordercolor=colors["line"],
+        )
+        style.configure("Hero.TFrame", background=colors["navy"])
+        style.configure(
+            "HeroTitle.TLabel", background=colors["navy"], foreground="#ffffff",
+            font=("Segoe UI", 18, "bold"),
+        )
+        style.configure(
+            "HeroSubtitle.TLabel", background=colors["navy"], foreground="#d9e6ff",
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "HeroBadge.TLabel", background="#d7f4ee", foreground="#155b53",
+            font=("Segoe UI", 8, "bold"),
+        )
+        style.configure(
+            "SectionTitle.TLabel", background=colors["surface"], foreground=colors["navy"],
+            font=("Segoe UI", 11, "bold"),
+        )
+        style.configure(
+            "SectionMeta.TLabel", background=colors["surface"], foreground=colors["muted"],
+        )
+        style.configure(
+            "Info.TLabel", background=colors["info_bg"], foreground=colors["info_ink"],
+        )
+        style.configure(
+            "Step.TFrame", background=colors["surface"], relief="solid",
+            borderwidth=1, bordercolor=colors["line"],
+        )
+        style.configure(
+            "StepCurrent.TFrame", background="#e8efff", relief="solid",
+            borderwidth=1, bordercolor="#b6caff",
+        )
+        style.configure(
+            "StepComplete.TFrame", background="#e4f5ef", relief="solid",
+            borderwidth=1, bordercolor="#b9e2d4",
+        )
+        for name, background in (
+            ("Step.TLabel", colors["surface"]),
+            ("StepCurrent.TLabel", "#e8efff"),
+            ("StepComplete.TLabel", "#e4f5ef"),
+        ):
+            style.configure(name, background=background, foreground=colors["ink"])
+        style.configure(
+            "StepNumber.TLabel", background=colors["surface"], foreground=colors["blue"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "StepCurrentNumber.TLabel", background="#e8efff", foreground=colors["blue"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "StepCompleteNumber.TLabel", background="#e4f5ef", foreground=colors["teal"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "TButton", background=colors["surface"], foreground=colors["navy"],
+            padding=(8, 5), borderwidth=1,
+        )
+        style.map(
+            "TButton",
+            background=[("disabled", "#e6ebf2"), ("active", "#e6edfb")],
+            foreground=[("disabled", "#8995a8")],
+        )
+        style.configure(
+            "Primary.TButton", background=colors["blue"], foreground="#ffffff",
+            font=("Segoe UI", 9, "bold"), padding=(11, 6), borderwidth=0,
+        )
+        style.map(
+            "Primary.TButton",
+            background=[("disabled", "#b8c5dd"), ("active", colors["blue_hover"])],
+            foreground=[("disabled", "#f7f9fc")],
+        )
+        style.configure(
+            "Export.TButton", background=colors["teal"], foreground="#ffffff",
+            font=("Segoe UI", 9, "bold"), padding=(10, 6), borderwidth=0,
+        )
+        style.map(
+            "Export.TButton",
+            background=[("disabled", "#b9d1cc"), ("active", colors["teal_hover"])],
+            foreground=[("disabled", "#f7f9fc")],
+        )
+        style.configure(
+            "TEntry", fieldbackground=colors["surface"], foreground=colors["ink"],
+            padding=5,
+        )
+        style.configure(
+            "TCombobox", fieldbackground=colors["surface"], foreground=colors["ink"],
+            padding=5,
+        )
+        style.configure(
+            "Treeview", background=colors["surface"], fieldbackground=colors["surface"],
+            foreground=colors["ink"], rowheight=23, borderwidth=0,
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", colors["blue"])],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.configure(
+            "Treeview.Heading", background="#e8eef7", foreground=colors["navy"],
+            font=("Segoe UI", 9, "bold"), relief="flat", padding=(5, 6),
+        )
+        style.map("Treeview.Heading", background=[("active", "#dce6f5")])
+    def _workflow_step(self, parent: ttk.Frame, column: int, number: str,
+                       title: str, detail: str) -> None:
+        frame = ttk.Frame(parent, style="Step.TFrame", padding=(10, 7))
+        frame.grid(row=0, column=column, sticky="ew", padx=3)
+        frame.columnconfigure(1, weight=1)
+        number_label = ttk.Label(frame, text=number, style="StepNumber.TLabel")
+        number_label.grid(row=0, column=0, rowspan=2, sticky=tk.N, padx=(0, 8))
+        title_label = ttk.Label(frame, text=title, style="Step.TLabel",
+                                font=("Segoe UI", 9, "bold"))
+        title_label.grid(row=0, column=1, sticky=tk.W)
+        detail_label = ttk.Label(frame, text=detail, style="Step.TLabel",
+                                 font=("Segoe UI", 8))
+        detail_label.grid(row=1, column=1, sticky=tk.W, pady=(1, 0))
+        self.workflow_steps.append((frame, number_label, title_label, detail_label))
+
+    def _update_workflow(self) -> None:
+        """Keep the three-step guide aligned with the actual per-document states."""
+        total = len(self.documents)
+        needs_attention = sum(
+            document.state in {State.PENDING, State.REVIEW, State.FAILED, State.CANCELED}
+            for document in self.documents
+        )
+        ready = sum(document.state == State.APPROVABLE for document in self.documents)
+        exported = sum(document.state == State.EXPORTED for document in self.documents)
+        self.batch_count.set(f"{total} / 50 PDFs")
+        open_label = "Beleg" if needs_attention == 1 else "Belege"
+        ready_label = "Beleg" if ready == 1 else "Belege"
+        self.workflow_steps[0][3].configure(
+            text=f"{total} ausgewählt" if total else "Bis zu 50 PDFs pro Stapel"
+        )
+        self.workflow_steps[1][3].configure(
+            text=(f"{needs_attention} {open_label} offen · {ready} freigabefähig" if total
+                  else "Vorschläge prüfen und bestätigen")
+        )
+        self.workflow_steps[2][3].configure(
+            text=(f"{ready} {ready_label} bereit · Einzelfreigabe" if ready else
+                  f"{exported} exportiert" if exported else
+                  "Nach vollständiger Prüfung")
+        )
+
+        active = 0 if not total else 1 if needs_attention else 2
+        for index, (frame, number, title, detail) in enumerate(self.workflow_steps):
+            if index < active:
+                frame_style, label_style, number_style = (
+                    "StepComplete.TFrame", "StepComplete.TLabel", "StepCompleteNumber.TLabel"
+                )
+            elif index == active:
+                frame_style, label_style, number_style = (
+                    "StepCurrent.TFrame", "StepCurrent.TLabel", "StepCurrentNumber.TLabel"
+                )
+            else:
+                frame_style, label_style, number_style = (
+                    "Step.TFrame", "Step.TLabel", "StepNumber.TLabel"
+                )
+            frame.configure(style=frame_style)
+            number.configure(style=number_style)
+            title.configure(style=label_style)
+            detail.configure(style=label_style)
 
     @staticmethod
     def _tree(parent: ttk.Frame, columns: tuple, height: int) -> ttk.Treeview:
@@ -113,6 +377,11 @@ class Desktop:
         for key, label, width in columns:
             tree.heading(key, text=label)
             tree.column(key, width=width)
+        tree.tag_configure("confirmed", background="#e4f5ef", foreground="#17644f")
+        tree.tag_configure("suggested", background="#fff3d8", foreground="#76500b")
+        tree.tag_configure("ambiguous", background="#fde9e8", foreground="#8f3535")
+        tree.tag_configure("ready", foreground="#17644f")
+        tree.tag_configure("failed", foreground="#8f3535")
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         return tree
@@ -171,6 +440,7 @@ class Desktop:
         for button in self.commands:
             button.state(["!disabled"])
         self.busy_status.set("Abgebrochen." if self.cancel.is_set() else "Bereit.")
+        self._update_workflow()
         self._show_document()
 
     def open_batch(self) -> None:
@@ -190,6 +460,7 @@ class Desktop:
         for index, document in enumerate(documents):
             self.batch.insert("", tk.END, iid=str(index), values=(document.path.name, document.state))
         self.batch.selection_set("0")
+        self._update_workflow()
         self._run(lambda: inspect_batch(
             documents, learned, self.cancel,
             lambda index, _doc: self.jobs.put(lambda i=index: self._update_row(i, "Einlesen")),
@@ -198,7 +469,11 @@ class Desktop:
     def _update_row(self, index: int, step: str = "") -> None:
         document = self.documents[index]
         self.batch.item(str(index), values=(document.path.name, document.state, document.xml,
-                                           document.pdfa, document.fidelity, document.message))
+                                           document.pdfa, document.fidelity, document.message),
+                        tags=("ready",) if document.state in {State.APPROVABLE, State.EXPORTED}
+                        else ("failed",) if document.state in {State.FAILED, State.CANCELED}
+                        else ())
+        self._update_workflow()
         if step:
             self.busy_status.set(f"{step}: Datei {index + 1} von {len(self.documents)}")
         if self.batch.selection() == (str(index),):
@@ -217,7 +492,7 @@ class Desktop:
         self.editor_label.set("")
         selection = self.batch.selection()
         if not selection:
-            self.info.set("")
+            self.info.set(EMPTY_GUIDANCE)
             return
         doc = self.documents[int(selection[0])]
         if doc.review is None:
@@ -234,7 +509,13 @@ class Desktop:
                     "manuell" if confirmed else ""
                 )
                 name = f"{key} {spec.label}" if index == -1 else f"Pos. {index + 1}: {key} {spec.label}"
-                self.fields.insert("", tk.END, iid=f"{index}:{key}", values=(
+                tag = (
+                    "confirmed" if confirmed else
+                    "suggested" if field.state == Status.SUGGESTED else
+                    "ambiguous" if field.state == Status.AMBIGUOUS else ""
+                )
+                self.fields.insert("", tk.END, iid=f"{index}:{key}", tags=(tag,) if tag else (),
+                    values=(
                     name, ("automatisch (gelernt)" if confirmed.source.kind == "learned" else "bestätigt")
                     if confirmed else "ausgelassen" if (
                         index < 0 and key in doc.ignored

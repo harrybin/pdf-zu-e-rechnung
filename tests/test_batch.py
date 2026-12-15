@@ -50,6 +50,7 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path):
     root.withdraw()
     try:
         app = Desktop(root, tmp_path, tmp_path)
+        assert "textbasierte PDFs" in app.info.get()
         app.load_paths((sample,))
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:
@@ -57,12 +58,23 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path):
             time.sleep(.025)
         assert app.worker is None
         assert app.batch.item("0")["values"][1] == State.REVIEW
+        assert app.batch_count.get() == "1 / 50 PDFs"
+        assert app.workflow_steps[0][0].cget("style") == "StepComplete.TFrame"
+        assert app.workflow_steps[1][0].cget("style") == "StepCurrent.TFrame"
+        assert app.workflow_steps[1][3].cget("text") == (
+            "1 Beleg offen · 0 freigabefähig"
+        )
+        assert any(
+            "suggested" in app.fields.item(item, "tags")
+            for item in app.fields.get_children()
+        )
         app.fields.selection_set("-1:BT-1")
         root.update()
         assert app.value.get() == "SYN-001"
         app.confirm_field()
         assert app.documents[0].draft.header["BT-1"].text == "SYN-001"
         assert app.documents[0].state == State.REVIEW
+        assert "confirmed" in app.fields.item("-1:BT-1", "tags")
         ran = []
         app.jobs.put(lambda: 1 / 0)
         app.jobs.put(lambda: ran.append(True))
