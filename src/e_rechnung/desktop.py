@@ -1,6 +1,5 @@
 """Tk desktop for local per-invoice confirmation and approved batch export."""
 
-import json
 import logging
 import os
 import sys
@@ -17,19 +16,14 @@ from PIL import ImageTk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from .ai import (
-    COPILOT_PROVIDER,
-    AISuggestion,
     CopilotDeviceCode,
-    SYSTEM_PROMPT,
     copilot_device_login,
-    list_models,
     mapping_diff,
-    rule_context,
-    suggest_mapping,
+    suggest_visual_mapping,
 )
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
-from .extract import FieldReview, learn, matches, proposals
+from .extract import FieldReview, Review, learn, matches, proposals
 from .invoice import HEADER, LINE, Draft, InvoiceError, Status, canonical
 from .mappings import Mapping, RuleStore, import_mapping
 from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, recover_work
@@ -60,7 +54,6 @@ class Desktop:
         self.cancel = Event()
         self.worker: Thread | None = None
         self.active_index = 0
-        self.ai_models: dict[str, list[str]] = {}
         self.ai_signed_in = False
         self.busy_status = tk.StringVar(value="Keine PDFs gewählt.")
         self.info = tk.StringVar(value=EMPTY_GUIDANCE)
@@ -126,7 +119,7 @@ class Desktop:
             self.commands.append(button)
 
         add_action("PDFs wählen…", self.open_batch, "Primary.TButton")
-        add_action("Mappings per KI erstellen…", self.ai_mapping, "Primary.TButton")
+        add_action("KI-Mapping starten", self.ai_mapping, "Primary.TButton")
         ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=7)
         add_action("CII-XML freigeben…", lambda: self.start_export(True), "Export.TButton")
         add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
@@ -137,12 +130,18 @@ class Desktop:
             ("Regeln verwalten", self.manage),
             ("Mapping importieren…", self.load_mapping),
             ("PDF-Text", self.show_text),
+            ("GitHub Copilot anmelden…", self.copilot_setup),
         ):
             menu.add_command(label=label, command=lambda fn=action: self._action(fn))
         more.configure(menu=menu)
         more.pack(side=tk.LEFT, padx=3)
         self.commands.append(more)
         ttk.Button(bar, text="Abbrechen", command=self.cancel.set).pack(side=tk.RIGHT, padx=3)
+        ttk.Label(
+            self.root,
+            text="KI-Mapping: Ein Klick sendet Bilder aller Seiten des ausgewählten PDFs an GitHub Copilot.",
+            wraplength=1170, padding=(12, 0),
+        ).pack(fill=tk.X, padx=14)
 
         listing = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
         listing.pack(fill=tk.X, padx=14, pady=(0, 8))
@@ -845,26 +844,63 @@ class Desktop:
             )
 
     def ai_mapping(self) -> None:
-        """Preview rule-only context before an explicit provider request."""
+        """Create a local proposal from page images without further dialogs."""
         if self.worker is not None:
             raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
-        self._document()
+        doc = self._document()
+        if doc.source is None:
+            raise InvoiceError("PDF muss zuerst geprüft werden.")
+        source = doc.source
+        relevant = [mapping for _, mapping in self.store.list()]
+        self.busy_status.set("PDF-Seiten werden an GitHub Copilot gesendet…")
+
+        def task() -> None:
+            try:
+                suggestion = suggest_visual_mapping(source, self.cancel)
+                if self.cancel.is_set():
+                    return
+                source.unchanged()
+                if not matches(doc.rows, suggestion.mapping):
+                    raise InvoiceError(
+                        "KI-Mapping passt nicht eindeutig zum ausgewählten PDF; "
+                        "es wurde nicht übernommen."
+                    )
+                review = proposals(doc.rows, relevant, suggestion.mapping)
+            except InvoiceError as exc:
+                if not self.cancel.is_set():
+                    self.jobs.put(lambda error=str(exc): self._ai_error(error))
+                return
+            if not self.cancel.is_set():
+                self.jobs.put(lambda: self._apply_ai_mapping(doc, suggestion.mapping, review))
+
+        self._run(task)
+
+    def _apply_ai_mapping(self, doc: Document, mapping: Mapping, review: Review) -> None:
+        if doc not in self.documents or doc.review is None:
+            return
+        if any(doc.draft.lines):
+            review = Review(
+                review.header, doc.review.lines,
+                (*review.notes, "Bestehende Positionen bleiben unverändert; KI-Tabelle prüfen."),
+            )
+        else:
+            doc.draft = Draft(doc.draft.header, tuple({} for _ in review.lines))
+        doc.review = review
+        doc.imported = mapping
+        self._draft_changed(doc)
+
+    def copilot_setup(self) -> None:
+        """Provide optional Copilot account setup."""
+        if self.worker is not None:
+            raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
         window = tk.Toplevel(self.root)
-        window.title("Mappings per KI erstellen")
+        window.title("GitHub Copilot einrichten")
         window.transient(self.root)
         window.grab_set()
-        model = tk.StringVar()
         ttk.Label(
             window,
-            text=(
-                "GitHub Copilot prüft und verbessert vorhandene Layoutregeln.\n"
-                "1. Aussteller und mindestens ein eindeutig gefundenes Feld im PDF bestätigen.\n"
-                "2. Bei GitHub anmelden und Modelle abrufen.\n"
-                "3. Regelvorschau prüfen und das Senden ausdrücklich bestätigen.\n"
-                "4. KI-Vorschlag übernehmen, Werte prüfen und unter "
-                "Weitere Aktionen > Zuordnung merken speichern.\n"
-                "Ein vollständiges Mapping kann ohne Rechnungstext nicht garantiert werden."
-            ),
+            text=("Bei Bedarf bei GitHub anmelden. Das KI-Mapping startet direkt "
+                  "über den Hauptbutton und sendet PDF-Seitenbilder an GitHub Copilot."),
             wraplength=650,
             justify=tk.LEFT,
         ).grid(row=0, column=0, columnspan=3, sticky=tk.W, padx=8, pady=8)
@@ -872,11 +908,6 @@ class Desktop:
         ttk.Label(window, textvariable=status).grid(
             row=1, column=0, columnspan=2, sticky=tk.W, padx=8, pady=4
         )
-        ttk.Label(window, text="Modell").grid(row=2, column=0, sticky=tk.W, padx=8, pady=4)
-        model_box = ttk.Combobox(
-            window, textvariable=model, values=(), state="readonly", width=48
-        )
-        model_box.grid(row=2, column=1, sticky=tk.EW, padx=8, pady=4)
         window.columnconfigure(1, weight=1)
 
         def update_status() -> None:
@@ -885,9 +916,6 @@ class Desktop:
                 if self.ai_signed_in else "GitHub-Anmeldung wird vom Copilot SDK verwaltet."
             )
             login_button.state(["!disabled"])
-            models = self.ai_models.get(COPILOT_PROVIDER, [])
-            model_box.configure(values=models)
-            model.set(models[0] if models else "")
 
         def login_github() -> None:
             auth_window = tk.Toplevel(window)
@@ -983,192 +1011,12 @@ class Desktop:
             login_button.state(["disabled"])
             self._run(task)
 
-        def load_models() -> None:
-            if self.worker is not None:
-                return
-            fetch_button.state(["disabled"])
-
-            def task() -> None:
-                try:
-                    models = list_models(COPILOT_PROVIDER, "")
-                except InvoiceError as exc:
-                    if not self.cancel.is_set():
-                        self.jobs.put(lambda error=str(exc): self._ai_error(error))
-                else:
-                    if not self.cancel.is_set():
-                        self.jobs.put(lambda: update_models(models))
-                finally:
-                    self.jobs.put(
-                        lambda: fetch_button.state(["!disabled"])
-                        if window.winfo_exists() else None
-                    )
-
-            def update_models(available: list[str]) -> None:
-                self.ai_models[COPILOT_PROVIDER] = available
-                self.ai_signed_in = True
-                if window.winfo_exists():
-                    update_status()
-                    self.busy_status.set(f"{len(available)} GitHub-Copilot-Modelle geladen.")
-
-            self._run(task)
-
-        def preview_and_send() -> None:
-            if self.worker is not None:
-                return
-            selected_model = model.get()
-            if selected_model not in self.ai_models.get(COPILOT_PROVIDER, []):
-                messagebox.showwarning(
-                    "KI-Regelvorschlag", "Zuerst die Modellliste abrufen.", parent=window,
-                )
-                return
-            doc = self._document()
-            if doc.review is None:
-                raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
-            current = learn(doc.rows, doc.review, doc.draft, doc.imported)
-            all_rules = [rule for _, rule in self.store.list()]
-            issuer = current["selector"]["issuer"]["text"].casefold()
-            relevant = [
-                rule for rule in all_rules
-                if rule["selector"]["issuer"]["text"].casefold() == issuer
-            ]
-            context = rule_context(current, relevant)
-            preview = tk.Toplevel(window)
-            preview.title(f"KI-Regelvorschau – GitHub Copilot / {selected_model}")
-            preview.transient(window)
-            preview.grab_set()
-            ttk.Label(
-                preview, wraplength=800, padding=8,
-                text=("Nur die folgende Systemanweisung und Regel-Spezifikation gehen an "
-                      "GitHub Copilot. "
-                      "PDF, extrahierter PDF-Text und Rechnungsentwurf bleiben lokal. "
-                      "Die Übertragung startet erst mit dem Button unten."),
-            ).pack(fill=tk.X)
-            content = tk.Text(preview, wrap=tk.NONE, width=110, height=34)
-            vertical = ttk.Scrollbar(preview, orient=tk.VERTICAL, command=content.yview)
-            horizontal = ttk.Scrollbar(preview, orient=tk.HORIZONTAL, command=content.xview)
-            content.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-            vertical.pack(side=tk.RIGHT, fill=tk.Y)
-            horizontal.pack(side=tk.BOTTOM, fill=tk.X)
-            content.pack(fill=tk.BOTH, expand=True)
-            content.insert(
-                "1.0", "Systemanweisung:\n" + SYSTEM_PROMPT + "\n\nRegelkontext:\n"
-                + json.dumps(context, ensure_ascii=False, indent=2)
-            )
-            content.configure(state=tk.DISABLED)
-            actions = ttk.Frame(preview, padding=8)
-            actions.pack(fill=tk.X)
-
-            def send() -> None:
-                preview.destroy()
-                window.destroy()
-
-                def task() -> None:
-                    try:
-                        if self.cancel.is_set():
-                            return
-                        result = suggest_mapping(COPILOT_PROVIDER, "", selected_model, context)
-                    except InvoiceError as exc:
-                        if not self.cancel.is_set():
-                            self.jobs.put(lambda error=str(exc): self._ai_error(error))
-                    else:
-                        if not self.cancel.is_set():
-                            self.jobs.put(lambda: self._show_ai_diff(
-                                doc, current, relevant, result, COPILOT_PROVIDER, selected_model
-                            ))
-
-                self._run(task)
-
-            ttk.Button(actions, text="Regeln an GitHub Copilot senden",
-                       command=send).pack(side=tk.LEFT)
-            ttk.Button(actions, text="Abbrechen", command=preview.destroy).pack(
-                side=tk.LEFT, padx=4
-            )
-
-        fetch_button = ttk.Button(window, text="Modelle abrufen…", command=load_models)
-        fetch_button.grid(row=3, column=0, padx=8, pady=8, sticky=tk.W)
-        ttk.Button(window, text="Regelvorschau und KI-Anfrage…",
-                   command=lambda: self._action(preview_and_send)).grid(
-            row=3, column=1, padx=8, pady=8, sticky=tk.E
-        )
         login_button = ttk.Button(window, text="Mit GitHub anmelden…", command=login_github)
         login_button.grid(row=1, column=2, padx=8, pady=4, sticky=tk.E)
         update_status()
 
     def _ai_error(self, message: str) -> None:
         messagebox.showwarning("KI-Regelvorschlag", message, parent=self.root)
-
-    def _show_ai_diff(
-        self, doc: Document, current: Mapping, relevant: list[Mapping],
-        suggestion: AISuggestion, provider: str, model: str,
-    ) -> None:
-        """Show model changes as plain text and require explicit local acceptance."""
-        window = tk.Toplevel(self.root)
-        window.geometry("980x700")
-        duplicate_count = sum(
-            mapping_diff(current, rule) == ""
-            for rule in relevant
-        )
-        provider_name = "GitHub Copilot" if provider == COPILOT_PROVIDER else provider
-        window.title(f"KI-Diff – {provider_name} / {model}")
-        message = f"Anbieter: {provider_name} · Modell: {model}"
-        if duplicate_count:
-            message += f" · {duplicate_count} identische Bestandsregel(n) erkannt"
-        message += "\nKI-Hinweise (ungeprüft): " + (
-            " | ".join(suggestion.notes) if suggestion.notes else "keine"
-        )
-        message += (
-            "\nNach der Übernahme die Werte prüfen und bestätigen; anschließend über "
-            "Weitere Aktionen > Zuordnung merken lokal speichern."
-        )
-        ttk.Label(window, text=message, wraplength=950, padding=8).pack(fill=tk.X)
-        applicable = matches(doc.rows, suggestion.mapping)
-        if not applicable:
-            ttk.Label(
-                window, text="Der Vorschlag passt nicht eindeutig zum ausgewählten PDF; "
-                "er kann nicht übernommen werden.", padding=8,
-            ).pack(fill=tk.X)
-        content = tk.Text(window, wrap=tk.NONE, width=110, height=32)
-        vertical = ttk.Scrollbar(window, orient=tk.VERTICAL, command=content.yview)
-        horizontal = ttk.Scrollbar(window, orient=tk.HORIZONTAL, command=content.xview)
-        content.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-        vertical.pack(side=tk.RIGHT, fill=tk.Y)
-        horizontal.pack(side=tk.BOTTOM, fill=tk.X)
-        content.pack(fill=tk.BOTH, expand=True)
-        diff = mapping_diff(current, suggestion.mapping)
-        content.insert("1.0", diff or "Keine Regeländerungen vorgeschlagen.")
-        content.configure(state=tk.DISABLED)
-        actions = ttk.Frame(window, padding=8)
-        actions.pack(fill=tk.X)
-
-        def accept() -> None:
-            if any(doc.draft.header.values()) or any(doc.draft.lines):
-                if not messagebox.askyesno(
-                    "Vorschau ersetzen",
-                    "Den KI-Vorschlag als neue Mapping-Vorschau verwenden und bisherige "
-                    "Bestätigungen für dieses PDF verwerfen?",
-                    parent=window,
-                ):
-                    return
-            try:
-                review = proposals(doc.rows, relevant, suggestion.mapping)
-            except InvoiceError as exc:
-                self._ai_error(str(exc))
-                return
-            doc.imported = suggestion.mapping
-            doc.apply_review(review)
-            self.batch.selection_set(str(self.documents.index(doc)))
-            self._draft_changed(doc)
-            window.destroy()
-
-        use_button = ttk.Button(
-            actions, text="Für dieses PDF als Vorschau übernehmen", command=accept
-        )
-        use_button.pack(side=tk.LEFT)
-        if not applicable:
-            use_button.state(["disabled"])
-        ttk.Button(actions, text="Nicht übernehmen", command=window.destroy).pack(
-            side=tk.LEFT, padx=4
-        )
 
     def start_export(self, xml_only: bool) -> None:
         """Confirm each eligible document individually and choose a local destination."""

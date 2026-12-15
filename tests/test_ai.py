@@ -1,6 +1,7 @@
 """AI calls are rule-only, opt-in and strictly validated without live credentials."""
 
 import json
+import base64
 import os
 import sys
 import types
@@ -13,6 +14,7 @@ import pytest
 import e_rechnung.ai as ai
 from e_rechnung.invoice import InvoiceError
 from e_rechnung.mappings import mapping_bytes, parse_mapping
+from e_rechnung.pdf import PdfSource
 
 
 @pytest.fixture
@@ -168,6 +170,106 @@ def test_copilot_uses_toolless_sdk_and_validates_response(monkeypatch, mapping):
     tool_requests.append({"name": "unexpected"})
     with pytest.raises(InvoiceError, match="reinen Text-Regelvorschlag"):
         ai.suggest_mapping(ai.COPILOT_PROVIDER, "", "gpt-5.2", context)
+
+
+def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
+    monkeypatch, sample, mapping,
+):
+    source, _ = PdfSource.open(sample)
+    calls = {}
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def send_and_wait(self, prompt, **kwargs):
+            calls["prompt"] = json.loads(prompt)
+            calls["attachments"] = kwargs["attachments"]
+            return SimpleNamespace(data=SimpleNamespace(
+                content=json.dumps({"mapping": mapping, "notes": []}), tool_requests=None,
+            ))
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def list_models(self):
+            limits = SimpleNamespace(vision=SimpleNamespace(
+                supported_media_types=["image/png"], max_prompt_images=2,
+                max_prompt_image_size=20_000_000,
+            ))
+            return [SimpleNamespace(
+                id="vision-model", capabilities=SimpleNamespace(
+                    supports=SimpleNamespace(vision=True), limits=limits,
+                ),
+            )]
+
+        async def create_session(self, **kwargs):
+            calls["session"] = kwargs
+            return FakeSession()
+
+    monkeypatch.setattr(ai, "_copilot_client", FakeClient)
+    assert ai.suggest_visual_mapping(source, Event()).mapping == mapping
+    assert set(calls["prompt"]) == {"mapping_schema", "field_rules"}
+    assert "BT-1" in calls["prompt"]["field_rules"]["header"]
+    assert calls["session"]["tools"] == {"available_tools": []}
+    assert calls["session"]["model"] == "vision-model"
+    [image] = calls["attachments"]
+    assert image["mimeType"] == "image/png"
+    assert base64.b64decode(image["data"]).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_visual_mapping_rejects_changed_original_and_cancellation(sample):
+    source, original = PdfSource.open(sample)
+    canceled = Event()
+    canceled.set()
+    with pytest.raises(InvoiceError, match="abgebrochen"):
+        ai._render_invoice(source, canceled)
+    sample.write_bytes(original + b"\n% changed")
+    with pytest.raises(InvoiceError, match="seit der Prüfung geändert"):
+        ai._render_invoice(source, Event())
+
+
+def test_visual_mapping_rejects_models_that_cannot_accept_all_pages(monkeypatch, tmp_path):
+    from reportlab.pdfgen import canvas
+
+    path = tmp_path / "synthetic-multipage.pdf"
+    pdf = canvas.Canvas(str(path))
+    for _ in range(2):
+        pdf.drawString(40, 700, "Synthetic invoice")
+        pdf.showPage()
+    pdf.save()
+    source, _ = PdfSource.open(path)
+    assert len(ai._render_invoice(source, Event())) == 2
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def list_models(self):
+            vision = SimpleNamespace(
+                supported_media_types=["image/png"], max_prompt_images=1,
+                max_prompt_image_size=20_000_000,
+            )
+            return [SimpleNamespace(
+                id="limited", capabilities=SimpleNamespace(
+                    supports=SimpleNamespace(vision=True),
+                    limits=SimpleNamespace(vision=vision),
+                ),
+            )]
+
+    monkeypatch.setattr(ai, "_copilot_client", FakeClient)
+    with pytest.raises(InvoiceError, match="alle PDF-Seiten"):
+        ai.suggest_visual_mapping(source, Event())
 
 
 def test_copilot_device_login_uses_sdk_flow_and_cancels_invalid_device_code(monkeypatch):

@@ -13,11 +13,11 @@ import pytest
 from reportlab.pdfgen import canvas
 from tkinterdnd2 import TkinterDnD
 
-from e_rechnung.ai import COPILOT_PROVIDER, AISuggestion
-from e_rechnung.batch import State, chosen, inspect_batch, queue_documents
+from e_rechnung.ai import AISuggestion
+from e_rechnung.batch import State, inspect_batch, queue_documents
 from e_rechnung.desktop import Desktop
-from e_rechnung.extract import proposals
 from e_rechnung.invoice import InvoiceError, Origin, Status, Value
+from e_rechnung.mappings import parse_mapping
 
 
 def test_batch_50_and_51_are_handled_without_partial_intake(sample, tmp_path):
@@ -73,7 +73,7 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
             assert len(bitmaps) == 2 and bitmaps[1][1]["default"].endswith("app-icon.ico")
         assert "textbasierte PDFs" in app.info.get()
         assert any(
-            button.cget("text").startswith("Mappings per KI erstellen")
+            button.cget("text") == "KI-Mapping starten"
             for button in app.commands
         )
         app.load_paths((sample,))
@@ -165,87 +165,49 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
     root.withdraw()
     try:
         app = Desktop(root, tmp_path, tmp_path)
-        root.geometry("1000x700")
-        root.deiconify()
-        root.update()
-        buttons = {button.cget("text"): button for button in app.commands}
-        assert buttons["Mappings per KI erstellen…"].winfo_ismapped()
-        assert buttons["Weitere Aktionen"].winfo_ismapped()
-        for label in ("Mappings per KI erstellen…", "Weitere Aktionen"):
-            button = buttons[label]
-            assert button.winfo_rootx() + button.winfo_width() <= root.winfo_rootx() + root.winfo_width()
-        assert "PDF-Text" not in buttons
-        menu = root.nametowidget(buttons["Weitere Aktionen"].cget("menu"))
-        assert {menu.entrycget(i, "label") for i in range(menu.index("end") + 1)} == {
-            "PDF-Text", "Mapping importieren…", "Zuordnung merken…", "Regeln verwalten",
-        }
-
         app.load_paths((sample,))
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:
             root.update()
             time.sleep(.025)
         assert app.worker is None
-        app.ai_models[COPILOT_PROVIDER] = ["test-model"]
-        warnings = []
-        monkeypatch.setattr(
-            "e_rechnung.desktop.messagebox.showwarning",
-            lambda _title, message, **_kwargs: warnings.append(message),
-        )
-        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: True)
+        doc = app.documents[0]
+        confirmed = Value("SYN-001", Origin("manual"), Status.CONFIRMED)
+        mapping = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
         calls = []
 
-        def fake_suggestion(provider, key, model, context):
-            calls.append((provider, key, model))
-            return AISuggestion(context["current_mapping"], ())
+        def fake_suggestion(source, cancel):
+            calls.append(source)
+            return AISuggestion(mapping, ())
 
-        monkeypatch.setattr("e_rechnung.desktop.suggest_mapping", fake_suggestion)
-        buttons["Mappings per KI erstellen…"].invoke()
-        window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
-        children = window.winfo_children()
-        labels = [str(w.cget("text")) for w in children if isinstance(w, ttk.Label)]
-        assert any("GitHub Copilot" in text for text in labels)
-        assert not any("OpenAI" in text or "Anthropic" in text for text in labels)
-        assert not any(isinstance(w, ttk.Entry) and not isinstance(w, ttk.Combobox)
-                       for w in children)
-        preview = next(w for w in children if isinstance(w, ttk.Button)
-                       and w.cget("text") == "Regelvorschau und KI-Anfrage…")
-        preview.invoke()
-        assert warnings and "Aussteller bestätigen" in warnings[-1]
-        assert calls == []
-
-        doc = app.documents[0]
-        doc.draft.header["BT-27"] = Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)
-        doc.draft.header["BT-1"] = chosen("SYN-001", doc.review.header["BT-1"])
-        preview.invoke()
-        context_window = next(w for w in window.winfo_children() if isinstance(w, tk.Toplevel))
-        assert calls == []
-        actions = next(w for w in context_window.winfo_children() if isinstance(w, ttk.Frame))
-        send = next(w for w in actions.winfo_children() if isinstance(w, ttk.Button)
-                    and w.cget("text") == "Regeln an GitHub Copilot senden")
-        send.invoke()
+        monkeypatch.setattr("e_rechnung.desktop.suggest_visual_mapping", fake_suggestion)
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: pytest.fail("dialog"))
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.showwarning", lambda *_a, **_k: pytest.fail("warning"))
+        button = next(b for b in app.commands if b.cget("text") == "KI-Mapping starten")
+        button.invoke()
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:
             root.update()
             time.sleep(.025)
-        assert calls == [(COPILOT_PROVIDER, "", "test-model")]
-        diff = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
-        action_frame = next(w for w in diff.winfo_children() if isinstance(w, ttk.Frame))
-        accept = next(w for w in action_frame.winfo_children() if isinstance(w, ttk.Button)
-                      and w.cget("text") == "Für dieses PDF als Vorschau übernehmen")
-        assert "disabled" not in accept.state()
-        accept.invoke()
-        assert doc.imported is not None
-        assert "BT-1" not in doc.draft.header
+        assert calls == [doc.source]
+        assert doc.imported == mapping
+        assert not doc.draft.header
+        assert "BT-27" not in doc.draft.header
         assert app.store.list() == []
-        for key, value in (("BT-27", "Musterwerk GmbH"), ("BT-1", "SYN-001")):
-            app.fields.selection_set(f"-1:{key}")
-            app.value.set(value)
-            app.confirm_field()
-        app.remember()
-        stored = [mapping for _, mapping in app.store.list()]
-        assert len(stored) == 1
-        assert proposals(doc.rows, stored).header["BT-1"].state == Status.CONFIRMED
+        assert not [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+
+        doc.draft.header["BT-1"] = confirmed
+        assert doc.draft.lines
+        doc.draft.lines[0]["BT-153"] = Value("Montage", Origin("manual"), Status.CONFIRMED)
+        old_lines = doc.review.lines
+        button.invoke()
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert doc.draft.header["BT-1"] == confirmed
+        assert doc.draft.lines[0]["BT-153"].text == "Montage"
+        assert doc.review.lines == old_lines
     finally:
         root.destroy()
 
