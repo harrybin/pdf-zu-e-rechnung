@@ -1,13 +1,17 @@
 """Strict declarative mappings and local, consent-based SQLite rule storage."""
 
+from __future__ import annotations
+
 import json
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
+from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
@@ -73,6 +77,16 @@ class Mapping(TypedDict):
     selector: Selector
     fields: dict[str, Rule]
     lines: list[Table]
+
+
+@dataclass(frozen=True)
+class RuleVersion:
+    """One immutable local revision of a confirmed layout rule."""
+
+    revision: int
+    key: str
+    created_at: str
+    mapping: Mapping
 
 
 def _literal(text: str) -> None:
@@ -193,27 +207,118 @@ class RuleStore:
                 "CREATE TABLE IF NOT EXISTS mappings "
                 "(id TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK (version=1), body BLOB NOT NULL)"
             )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(mappings)")}
+            if "family_id" not in columns:
+                connection.execute(
+                    "ALTER TABLE mappings ADD COLUMN family_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "revision" not in columns:
+                connection.execute(
+                    "ALTER TABLE mappings ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"
+                )
+            connection.execute(
+                "UPDATE mappings SET family_id=id WHERE family_id=''"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS mapping_versions "
+                "(family_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision >= 1), "
+                "id TEXT NOT NULL, body BLOB NOT NULL, created_at TEXT NOT NULL "
+                "DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (family_id, revision))"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS mapping_settings "
+                "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO mapping_settings VALUES ('retention', '10')"
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO mapping_versions (family_id, revision, id, body) "
+                "SELECT family_id, revision, id, body FROM mappings"
+            )
+            connection.commit()
         except sqlite3.Error:
             connection.close()
             raise
         return connection
 
+    @staticmethod
+    def _trim_versions(
+        connection: sqlite3.Connection, family_id: str, retention: int
+    ) -> None:
+        old = connection.execute(
+            "SELECT revision FROM mapping_versions WHERE family_id=? "
+            "ORDER BY revision DESC LIMIT -1 OFFSET ?",
+            (family_id, retention),
+        ).fetchall()
+        connection.executemany(
+            "DELETE FROM mapping_versions WHERE family_id=? AND revision=?",
+            [(family_id, revision) for (revision,) in old],
+        )
+
     def remember(self, mapping: Mapping, *, replace: str | None = None) -> str:
-        """Store a confirmed mapping and optionally replace an explicitly chosen entry."""
+        """Store a confirmed mapping, recording changes as retained local revisions."""
         body = mapping_bytes(parse_mapping(mapping_bytes(mapping)))
         key = sha256(body).hexdigest()
         try:
             with closing(self._connect()) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if replace is not None and replace != key:
-                    if not connection.execute("DELETE FROM mappings WHERE id=?", (replace,)).rowcount:
+                if replace is None:
+                    if connection.execute(
+                        "SELECT 1 FROM mappings WHERE id=?", (key,)
+                    ).fetchone():
+                        return key
+                    count, = connection.execute("SELECT COUNT(*) FROM mappings").fetchone()
+                    if count >= MAX_MAPPINGS:
+                        raise InvoiceError("Regelspeicher voll; zuerst eine alte Zuordnung entfernen.")
+                    family_id = uuid4().hex
+                    connection.execute(
+                        "INSERT INTO mappings (id, version, body, family_id, revision) "
+                        "VALUES (?, 1, ?, ?, 1)",
+                        (key, body, family_id),
+                    )
+                    connection.execute(
+                        "INSERT INTO mapping_versions (family_id, revision, id, body) "
+                        "VALUES (?, 1, ?, ?)",
+                        (family_id, key, body),
+                    )
+                else:
+                    if replace == key:
+                        if not connection.execute(
+                            "SELECT 1 FROM mappings WHERE id=?", (replace,)
+                        ).fetchone():
+                            raise InvoiceError("Zu ersetzende Regel existiert nicht mehr.")
+                        return key
+                    current = connection.execute(
+                        "SELECT family_id, revision FROM mappings WHERE id=?", (replace,)
+                    ).fetchone()
+                    if current is None:
                         raise InvoiceError("Zu ersetzende Regel existiert nicht mehr.")
-                count, = connection.execute("SELECT COUNT(*) FROM mappings").fetchone()
-                if count >= MAX_MAPPINGS and not connection.execute(
-                    "SELECT 1 FROM mappings WHERE id=?", (key,)
-                ).fetchone():
-                    raise InvoiceError("Regelspeicher voll; zuerst eine alte Zuordnung entfernen.")
-                connection.execute("INSERT OR IGNORE INTO mappings VALUES (?, 1, ?)", (key, body))
+                    if connection.execute(
+                        "SELECT 1 FROM mappings WHERE id=?", (key,)
+                    ).fetchone():
+                        raise InvoiceError("Diese Regel ist bereits separat gespeichert.")
+                    family_id, _revision = current
+                    revision, = connection.execute(
+                        "SELECT COALESCE(MAX(revision), 0) + 1 FROM mapping_versions "
+                        "WHERE family_id=?",
+                        (family_id,),
+                    ).fetchone()
+                    retention, = connection.execute(
+                        "SELECT value FROM mapping_settings WHERE key='retention'"
+                    ).fetchone()
+                    connection.execute("DELETE FROM mappings WHERE id=?", (replace,))
+                    connection.execute(
+                        "INSERT INTO mappings (id, version, body, family_id, revision) "
+                        "VALUES (?, 1, ?, ?, ?)",
+                        (key, body, family_id, revision),
+                    )
+                    connection.execute(
+                        "INSERT INTO mapping_versions (family_id, revision, id, body) "
+                        "VALUES (?, ?, ?, ?)",
+                        (family_id, revision, key, body),
+                    )
+                    self._trim_versions(connection, family_id, int(retention))
         except sqlite3.Error as exc:
             raise InvoiceError("Lokaler Regelspeicher nicht beschreibbar.") from exc
         return key
@@ -228,10 +333,81 @@ class RuleStore:
         return [(key, parse_mapping(body)) for key, body in rows]
 
     def remove(self, key: str) -> None:
-        """Remove exactly the chosen mapping."""
+        """Remove a rule and its complete local version history."""
         try:
             with closing(self._connect()) as connection, connection:
+                row = connection.execute(
+                    "SELECT family_id FROM mappings WHERE id=?", (key,)
+                ).fetchone()
+                if row is None:
+                    raise InvoiceError("Gewählte Regel existiert nicht mehr.")
                 if not connection.execute("DELETE FROM mappings WHERE id=?", (key,)).rowcount:
                     raise InvoiceError("Gewählte Regel existiert nicht mehr.")
+                connection.execute(
+                    "DELETE FROM mapping_versions WHERE family_id=?", (row[0],)
+                )
         except sqlite3.Error as exc:
             raise InvoiceError("Zuordnung konnte nicht gelöscht werden.") from exc
+
+    def versions(self, key: str) -> list[RuleVersion]:
+        """List retained revisions for one currently active rule."""
+        try:
+            with closing(self._connect()) as connection:
+                row = connection.execute(
+                    "SELECT family_id FROM mappings WHERE id=?", (key,)
+                ).fetchone()
+                if row is None:
+                    raise InvoiceError("Gewählte Regel existiert nicht mehr.")
+                rows = connection.execute(
+                    "SELECT revision, id, created_at, body FROM mapping_versions "
+                    "WHERE family_id=? ORDER BY revision",
+                    (row[0],),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise InvoiceError("Lokale Regelversionen nicht lesbar.") from exc
+        return [
+            RuleVersion(revision, version_key, created_at, parse_mapping(body))
+            for revision, version_key, created_at, body in rows
+        ]
+
+    def restore(self, key: str, revision: int) -> str:
+        """Restore a retained revision as a new head, preserving the current head."""
+        version = next((item for item in self.versions(key) if item.revision == revision), None)
+        if version is None:
+            raise InvoiceError("Gewählte Regelversion existiert nicht mehr.")
+        return self.remember(version.mapping, replace=key)
+
+    def retention(self) -> int:
+        """Return the configured number of retained versions per rule."""
+        try:
+            with closing(self._connect()) as connection:
+                value, = connection.execute(
+                    "SELECT value FROM mapping_settings WHERE key='retention'"
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise InvoiceError("Regelaufbewahrung nicht lesbar.") from exc
+        try:
+            result = int(value)
+        except ValueError as exc:
+            raise InvoiceError("Regelaufbewahrung ist beschädigt.") from exc
+        if not 3 <= result <= 20:
+            raise InvoiceError("Regelaufbewahrung muss zwischen 3 und 20 liegen.")
+        return result
+
+    def set_retention(self, count: int) -> None:
+        """Set retention per rule and immediately prune older local revisions."""
+        if type(count) is not int or not 3 <= count <= 20:
+            raise InvoiceError("Regelaufbewahrung muss zwischen 3 und 20 liegen.")
+        try:
+            with closing(self._connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "UPDATE mapping_settings SET value=? WHERE key='retention'", (str(count),)
+                )
+                families = connection.execute(
+                    "SELECT DISTINCT family_id FROM mapping_versions"
+                ).fetchall()
+                for (family_id,) in families:
+                    self._trim_versions(connection, family_id, count)
+        except sqlite3.Error as exc:
+            raise InvoiceError("Regelaufbewahrung konnte nicht gespeichert werden.") from exc
