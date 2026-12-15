@@ -121,7 +121,7 @@ class Desktop:
         add_action("Mapping importieren…", self.load_mapping)
         add_action("Zuordnung merken…", self.remember)
         add_action("Regeln verwalten", self.manage)
-        add_action("KI-Mapping…", self.ai_mapping)
+        add_action("Mappings per KI erstellen…", self.ai_mapping)
         ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=7)
         add_action("CII-XML freigeben…", lambda: self.start_export(True), "Export.TButton")
         add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
@@ -816,7 +816,7 @@ class Desktop:
             raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
         self._document()
         window = tk.Toplevel(self.root)
-        window.title("KI-Regelvorschlag")
+        window.title("Mappings per KI erstellen")
         window.transient(self.root)
         window.grab_set()
         providers = {
@@ -1173,12 +1173,67 @@ class Desktop:
             self._draft_changed(doc)
             window.destroy()
 
+        def accept_and_remember() -> None:
+            if not messagebox.askyesno(
+                "Vollständiges KI-Mapping merken",
+                "Eindeutige Vorschläge prüfen und das vollständige Mapping samt Layoutregel "
+                "lokal speichern? Mehrdeutige oder fehlende Werte werden nicht bestätigt.",
+                parent=window,
+            ):
+                return
+            if any(doc.draft.header.values()) or any(doc.draft.lines):
+                if not messagebox.askyesno(
+                    "Vorschau ersetzen",
+                    "Bestehende Bestätigungen für dieses PDF vor dem KI-Mapping verwerfen?",
+                    parent=window,
+                ):
+                    return
+                doc.draft = Draft({}, ())
+            try:
+                review = proposals(doc.rows, relevant, suggestion.mapping)
+                doc.imported = suggestion.mapping
+                doc.apply_review(review)
+
+                updates = []
+                for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+                    for key in HEADER if index < 0 else LINE:
+                        field = self._field(doc, index, key)
+                        if key not in values and field.state == Status.SUGGESTED:
+                            updates.append((values, key, chosen(field.candidates[0].text, field)))
+                for values, key, value in updates:
+                    values[key] = value
+                self._draft_changed(doc)
+
+                mapping = learn(doc.rows, doc.review, doc.draft, doc.imported)
+                self.store.remember(mapping)
+                learned = [rule for _, rule in self.store.list()]
+                doc.imported = None
+                doc.apply_review(proposals(doc.rows, learned))
+                self.batch.selection_set(str(self.documents.index(doc)))
+                self._draft_changed(doc)
+            except InvoiceError as exc:
+                self._ai_error(str(exc))
+                return
+            self.busy_status.set(
+                "Vollständiges KI-Mapping geprüft und Layoutregel lokal gespeichert. "
+                "Der nächste Durchlauf kann die Regel ohne KI verwenden."
+            )
+            window.destroy()
+
         use_button = ttk.Button(
             actions, text="Für dieses PDF als Vorschau übernehmen", command=accept
         )
         use_button.pack(side=tk.LEFT)
         if not applicable or not diff:
             use_button.state(["disabled"])
+        remember_button = ttk.Button(
+            actions,
+            text="Als vollständige Regel übernehmen und speichern",
+            command=accept_and_remember,
+        )
+        remember_button.pack(side=tk.LEFT, padx=4)
+        if not applicable or not diff:
+            remember_button.state(["disabled"])
         ttk.Button(actions, text="Nicht übernehmen", command=window.destroy).pack(
             side=tk.LEFT, padx=4
         )

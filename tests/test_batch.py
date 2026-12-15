@@ -51,6 +51,10 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path):
     try:
         app = Desktop(root, tmp_path, tmp_path)
         assert "textbasierte PDFs" in app.info.get()
+        assert any(
+            button.cget("text").startswith("Mappings per KI erstellen")
+            for button in app.commands
+        )
         app.load_paths((sample,))
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:
