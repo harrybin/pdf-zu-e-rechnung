@@ -345,6 +345,7 @@ dependencies = [
     { name = "pypdfium2" },
     { name = "python-stdnum" },
     { name = "saxonche" },
+    { name = "tkinterdnd2" },
 ]
 
 [package.dev-dependencies]
@@ -367,6 +368,7 @@ requires-dist = [
     { name = "pypdfium2", specifier = "==5.15.2" },
     { name = "python-stdnum", specifier = "==2.2" },
     { name = "saxonche", specifier = "==13.1.1" },
+    { name = "tkinterdnd2", specifier = "==0.7.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -669,6 +671,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a9/ab/962c675484dec3c329afa9253c245bdb238295d87320abf8d6272ed4d7a7/saxonche-13.1.1-cp313-cp313-manylinux_2_24_aarch64.whl", hash = "sha256:ba88baddefcb1702dc83aeff38a7ad57d384066bbec0645ec03973dd3a239076", size = 38238947, upload-time = "2026-10-27T13:36:09.103Z" },
     { url = "https://files.pythonhosted.org/packages/8e/f7/7a79969df7b3bca22c10884f011a54675bb051ace65a60de384e1e01c08e/saxonche-13.1.1-cp313-cp313-manylinux_2_24_x86_64.whl", hash = "sha256:4764f64e4c964ecf47193eda67f4f66d3ab27f7c41a8147e540bc86c9dda811d", size = 38968484, upload-time = "2026-10-27T13:36:23.991Z" },
     { url = "https://files.pythonhosted.org/packages/3a/a5/66048ecb6ba11f2dc870d8a747437e2d9c0138098d0a55ad5fc7703015b8/saxonche-13.1.1-cp313-cp313-win_amd64.whl", hash = "sha256:577c6bba1d4633ac8bc4b960329f42c5e28ee38e9ed7216712c941e36586790c", size = 37067706, upload-time = "2026-10-27T13:36:48.569Z" },
+]
+
+[[package]]
+name = "tkinterdnd2"
+version = "0.7.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e1/16/a1b4d644cd0dd4b7949228e13e587dc8720362544a5b594a56ef90cedb89/tkinterdnd2-0.7.0.tar.gz", hash = "sha256:bc5039c28092a702ee70fe15bd9b948cb579571e3b46ba4a092c9929966ca9f3", size = 738026, upload-time = "2026-10-25T12:31:43.332Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/eb/13/73054a55222b55604846d78c2e5e0c84bbe9f35bc7d6d9697a289c905b3a/tkinterdnd2-0.7.0-py3-none-any.whl", hash = "sha256:f93d4f5ad439648ba1673f15db3e271cdd08f075c87f43553ffcdde4e634a717", size = 819285, upload-time = "2026-10-25T12:31:41.55Z" },
 ]
 
 [[package]]
