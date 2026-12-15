@@ -2,10 +2,13 @@
 
 import logging
 import os
+import re
 import sys
 import tkinter as tk
 import webbrowser
 from collections.abc import Callable
+from copy import deepcopy
+from decimal import Decimal
 from importlib.resources import as_file, files
 from pathlib import Path
 from queue import Empty, Queue
@@ -13,6 +16,7 @@ from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
+from iso4217 import Currency
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from .ai import (
@@ -23,10 +27,15 @@ from .ai import (
 )
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
-from .extract import Box, FieldReview, Review, learn, map_region, matches, proposals
-from .invoice import HEADER, LINE, Draft, InvoiceError, Status, canonical
-from .mappings import Mapping, RuleStore, import_mapping
-from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, recover_work
+from .extract import (
+    Box, Candidate, FieldReview, Review, learn, learn_selected, map_region, matches,
+    merge_ai_suggestions, proposals,
+)
+from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, canonical
+from .mappings import (
+    Mapping, RuleStore, import_bundle, import_mapping, mapping_bundle, mapping_bytes, parse_mapping,
+)
+from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, publish, recover_work
 from .preview import PdfPreview
 
 logger = logging.getLogger(__name__)
@@ -35,6 +44,67 @@ EMPTY_GUIDANCE = (
     "Wählen Sie bis zu 50 textbasierte PDFs. Prüfen Sie Vorschläge und Fundstellen, "
     "bevor Sie den Export einzeln freigeben."
 )
+FIELD_OPTIONS = {
+    "BT-3": ("380",),
+    "BT-5": tuple(sorted(currency.name for currency in Currency if currency.exponent == 2)),
+    "BT-81": ("30", "58"),
+    "BT-151": ("S", "Z"),
+}
+
+
+def _set_windows_app_id() -> None:
+    """Keep the Windows taskbar from grouping the app under the Python launcher."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    try:
+        set_app_id = ctypes.WinDLL("shell32").SetCurrentProcessExplicitAppUserModelID
+        set_app_id.argtypes = [ctypes.c_wchar_p]
+        set_app_id.restype = ctypes.c_long
+        if set_app_id("harrybin.pdf_zu_e_rechnung.desktop") < 0:
+            logger.warning("Windows-Anwendungskennung konnte nicht gesetzt werden.")
+    except OSError:
+        logger.warning("Windows-Anwendungskennung konnte nicht gesetzt werden.")
+
+
+def _sort_key(value: str) -> tuple:
+    value = value.strip().casefold()
+    if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", value):
+        return (0, Decimal(value.replace(",", ".")))
+    return (1, tuple(
+        (1, int(part)) if part.isdecimal() else (0, part)
+        for part in re.split(r"(\d+)", value)
+    ))
+
+
+def _responsive_buttons(
+    frame: ttk.Frame, buttons: list[ttk.Button | ttk.Menubutton], horizontal_padding: int = 0,
+) -> None:
+    columns = 0
+
+    def arrange(event: tk.Event) -> None:
+        nonlocal columns
+        available = max(1, event.width - horizontal_padding)
+        widths = [button.winfo_reqwidth() + 6 for button in buttons]
+        for count in range(len(buttons), 0, -1):
+            column_widths = [
+                max(widths[index::count]) for index in range(count)
+            ]
+            if sum(column_widths) <= available or count == 1:
+                break
+        if count == columns:
+            return
+        columns = count
+        for index in range(len(buttons)):
+            frame.columnconfigure(index, weight=int(index < count))
+        for index, button in enumerate(buttons):
+            column = index % count
+            span = count - column if index == len(buttons) - 1 else 1
+            button.grid(row=index // count, column=column, columnspan=span,
+                        padx=3, pady=2, sticky=tk.EW)
+
+    frame.bind("<Configure>", arrange, add="+")
 
 
 class Desktop:
@@ -58,13 +128,18 @@ class Desktop:
         self.ai_signed_in = False
         self.busy_status = tk.StringVar(value="Keine PDFs gewählt.")
         self.info = tk.StringVar(value=EMPTY_GUIDANCE)
+        self.info_summary = tk.StringVar(value=EMPTY_GUIDANCE)
+        self.info_details = tk.StringVar()
         self.editor_label = tk.StringVar()
         self.value = tk.StringVar()
         self.batch_count = tk.StringVar(value="0 / 50 PDFs")
         self.commands: list[ttk.Button | ttk.Menubutton] = []
         self.workflow_steps: list[tuple[ttk.Frame, ttk.Label, ttk.Label, ttk.Label]] = []
         self.drag_field = ""
+        self.drag_ghost: tk.Label | None = None
         self.preview_mappings: list[Mapping] = []
+        self.field_sort_column: str | None = None
+        self.field_sort_reverse = False
         self._layout()
         if recovered:
             self.busy_status.set(f"{recovered} verwaiste(r) Arbeitsordner mit unbekannten Dateien "
@@ -85,8 +160,30 @@ class Desktop:
         self.root.minsize(1000, 700)
         self._configure_theme()
 
-        header = ttk.Frame(self.root, style="Hero.TFrame", padding=(18, 12))
+        workspace = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
+        workspace.pack(fill=tk.BOTH, expand=True)
+        left = ttk.Frame(workspace, width=450)
+        left.pack_propagate(False)
+        workspace.add(left, weight=1)
+        self.preview = PdfPreview(
+            workspace, self._action, self._map_region, self._select_overlay,
+            lambda: self._show_preview(self._document()),
+        )
+        workspace.add(self.preview, weight=1)
+
+        def initial_split(event: tk.Event) -> None:
+            if event.width > 100:
+                workspace.sashpos(0, event.width // 2)
+                workspace.unbind("<Configure>", split_binding)
+
+        split_binding = workspace.bind("<Configure>", initial_split)
+
+        header = ttk.Frame(left, style="Hero.TFrame", padding=(18, 12))
         header.pack(fill=tk.X)
+        self._header_icon = self._window_icon.subsample(6, 6)
+        ttk.Label(header, image=self._header_icon, style="Hero.TLabel").pack(
+            side=tk.LEFT, padx=(0, 10),
+        )
         identity = ttk.Frame(header, style="Hero.TFrame")
         identity.pack(side=tk.LEFT)
         ttk.Label(identity, text="PDF zu E-Rechnung", style="HeroTitle.TLabel").pack(anchor=tk.W)
@@ -99,7 +196,7 @@ class Desktop:
             style="HeroBadge.TLabel", padding=(10, 7),
         ).pack(side=tk.RIGHT, anchor=tk.CENTER)
 
-        workflow = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
+        workflow = ttk.Frame(left, style="Surface.TFrame", padding=(10, 8))
         workflow.pack(fill=tk.X, padx=14, pady=(10, 8))
         for column in range(3):
             workflow.columnconfigure(column, weight=1, uniform="workflow")
@@ -110,43 +207,88 @@ class Desktop:
         )):
             self._workflow_step(workflow, column, number, title, detail)
 
-        bar = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 7))
+        bar = ttk.Frame(left, style="Surface.TFrame", padding=(10, 7))
         bar.pack(fill=tk.X, padx=14, pady=(0, 8))
+
+        bar_buttons: list[ttk.Button | ttk.Menubutton] = []
 
         def add_action(label: str, action: Callable[[], None], style: str = "TButton") -> None:
             button = ttk.Button(
                 bar, text=label, style=style,
                 command=lambda fn=action: self._action(fn),
             )
-            button.pack(side=tk.LEFT, padx=3)
+            bar_buttons.append(button)
             self.commands.append(button)
 
         add_action("PDFs wählen…", self.open_batch, "Primary.TButton")
-        add_action("KI-Mapping starten", self.ai_mapping, "Primary.TButton")
-        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=7)
-        add_action("CII-XML freigeben…", lambda: self.start_export(True), "Export.TButton")
-        add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
-        more = ttk.Menubutton(bar, text="Weitere Aktionen")
+        add_action("KI-Zuordnung vorschlagen", self.ai_mapping, "Primary.TButton")
+        add_action("Regeln aus bestätigten Feldern…", self.remember)
+        more = ttk.Menubutton(bar, text="Zuordnungen & Regeln")
         menu = tk.Menu(more, tearoff=False)
         for label, action in (
-            ("Zuordnung merken…", self.remember),
+            ("Zuordnung für diesen Beleg importieren…", self.load_mapping),
+            ("Zuordnung dieses Belegs exportieren…", self.export_mapping),
+            ("Regeln oder ZIP importieren…", self.import_rules),
+            ("Zuordnung und Regeln als ZIP exportieren…", self.export_rules),
             ("Regeln verwalten", self.manage),
-            ("Mapping importieren…", self.load_mapping),
-            ("PDF-Text", self.show_text),
-            ("GitHub Copilot anmelden…", self.copilot_setup),
         ):
             menu.add_command(label=label, command=lambda fn=action: self._action(fn))
+        menu.add_separator()
+        menu.add_command(label="PDF-Text anzeigen", command=lambda: self._action(self.show_text))
+        menu.add_command(label="GitHub Copilot anmelden…",
+                         command=lambda: self._action(self.copilot_setup))
         more.configure(menu=menu)
-        more.pack(side=tk.LEFT, padx=3)
         self.commands.append(more)
-        ttk.Button(bar, text="Abbrechen", command=self.cancel.set).pack(side=tk.RIGHT, padx=3)
-        ttk.Label(
-            self.root,
-            text="KI-Mapping: Ein Klick sendet Bilder aller Seiten des ausgewählten PDFs an GitHub Copilot.",
-            wraplength=1170, padding=(12, 0),
-        ).pack(fill=tk.X, padx=14)
+        add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
+        bar_buttons.append(ttk.Button(bar, text="Abbrechen", command=self.cancel.set))
+        bar_buttons.append(more)
+        _responsive_buttons(bar, bar_buttons, horizontal_padding=20)
+        guide = ttk.Frame(left)
+        guide.pack(fill=tk.X, padx=14)
+        guide_header = ttk.Frame(guide)
+        guide_header.pack(fill=tk.X)
+        self.guide_toggle = ttk.Button(
+            guide_header, text="Ablauf & Begriffe anzeigen", command=self._toggle_guide,
+        )
+        self.guide_toggle.pack(side=tk.RIGHT)
+        disclosure = ttk.Label(
+            guide_header, text="Ablauf: PDF → optional KI → Werte prüfen → optional Regel → Export.\n"
+            "KI: PDF-Seitenbilder und passende Zuordnungen werden an GitHub Copilot gesendet.",
+            padding=(12, 0),
+        )
+        disclosure.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        disclosure.bind("<Configure>", lambda event: disclosure.configure(
+            wraplength=max(1, event.width - 24),
+        ))
+        self.guide_details = ttk.Label(
+            guide, padding=(12, 6), justify=tk.LEFT,
+            text=(
+                "1. PDF auswählen.  2. Optional KI-Zuordnung vorschlagen oder Felder im PDF "
+                "zuordnen.  3. Werte prüfen und bestätigen.  4. Optional Regeln aus bestätigten "
+                "Feldern speichern.  5. Gewünschtes Ausgabeformat freigeben.\n"
+                "Zuordnung (Mapping): Vorlage für Fundstellen im ausgewählten Beleg; "
+                "Vorschläge müssen geprüft werden.\n"
+                "Regel: bestätigte Zuordnung, lokal für passende zukünftige Belege gespeichert. "
+                "Eine Bestätigung allein speichert noch keine Regel.\n"
+                "Unter »Zuordnungen & Regeln« einzeln als JSON oder zusammen als ZIP "
+                "austauschen. Importierte Regeln bleiben bis zur Prüfung vorgemerkt."
+            ),
+        )
+        self.guide_details.bind("<Configure>", lambda event: self.guide_details.configure(
+            wraplength=max(1, event.width - 24),
+        ))
 
-        listing = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
+        self.ai_progress_frame = ttk.Frame(left, padding=(12, 4))
+        self.ai_progress_text = tk.StringVar()
+        ttk.Label(self.ai_progress_frame, textvariable=self.ai_progress_text).pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        self.ai_progress = ttk.Progressbar(
+            self.ai_progress_frame, mode="indeterminate", length=160,
+        )
+        self.ai_progress.pack(side=tk.LEFT)
+        listing = ttk.Frame(left, style="Surface.TFrame", padding=(10, 8))
+        self.listing = listing
         listing.pack(fill=tk.X, padx=14, pady=(0, 8))
         listing_heading = ttk.Frame(listing, style="Surface.TFrame")
         listing_heading.pack(fill=tk.X, pady=(0, 5))
@@ -164,12 +306,22 @@ class Desktop:
             target.drop_target_register(DND_FILES)
             target.dnd_bind("<<Drop>>", self._drop_pdfs)
         self.batch.bind("<<TreeviewSelect>>", lambda _: self._show_document())
+        info_box = ttk.Frame(left, style="Surface.TFrame")
+        info_box.pack(fill=tk.X, padx=14, pady=(0, 8))
+        info_header = ttk.Frame(info_box, style="Surface.TFrame")
+        info_header.pack(fill=tk.X)
+        self.info_toggle = ttk.Button(info_header, text="Hinweise anzeigen", command=self._toggle_info)
+        self.info_toggle.pack(side=tk.RIGHT, padx=4)
         ttk.Label(
-            self.root, textvariable=self.info, style="Info.TLabel",
-            wraplength=1170, padding=(12, 7),
-        ).pack(fill=tk.X, padx=14, pady=(0, 8))
+            info_header, textvariable=self.info_summary, style="Info.TLabel",
+            wraplength=500, padding=(12, 7),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.info_detail_label = ttk.Label(
+            info_box, textvariable=self.info_details, style="Info.TLabel",
+            wraplength=500, padding=(12, 7),
+        )
 
-        fields = ttk.Frame(self.root, style="Surface.TFrame", padding=(10, 8))
+        fields = ttk.Frame(left, style="Surface.TFrame", padding=(10, 8))
         fields.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
         fields_heading = ttk.Frame(fields, style="Surface.TFrame")
         fields_heading.pack(fill=tk.X, pady=(0, 5))
@@ -177,48 +329,71 @@ class Desktop:
             side=tk.LEFT
         )
         ttk.Label(
-            fields_heading, text="Quelle und Prüfstatus je Feld beachten",
+            fields_heading, text="Spalten anklicken zum Sortieren · Quelle und Prüfstatus beachten",
             style="SectionMeta.TLabel",
         ).pack(side=tk.RIGHT)
-        split = ttk.Panedwindow(fields, orient=tk.HORIZONTAL)
-        split.pack(fill=tk.BOTH, expand=True)
-        fields_table = ttk.Frame(split, style="Surface.TFrame")
-        split.add(fields_table, weight=3)
+        fields_table = ttk.Frame(fields, style="Surface.TFrame")
         self.fields = self._tree(fields_table, (
             ("field", "Feld / Position", 230), ("state", "Prüfstatus", 110),
             ("text", "Wert / Vorschlag", 180), ("source", "Herkunft / Seite", 140),
-            ("mapping", "Mapping", 95),
+            ("mapping", "Zuordnung", 115),
         ), 6)
+        self.field_column_labels = {
+            column: self.fields.heading(column, "text") for column in self.fields["columns"]
+        }
+        for column in self.field_column_labels:
+            self.fields.heading(column, command=lambda key=column: self._sort_fields(key))
+        self.fields.configure(selectmode="extended")
         self.fields.bind("<<TreeviewSelect>>", lambda _: self._show_field())
         self.fields.bind("<ButtonPress-1>", self._drag_start, add="+")
         self.fields.bind("<B1-Motion>", self._drag_motion, add="+")
         self.fields.bind("<ButtonRelease-1>", self._drag_release, add="+")
-        self.preview = PdfPreview(
-            split, self._action, self._map_region, self._select_overlay,
-            lambda: self._show_preview(self._document()),
-        )
-        split.add(self.preview, weight=2)
-        ttk.Label(
+        editor_label = ttk.Label(
             fields, textvariable=self.editor_label, style="SectionMeta.TLabel",
-            wraplength=1180, padding=(2, 6),
-        ).pack(fill=tk.X)
+            wraplength=500, padding=(2, 6),
+        )
         editor = ttk.Frame(fields, style="Surface.TFrame")
-        editor.pack(fill=tk.X)
         self.entry = ttk.Combobox(editor, textvariable=self.value, width=48)
-        self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.entry.pack(fill=tk.X, expand=True)
+        actions = ttk.Frame(fields, style="Surface.TFrame")
+        field_buttons = []
         for label, fn in (
-            ("Wert bestätigen", self.confirm_field), ("Wert auslassen", self.clear_field),
-            ("Eindeutige Vorschläge bestätigen…", self.confirm_unique),
+            ("Auswahl bestätigen", self.confirm_field), ("Wert auslassen", self.clear_field),
+            ("Offene prüfen…", self.confirm_unique),
             ("Position hinzufügen", self.add_line), ("Position entfernen…", self.remove_line),
+            ("Feld im PDF zuordnen", self.start_region_selection),
+            ("Regel für Auswahl…", self.remember_field),
+            ("Steuerkategorien…", self.show_tax_categories),
         ):
-            style = "Primary.TButton" if label == "Wert bestätigen" else "TButton"
+            style = "Primary.TButton" if label == "Auswahl bestätigen" else "TButton"
             button = ttk.Button(
-                editor, text=label, style=style,
+                actions, text=label, style=style,
                 command=lambda action=fn: self._action(action),
             )
-            button.pack(side=tk.LEFT, padx=2)
+            field_buttons.append(button)
             self.commands.append(button)
+        _responsive_buttons(actions, field_buttons)
+        actions.pack(side=tk.BOTTOM, fill=tk.X)
+        editor.pack(side=tk.BOTTOM, fill=tk.X)
+        editor_label.pack(side=tk.BOTTOM, fill=tk.X)
+        fields_table.pack(fill=tk.BOTH, expand=True)
         self._update_workflow()
+
+    def _toggle_info(self) -> None:
+        if self.info_detail_label.winfo_manager():
+            self.info_detail_label.pack_forget()
+            self.info_toggle.configure(text="Hinweise anzeigen")
+        else:
+            self.info_detail_label.pack(fill=tk.X)
+            self.info_toggle.configure(text="Hinweise ausblenden")
+
+    def _toggle_guide(self) -> None:
+        if self.guide_details.winfo_manager():
+            self.guide_details.pack_forget()
+            self.guide_toggle.configure(text="Ablauf & Begriffe anzeigen")
+        else:
+            self.guide_details.pack(fill=tk.X)
+            self.guide_toggle.configure(text="Ablauf & Begriffe ausblenden")
 
     def _configure_theme(self) -> None:
         """Apply a high-contrast color system without changing native widget behavior."""
@@ -253,6 +428,7 @@ class Desktop:
             borderwidth=1, bordercolor=colors["line"],
         )
         style.configure("Hero.TFrame", background=colors["navy"])
+        style.configure("Hero.TLabel", background=colors["navy"])
         style.configure(
             "HeroTitle.TLabel", background=colors["navy"], foreground="#ffffff",
             font=("Segoe UI", 18, "bold"),
@@ -432,6 +608,28 @@ class Desktop:
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         return tree
 
+    def _sort_fields(self, column: str) -> None:
+        self.field_sort_reverse = (
+            not self.field_sort_reverse if self.field_sort_column == column else False
+        )
+        self.field_sort_column = column
+        for key, label in self.field_column_labels.items():
+            marker = (" ▼" if self.field_sort_reverse else " ▲") if key == column else ""
+            self.fields.heading(key, text=label + marker)
+        self._apply_field_sort()
+
+    def _apply_field_sort(self) -> None:
+        if self.field_sort_column is None:
+            return
+        column = self.field_sort_column
+        items = self.fields.get_children()
+        populated = [item for item in items if self.fields.set(item, column).strip()]
+        empty = [item for item in items if not self.fields.set(item, column).strip()]
+        populated.sort(key=lambda item: _sort_key(self.fields.set(item, column)),
+                       reverse=self.field_sort_reverse)
+        for index, item in enumerate((*populated, *empty)):
+            self.fields.move(item, "", index)
+
     def _action(self, action: Callable[[], None]) -> bool:
         try:
             action()
@@ -553,14 +751,33 @@ class Desktop:
         selection = self.batch.selection()
         if not selection:
             self.info.set(EMPTY_GUIDANCE)
+            self.info_summary.set(EMPTY_GUIDANCE)
+            self.info_details.set("")
             self.preview.show(None, (), [])
             return
         doc = self.documents[int(selection[0])]
         if doc.review is None:
             self.info.set(doc.message or "Extraktion läuft…")
+            self.info_summary.set(self.info.get())
+            self.info_details.set("")
             self.preview.show(None, (), [])
             return
-        self.info.set(" · ".join((doc.message, *doc.review.notes)).strip(" ·"))
+        generated = any(
+            (value := line.get("BT-126")) is not None and value.source.kind == "generated"
+            or any(candidate.source.kind == "generated"
+                   for candidate in self._field(doc, index, "BT-126").candidates)
+            for index, line in enumerate(doc.draft.lines)
+        )
+        details = " · ".join((
+            *doc.review.notes,
+            "Positionsnummern aus der Reihenfolge sind nicht im PDF belegt; bitte prüfen."
+            if generated else "",
+        )).strip(" ·")
+        self.info_summary.set(
+            doc.message + (" · Positionsnummern nicht im PDF belegt." if generated else "")
+        )
+        self.info_details.set(details)
+        self.info.set(" · ".join((doc.message, details)).strip(" ·"))
         self.preview_mappings = [
             rule for rule in ([doc.imported] if doc.imported is not None else
                               [rule for _, rule in self.store.list()])
@@ -572,7 +789,11 @@ class Desktop:
                 confirmed = values.get(key)
                 candidate = field.candidates[0] if field.candidates else None
                 origin = confirmed.source if confirmed else candidate.source if candidate else None
-                location = f"{origin.kind}, S. {origin.page}" if origin and origin.page else (
+                location = (
+                    "KI (prüfen)" if origin and origin.kind == "ai" else
+                    "Standard (prüfen)" if origin and origin.kind == "default" else
+                    "Reihenfolge (nicht im PDF)" if origin and origin.kind == "generated" else
+                    f"{origin.kind}, S. {origin.page}" if origin and origin.page else
                     "manuell" if confirmed else ""
                 )
                 name = f"{key} {spec.label}" if index == -1 else f"Pos. {index + 1}: {key} {spec.label}"
@@ -586,15 +807,17 @@ class Desktop:
                     tags=(tag,) if tag else ("unmapped",) if not mapped else (),
                     values=(
                     name, ("automatisch (gelernt)" if confirmed.source.kind == "learned" else "bestätigt")
-                    if confirmed else "ausgelassen" if (
+                    if confirmed else ("ausgelassen (Regel)" if key in doc.learned_ignored
+                                       else "ausgelassen") if (
                         index < 0 and key in doc.ignored
                     ) else {
                         Status.MISSING: "fehlt" if spec.required else "optional",
                         Status.AMBIGUOUS: "mehrdeutig", Status.SUGGESTED: "Vorschlag",
                         Status.CONFIRMED: "Vorschlag",
                     }[field.state], confirmed.text if confirmed else candidate.text if candidate else "",
-                    location, "Regel" if mapped else "Ohne Regel",
+                    location, "zugeordnet" if mapped else "nicht zugeordnet",
                 ))
+        self._apply_field_sort()
         if selected is not None and self.fields.exists(selected):
             self.fields.selection_set(selected)
             self.fields.see(selected)
@@ -658,12 +881,26 @@ class Desktop:
     def _drag_start(self, event: tk.Event) -> None:
         self.drag_field = self.fields.identify_row(event.y)
 
-    def _drag_motion(self, _event: tk.Event) -> None:
+    def _drag_motion(self, event: tk.Event) -> None:
         if self.drag_field:
             self.fields.configure(cursor="hand2")
+            if self.drag_ghost is None:
+                name = self.fields.item(self.drag_field, "values")[0]
+                self.drag_ghost = tk.Label(
+                    self.root, text=name, background="#e8f1ff", foreground="#17243b",
+                    relief=tk.SOLID, borderwidth=1, padx=6, pady=3,
+                )
+            self.drag_ghost.place(
+                x=event.x_root - self.root.winfo_rootx() + 16,
+                y=event.y_root - self.root.winfo_rooty() + 16,
+            )
+            self.drag_ghost.lift()
 
     def _drag_release(self, event: tk.Event) -> None:
         field, self.drag_field = self.drag_field, ""
+        if self.drag_ghost is not None:
+            self.drag_ghost.destroy()
+            self.drag_ghost = None
         self.fields.configure(cursor="")
         canvas = self.preview.canvas
         x, y = event.x_root - canvas.winfo_rootx(), event.y_root - canvas.winfo_rooty()
@@ -671,6 +908,16 @@ class Desktop:
             self.fields.selection_set(field)
             self.preview.focused = field
             self._action(lambda: self.preview.drop(x, y))
+
+    def start_region_selection(self) -> None:
+        """Guide the user from a selected field to a PDF text location."""
+        doc, index, key = self._selected_field()
+        if doc.source is None:
+            raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
+        seller = doc.draft.header.get("BT-27")
+        if seller is None or seller.status != Status.CONFIRMED:
+            raise InvoiceError("Vor dem Zuordnen den Verkäufernamen (BT-27) bestätigen.")
+        self.preview.begin_pick(f"{index}:{key}")
 
     def _map_region(self, page: int, box: Box) -> None:
         if self.worker is not None:
@@ -687,15 +934,24 @@ class Desktop:
         if index < 0 and not review.header[key].candidates:
             raise InvoiceError("Mapping liefert keinen Wert; Bereich und Format prüfen.")
         if not messagebox.askyesno(
-            "PDF-Bereich als Regel übernehmen",
-            f"{key} auf Seite {page} als lokale Mapping-Vorschau übernehmen?\n"
+            "PDF-Bereich zuordnen",
+            f"{key} auf Seite {page} als Zuordnung für diesen Beleg übernehmen?\n"
             "Der betroffene Wert bleibt unbestätigt. Bei Positionsfeldern werden alle "
             "Positionen neu vorgeschlagen.\n"
-            "Dauerhaft speichern: Werte prüfen und »Zuordnung merken« wählen.",
+            "Dauerhaft als Regel speichern: Werte prüfen und "
+            "»Regeln aus bestätigten Feldern…« wählen.",
             parent=self.root,
         ):
             return
-        doc.imported, doc.review = mapping, review
+        doc.imported = mapping
+        doc.update_review(review)
+        manual = deepcopy(mapping)
+        manual["fields"] = {key: mapping["fields"][key]} if index < 0 and key in mapping["fields"] else {}
+        manual["lines"] = [
+            {**table, "columns": {key: table["columns"][key]}}
+            for table in mapping["lines"] if index >= 0 and key in table["columns"]
+        ]
+        doc.manual_mappings[key] = parse_mapping(mapping_bytes(manual))
         if index < 0:
             doc.draft.header.pop(key, None)
             doc.ignored.discard(key)
@@ -708,29 +964,93 @@ class Desktop:
         if doc.review is None:
             return EMPTY
         if index < 0:
-            return doc.review.header.get(key, EMPTY)
-        return doc.review.lines[index].get(key, EMPTY) if index < len(doc.review.lines) else EMPTY
+            field = doc.review.header.get(key, EMPTY)
+            default = {"BT-5": "EUR", "BT-40": "DE", "BT-55": "DE"}.get(key)
+            if field.state == Status.MISSING and default is not None:
+                return FieldReview(Status.SUGGESTED, (
+                    Candidate(default, Origin("default"), 0, "Standardannahme, fachlich prüfen"),
+                ))
+            return field
+        line = doc.review.lines[index] if index < len(doc.review.lines) else {}
+        field = line.get(key, EMPTY)
+        if key == "BT-126" and field.state == Status.MISSING:
+            if index < len(doc.draft.lines) and key in doc.draft.lines[index]:
+                return field
+            number = str(index + 1)
+            for other, values in enumerate(doc.draft.lines):
+                if other == index:
+                    continue
+                known = values.get("BT-126")
+                other_review = doc.review.lines[other] if other < len(doc.review.lines) else {}
+                if (known is not None and known.text == number
+                        or any(candidate.text == number for candidate in
+                               other_review.get("BT-126", EMPTY).candidates)):
+                    return field
+            return FieldReview(Status.SUGGESTED, (
+                Candidate(number, Origin("generated"), 0, "Reihenfolge; nicht im PDF belegt"),
+            ))
+        if field.state == Status.MISSING and key in {"BT-130", "BT-151"}:
+            rate = doc.draft.lines[index].get("BT-152") if index < len(doc.draft.lines) else None
+            rate_field = line.get("BT-152", EMPTY)
+            if key == "BT-151" and (
+                rate is not None and rate.text == "0"
+                or rate is None and any(candidate.text == "0" for candidate in rate_field.candidates)
+            ):
+                return field
+            value = "HUR" if key == "BT-130" else "S"
+            return FieldReview(Status.SUGGESTED, (
+                Candidate(value, Origin("default"), 0, "Standardannahme, fachlich prüfen"),
+            ))
+        return field
 
     def _selected_field(self) -> tuple[Document, int, str]:
         doc = self._document()
         selected = self.fields.selection()
         if not selected:
             raise InvoiceError("Zuerst ein Feld auswählen.")
+        if len(selected) != 1:
+            raise InvoiceError("Für diese Aktion genau ein Feld auswählen.")
         index, key = selected[0].split(":")
         return doc, int(index), key
 
     def _show_field(self) -> None:
-        if not self.fields.selection():
+        selection = self.fields.selection()
+        if self.preview.pick_field and selection != (self.preview.pick_field,):
+            self.preview.cancel_pick()
+        if not selection:
+            self.entry.configure(state="normal")
             return
+        if len(selection) > 1:
+            self.entry.configure(state="disabled", values=())
+            self.value.set("")
+            self.editor_label.set(
+                f"{len(selection)} Felder ausgewählt. Nur eindeutige Vorschläge "
+                "werden bestätigt; leere optionale Felder werden ausgelassen."
+            )
+            self._show_preview(self._document())
+            return
+        self.entry.configure(state="normal")
         doc, index, key = self._selected_field()
         values = doc.draft.header if index < 0 else doc.draft.lines[index]
         field = self._field(doc, index, key)
-        self.entry["values"] = tuple(candidate.text for candidate in field.candidates)
+        self.entry["values"] = tuple(dict.fromkeys((
+            *(candidate.text for candidate in field.candidates),
+            *FIELD_OPTIONS.get(key, ()),
+        )))
         self.value.set(values[key].text if key in values else (
             field.candidates[0].text if field.state == Status.SUGGESTED else ""
         ))
         sources = []
         for candidate in field.candidates[:4]:
+            if candidate.source.kind == "ai":
+                sources.append(f"{candidate.text} / KI-Vorschlag, ohne PDF-Fundstelle")
+                continue
+            if candidate.source.kind == "default":
+                sources.append(f"{candidate.text} / Standardannahme, ohne PDF-Fundstelle")
+                continue
+            if candidate.source.kind == "generated":
+                sources.append(f"{candidate.text} / aus Reihenfolge; nicht im PDF sichtbar")
+                continue
             box = ", ".join(f"{coordinate:.3f}" for coordinate in candidate.source.box or ())
             sources.append(f"{candidate.text} / S. {candidate.source.page} [{box}] / {candidate.score}: {candidate.reason}")
         self.editor_label.set(" | ".join(sources) if sources else
@@ -751,15 +1071,62 @@ class Desktop:
 
     def confirm_field(self) -> None:
         """Confirm the selected value, retaining unique evidence where applicable."""
+        selected = self.fields.selection()
+        if len(selected) > 1:
+            doc = self._document()
+            updates = []
+            omitted = set()
+            for item in selected:
+                index_text, key = item.split(":")
+                index = int(index_text)
+                values = doc.draft.header if index < 0 else doc.draft.lines[index]
+                if key in values:
+                    continue
+                field = self._field(doc, index, key)
+                if index < 0 and not HEADER[key].required and not field.candidates:
+                    omitted.add(key)
+                    continue
+                if field.state != Status.SUGGESTED or len(field.candidates) != 1:
+                    raise InvoiceError(
+                        f"{key}: Nur eindeutige Vorschläge gemeinsam bestätigen; "
+                        "fehlende oder mehrdeutige Felder einzeln prüfen."
+                    )
+                updates.append((index, values, key, chosen(field.candidates[0].text, field)))
+            for index, values, key, value in updates:
+                values[key] = value
+                if index < 0:
+                    doc.ignored.discard(key)
+                    doc.learned_ignored.discard(key)
+                    doc.empty_ignored.discard(key)
+            new_omissions = omitted - doc.ignored
+            doc.ignored.update(omitted)
+            doc.empty_ignored.update(omitted)
+            if updates or new_omissions:
+                self._draft_changed(doc)
+                self.fields.selection_set(selected)
+            else:
+                self.busy_status.set("Keine offenen Felder zum Bestätigen oder Auslassen.")
+            return
         doc, index, key = self._selected_field()
+        values = doc.draft.header if index < 0 else doc.draft.lines[index]
+        field = self._field(doc, index, key)
+        if (index < 0 and not HEADER[key].required and key not in values
+                and not field.candidates and not self.value.get().strip()):
+            if key not in doc.ignored:
+                doc.ignored.add(key)
+                doc.empty_ignored.add(key)
+                self._draft_changed(doc, f"{index}:{key}")
+            self.busy_status.set("Optionales Feld ohne Wert ausgelassen.")
+            return
         try:
             value = canonical(self.value.get(), (HEADER if index < 0 else LINE)[key].parser)
         except ValueError as exc:
             raise InvoiceError(f"{key}: Eingabeformat prüfen.") from exc
-        values = doc.draft.header if index < 0 else doc.draft.lines[index]
-        values[key] = chosen(value, self._field(doc, index, key))
+        values[key] = chosen(value, field)
         if index < 0:
             doc.ignored.discard(key)
+            doc.learned_ignored.discard(key)
+            doc.empty_ignored.discard(key)
         self._draft_changed(doc, f"{index}:{key}")
 
     def clear_field(self) -> None:
@@ -768,6 +1135,8 @@ class Desktop:
         (doc.draft.header if index < 0 else doc.draft.lines[index]).pop(key, None)
         if index < 0:
             doc.ignored.add(key)
+            doc.learned_ignored.discard(key)
+            doc.empty_ignored.discard(key)
         self._draft_changed(doc, f"{index}:{key}")
 
     def confirm_unique(self) -> None:
@@ -780,15 +1149,49 @@ class Desktop:
                 if key not in values and field.state == Status.SUGGESTED and not (
                     index < 0 and key in doc.ignored
                 ):
-                    updates.append((values, key, chosen(field.candidates[0].text, field)))
-        shown = "\n".join(f"• {key}: {value.text[:60]}" for _, key, value in updates[:15])
-        more = f"\n… und {len(updates) - 15} weitere" if len(updates) > 15 else ""
-        if updates and messagebox.askyesno("Vorschläge geprüft?",
-                f"{len(updates)} sichtbare eindeutige Vorschläge für dieses PDF bestätigen?\n\n{shown}{more}",
-                parent=self.root):
-            for values, key, value in updates:
+                    updates.append((index, values, key, chosen(field.candidates[0].text, field)))
+        if not updates:
+            self.busy_status.set("Keine offenen eindeutigen Vorschläge vorhanden.")
+            return
+        if self._confirm_suggestions([
+            (index, key, value.text) for index, _, key, value in updates
+        ]):
+            for _, values, key, value in updates:
                 values[key] = value
             self._draft_changed(doc)
+
+    def _confirm_suggestions(self, suggestions: list[tuple[int, str, str]]) -> bool:
+        window = tk.Toplevel(self.root)
+        window.title("Eindeutige Vorschläge prüfen")
+        window.geometry("760x480")
+        window.transient(self.root)
+        window.grab_set()
+        ttk.Label(
+            window, text=f"{len(suggestions)} eindeutige Vorschläge für dieses PDF prüfen:",
+            padding=8,
+        ).pack(fill=tk.X)
+        frame = ttk.Frame(window, padding=8)
+        frame.pack(fill=tk.BOTH, expand=True)
+        table = self._tree(frame, (
+            ("field", "Feld / Position", 340), ("value", "Vorschlag", 360),
+        ), 12)
+        for index, key, value in suggestions:
+            label = (HEADER if index < 0 else LINE)[key].label
+            prefix = "" if index < 0 else f"Pos. {index + 1}: "
+            table.insert("", tk.END, values=(f"{prefix}{key} {label}", value))
+        accepted = False
+
+        def accept() -> None:
+            nonlocal accepted
+            accepted = True
+            window.destroy()
+
+        actions = ttk.Frame(window, padding=8)
+        actions.pack(fill=tk.X)
+        ttk.Button(actions, text="Vorschläge bestätigen", command=accept).pack(side=tk.LEFT)
+        ttk.Button(actions, text="Abbrechen", command=window.destroy).pack(side=tk.LEFT, padx=4)
+        self.root.wait_window(window)
+        return accepted
 
     def add_line(self) -> None:
         """Add one unconfirmed position for a row not segmented automatically."""
@@ -822,6 +1225,19 @@ class Desktop:
             text.insert(tk.END, f"S. {row.page}: {row.text}\n")
         text.configure(state=tk.DISABLED)
 
+    def show_tax_categories(self) -> None:
+        messagebox.showinfo(
+            "Steuerkategorien",
+            "S – Standard rate: über 0 %, z. B. 19 % oder 7 %; reguläre und ermäßigte Umsätze.\n\n"
+            "Z – Zero rated: 0 %; steuerpflichtige Umsätze zum Nullsatz, z. B. bestimmte Solaranlagen.\n\n"
+            "E – Exempt from tax: 0 %; steuerbefreite Umsätze, z. B. Kleinunternehmer oder Ärzte.\n\n"
+            "AE – Reverse Charge: 0 %; Umkehr der Steuerschuldnerschaft, z. B. bestimmte Bauleistungen.\n\n"
+            "K – Intra-community: 0 %; steuerfreie innergemeinschaftliche Lieferung.\n\n"
+            "Der Pilot unterstützt beim Export nur S und Z. E, AE und K sind nicht freigabefähig. "
+            "Ein Nullsatz allein bestimmt nicht die richtige Steuerkategorie.",
+            parent=self.root,
+        )
+
     def load_mapping(self) -> None:
         """Bind an imported mapping preview only to the selected document."""
         doc = self._document()
@@ -829,6 +1245,9 @@ class Desktop:
         if not path:
             return
         mapping = import_mapping(Path(path))
+        self._apply_imported_mapping(doc, mapping)
+
+    def _apply_imported_mapping(self, doc: Document, mapping: Mapping) -> None:
         if any(doc.draft.header) or any(doc.draft.lines):
             if not messagebox.askyesno("Vorschau ersetzt Angaben",
                                       "Neue Vorschau laden und die bisherigen Eingaben verwerfen?",
@@ -838,30 +1257,137 @@ class Desktop:
         review = proposals(doc.rows, learned, mapping)
         doc.imported = mapping
         doc.apply_review(review)
+        doc.apply_omission_rules(learned)
         self._draft_changed(doc)
+
+    def _export_mapping_file(self, payload: bytes, suffix: str) -> None:
+        path = filedialog.asksaveasfilename(
+            defaultextension=suffix, filetypes=[(suffix.upper()[1:], f"*{suffix}")],
+            parent=self.root,
+        )
+        if not path:
+            return
+        destination = Path(path)
+        if destination.suffix.lower() != suffix:
+            raise InvoiceError(f"Bitte eine {suffix}-Datei wählen.")
+        publish(payload, destination, None, lambda: None, self.work)
+        self.busy_status.set("Zuordnung lokal exportiert; bestehende Dateien bleiben unverändert.")
+
+    def export_mapping(self) -> None:
+        """Export the current unconfirmed mapping preview as JSON."""
+        mapping = self._document().imported
+        if mapping is None:
+            raise InvoiceError("Für dieses PDF ist keine Mapping-Vorschau vorhanden.")
+        self._export_mapping_file(mapping_bytes(mapping), ".json")
+
+    def import_rules(self) -> None:
+        """Stage a JSON rule or exchange archive without trusting its contents."""
+        path = filedialog.askopenfilename(
+            filetypes=[("Mapping oder Regelarchiv", "*.json *.zip")], parent=self.root,
+        )
+        if not path:
+            return
+        source = Path(path)
+        if source.suffix.lower() == ".json":
+            mappings = [import_mapping(source)]
+        elif source.suffix.lower() == ".zip":
+            preview, rules = import_bundle(source)
+            mappings = ([preview] if preview else []) + rules
+        else:
+            raise InvoiceError("Bitte eine JSON- oder ZIP-Datei auswählen.")
+        count = self.store.stage(mappings)
+        self.busy_status.set(
+            "Importe ungeprüft vorgemerkt. Unter Regeln verwalten mit einem PDF prüfen."
+        )
+        messagebox.showinfo(
+            "Import vorgemerkt",
+            f"{count} neue Zuordnungen ungeprüft vorgemerkt. "
+            "Unter »Regeln verwalten« eine Vorschau für ein PDF laden und prüfen; "
+            "erst nach Bestätigung als Regel speichern.",
+            parent=self.root,
+        )
+
+    def export_rules(self) -> None:
+        """Export the selected preview and current stored rules in one ZIP archive."""
+        selected = self.batch.selection()
+        preview = self.documents[int(selected[0])].imported if selected else None
+        rules = [mapping for _, mapping in (*self.store.list(), *self.store.pending())]
+        self._export_mapping_file(mapping_bundle(preview, rules), ".zip")
 
     def remember(self, replace: str | None = None) -> None:
         """Persist only layout rules after separate explicit consent."""
         doc = self._document()
         if doc.review is None:
             return
-        mapping = learn(doc.rows, doc.review, doc.draft, doc.imported)
+        omitted = self._learnable_omissions(doc)
+        mapping = learn(doc.rows, doc.review, doc.draft, doc.imported,
+                        confirmed_only=True, omitted=omitted)
         action = "Gewählte Regel durch das aktuelle Layout ersetzen?" if replace else (
             "Bestätigte Layoutregeln und den Ausstelleranker lokal speichern?"
         )
         if messagebox.askyesno("Zuordnung lokal merken", action + " "
+                              f"{len(mapping['fields'])} Kopffelder und "
+                              f"{sum(len(table['columns']) for table in mapping['lines'])} "
+                              f"Positionsspalten und {len(mapping.get('omitted', []))} "
+                              "Auslassungen werden gespeichert. Nicht bestätigte oder nicht "
+                              "eindeutig zugeordnete Felder bleiben ausgeschlossen. "
                               "Rechnungsnummern, Beträge und Entwürfe werden nicht gespeichert.",
                               parent=self.root):
             self.store.remember(mapping, replace=replace)
             self.busy_status.set("Layoutregel lokal gemerkt.")
+
+    def remember_field(self) -> None:
+        """Store only the selected, confirmed fields' validated layout rules."""
+        doc = self._document()
+        if doc.review is None:
+            raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
+        selected = [(int(index), key) for item in self.fields.selection()
+                    for index, key in [item.split(":")]]
+        mapping = learn_selected(doc.rows, doc.review, doc.draft, doc.imported, selected,
+                                 self._learnable_omissions(doc))
+        names = [
+            f"{'Pos. ' + str(index + 1) + ': ' if index >= 0 else ''}"
+            f"{key} {(HEADER if index < 0 else LINE)[key].label}"
+            for index, key in selected
+        ]
+        if messagebox.askyesno(
+            "Ausgewählte Regeln lokal merken",
+            f"Regeln für folgende Felder und den Ausstelleranker lokal speichern?\n\n"
+            f"{chr(10).join(names)}\n\n"
+            "Rechnungswerte werden nicht gespeichert.",
+            parent=self.root,
+        ):
+            self.store.remember(mapping)
+            self.busy_status.set(f"Regel für {len(selected)} ausgewählte Felder lokal gemerkt.")
+
+    @staticmethod
+    def _learnable_omissions(doc: Document) -> set[str]:
+        if doc.review is None:
+            return set()
+        return {
+            key for key in doc.ignored if key in HEADER and not HEADER[key].required
+            and key not in doc.draft.header and not doc.review.header.get(key, EMPTY).candidates
+        }
 
     def manage(self) -> None:
         """Compare, restore and remove local rule revisions."""
         rules = self.store.list()
         window = tk.Toplevel(self.root)
         window.title("Gespeicherte Regeln")
+        window.geometry("1100x700")
+        listing = ttk.Frame(window)
+        listing.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(listing, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(listing, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        content = ttk.Frame(canvas)
+        content_window = canvas.create_window((0, 0), window=content, anchor=tk.NW)
+        content.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(content_window, width=event.width))
         retention = tk.StringVar(value=str(self.store.retention()))
-        setting = ttk.Frame(window, padding=8)
+        setting = ttk.Frame(content, padding=8)
         setting.pack(fill=tk.X)
         ttk.Label(setting, text="Versionen je Regel aufbewahren (3–20):").pack(side=tk.LEFT)
         ttk.Spinbox(setting, from_=3, to=20, width=4, textvariable=retention).pack(
@@ -880,15 +1406,44 @@ class Desktop:
         ttk.Button(setting, text="Aufbewahrung speichern", command=save_retention).pack(
             side=tk.LEFT, padx=4
         )
+        imports = self.store.pending()
+        if imports:
+            pending = ttk.LabelFrame(content, text="Importe – ungeprüft", padding=6)
+            pending.pack(fill=tk.X, padx=8, pady=4)
+            for key, mapping in imports:
+                row = ttk.Frame(pending)
+                row.pack(fill=tk.X)
+                ttk.Label(row, text=f"{mapping['selector']['issuer']['text']} · {key[:12]}").pack(
+                    side=tk.LEFT
+                )
+
+                def preview_import(candidate=mapping) -> None:
+                    self._action(lambda: self._apply_imported_mapping(self._document(), candidate))
+
+                def remove_import(import_key=key) -> None:
+                    if messagebox.askyesno("Import entfernen", "Ungeprüften Import entfernen?",
+                                           parent=window):
+                        self.store.remove_pending(import_key)
+                        window.destroy()
+                        self.manage()
+
+                ttk.Button(row, text="Im PDF prüfen…", command=preview_import).pack(side=tk.LEFT, padx=4)
+                ttk.Button(row, text="Import entfernen…", command=remove_import).pack(side=tk.LEFT, padx=4)
         for key, mapping in rules:
             versions = self.store.versions(key)
             group = ttk.LabelFrame(
-                window,
+                content,
                 text=f"{mapping['selector']['issuer']['text']} · {key[:12]} "
                      f"· {len(versions)} Version(en)",
                 padding=6,
             )
             group.pack(fill=tk.X, padx=8, pady=4)
+            ttk.Button(
+                group, text="JSON exportieren…",
+                command=lambda candidate=mapping: self._action(
+                    lambda: self._export_mapping_file(mapping_bytes(candidate), ".json")
+                ),
+            ).pack(side=tk.LEFT, padx=4)
             revision_labels = tuple(str(version.revision) for version in versions)
             first_revision = tk.StringVar(
                 value=revision_labels[-2] if len(revision_labels) > 1 else revision_labels[-1]
@@ -971,7 +1526,7 @@ class Desktop:
                 side=tk.LEFT, padx=4
             )
         if not rules:
-            ttk.Label(window, text="Keine bestätigten Layoutregeln gespeichert.").pack(
+            ttk.Label(content, text="Keine bestätigten Layoutregeln gespeichert.").pack(
                 padx=10, pady=10
             )
 
@@ -984,40 +1539,64 @@ class Desktop:
             raise InvoiceError("PDF muss zuerst geprüft werden.")
         source = doc.source
         relevant = [mapping for _, mapping in self.store.list()]
+        hints = [mapping for mapping in [*doc.manual_mappings.values(), *relevant]
+                 if matches(doc.rows, mapping)]
         self.busy_status.set("PDF-Seiten werden an GitHub Copilot gesendet…")
+        self.ai_progress_text.set("KI-Mapping wird gestartet…")
+        self.ai_progress_frame.pack(fill=tk.X, padx=14, before=self.listing)
+        self.ai_progress.start(12)
 
         def task() -> None:
             try:
-                suggestion = suggest_visual_mapping(source, self.cancel)
+                suggestion = suggest_visual_mapping(
+                    source, self.cancel,
+                    lambda text: self.jobs.put(lambda: self.ai_progress_text.set(text)),
+                    layout_hints=hints,
+                )
                 if self.cancel.is_set():
                     return
                 source.unchanged()
-                if not matches(doc.rows, suggestion.mapping):
-                    raise InvoiceError(
-                        "KI-Mapping passt nicht eindeutig zum ausgewählten PDF; "
-                        "es wurde nicht übernommen."
+                mapping = suggestion.mapping
+                rejected = mapping is not None and not matches(doc.rows, mapping)
+                if mapping is None or rejected:
+                    mapping = doc.imported
+                review = proposals(doc.rows, relevant, mapping)
+                if rejected:
+                    review = Review(
+                        review.header, review.lines,
+                        (*review.notes, "KI-Mapping passt nicht eindeutig und wurde nicht übernommen."),
                     )
-                review = proposals(doc.rows, relevant, suggestion.mapping)
+                if any(doc.draft.lines) and doc.review is not None:
+                    review = Review(
+                        review.header, doc.review.lines,
+                        (*review.notes, "Bestehende Positionen bleiben unverändert; KI-Tabelle prüfen."),
+                    )
+                review = merge_ai_suggestions(
+                    review, doc.draft, suggestion.header, suggestion.lines, suggestion.common_line,
+                )
             except InvoiceError as exc:
                 if not self.cancel.is_set():
                     self.jobs.put(lambda error=str(exc): self._ai_error(error))
                 return
             if not self.cancel.is_set():
-                self.jobs.put(lambda: self._apply_ai_mapping(doc, suggestion.mapping, review))
+                self.jobs.put(lambda: self._apply_ai_mapping(doc, mapping, review))
+        def guarded_task() -> None:
+            try:
+                task()
+            finally:
+                self.jobs.put(self._finish_ai_progress)
+        self._run(guarded_task)
 
-        self._run(task)
+    def _finish_ai_progress(self) -> None:
+        self.ai_progress.stop()
+        self.ai_progress_frame.pack_forget()
 
-    def _apply_ai_mapping(self, doc: Document, mapping: Mapping, review: Review) -> None:
+    def _apply_ai_mapping(self, doc: Document, mapping: Mapping | None, review: Review) -> None:
         if doc not in self.documents or doc.review is None:
             return
-        if any(doc.draft.lines):
-            review = Review(
-                review.header, doc.review.lines,
-                (*review.notes, "Bestehende Positionen bleiben unverändert; KI-Tabelle prüfen."),
-            )
-        else:
+        if not any(doc.draft.lines):
             doc.draft = Draft(doc.draft.header, tuple({} for _ in review.lines))
-        doc.review = review
+        doc.update_review(review)
         doc.imported = mapping
         self._draft_changed(doc)
 
@@ -1207,7 +1786,15 @@ class Desktop:
         decision: list[tuple[int, Document]] = []
 
         def release() -> None:
-            decision.extend(item for variable, item in selected if variable.get())
+            chosen = [item for variable, item in selected if variable.get()]
+            if not chosen:
+                messagebox.showwarning(
+                    "Keine Belege ausgewählt",
+                    "Bitte mindestens einen Beleg anhaken oder den Vorgang abbrechen.",
+                    parent=window,
+                )
+                return
+            decision.extend(chosen)
             window.destroy()
 
         bar = ttk.Frame(window, padding=8)
@@ -1224,9 +1811,11 @@ class Desktop:
 
     def _export_all(self, ready: list[tuple[int, Document]], destination: Path,
                     tools: PdfTools | None, xml_only: bool) -> None:
+        succeeded = failed = canceled = 0
         for index, doc in ready:
             if doc.source is None:
                 doc.state, doc.message = State.FAILED, "Original nicht mehr verfügbar; neu laden."
+                failed += 1
                 self.jobs.put(lambda i=index: self._update_row(i, "Export"))
                 continue
 
@@ -1246,6 +1835,7 @@ class Desktop:
                                 check_cancel=lambda: check_canceled(self.cancel),
                                 review=self._visual_review)
                 doc.state = State.EXPORTED
+                succeeded += 1
                 doc.message = ("CII geprüft, kein PDF: " if xml_only else "Hybrid geprüft: ") + result.path.name
                 warnings = (*result.xml.profile_warnings, *result.xml.cen_warnings)
                 if warnings:
@@ -1253,13 +1843,37 @@ class Desktop:
                     doc.message += f" · Warnungen: {', '.join(warnings[:8])}"
             except Canceled:
                 doc.state, doc.message = State.CANCELED, "Abgebrochen; keine neue Datei."
+                canceled += 1
             except InvoiceError as exc:
                 doc.state = State.FAILED
                 doc.message = str(exc)
+                failed += 1
             except Exception as exc:
                 logger.error("document_error stage=export type=%s", type(exc).__name__)
                 doc.state, doc.message = State.FAILED, "Prüfung fehlgeschlagen; keine neue Datei."
+                failed += 1
             self.jobs.put(lambda i=index: self._update_row(i, "Export"))
+        text_mismatch = any(
+            doc.state == State.FAILED
+            and doc.message.startswith("Inhaltstreue fehlgeschlagen: Text unterscheidet sich")
+            for _, doc in ready
+        )
+        self.jobs.put(lambda: self._report_export(succeeded, failed, canceled, text_mismatch))
+
+    def _report_export(self, succeeded: int, failed: int, canceled: int, text_mismatch: bool) -> None:
+        summary = f"{succeeded} erstellt · {failed} fehlgeschlagen · {canceled} abgebrochen."
+        if failed:
+            messagebox.showwarning(
+                "Export nicht vollständig",
+                summary + (
+                    "\nBeim Inhaltsvergleich wurde eine Textabweichung festgestellt; "
+                    "dafür wurde kein PDF ausgegeben."
+                    if text_mismatch else ""
+                ) + "\nEinzelheiten stehen beim jeweiligen Beleg in der Spalte Hinweis.",
+                parent=self.root,
+            )
+        else:
+            messagebox.showinfo("Export abgeschlossen", summary, parent=self.root)
 
     def _visual_review(self, before: Path, after: Path, pages: int) -> bool:
         answer: Queue[bool] = Queue()
@@ -1393,6 +2007,7 @@ def _runtime() -> Path:
 
 def main() -> None:
     """Start the local graphical pilot."""
+    _set_windows_app_id()
     root = TkinterDnD.Tk()
     try:
         root_path = app_directory()

@@ -14,11 +14,12 @@ import pytest
 from reportlab.pdfgen import canvas
 from tkinterdnd2 import TkinterDnD
 
-from e_rechnung.ai import AISuggestion
-from e_rechnung.batch import State, inspect_batch, queue_documents
+from e_rechnung.ai import VisualSuggestion
+from e_rechnung.batch import Document, State, inspect_batch, queue_documents
 from e_rechnung.desktop import Desktop
-from e_rechnung.invoice import InvoiceError, Origin, Status, Value
-from e_rechnung.mappings import parse_mapping
+from e_rechnung.extract import Candidate, FieldReview, Review, proposals
+from e_rechnung.invoice import HEADER, Draft, InvoiceError, Origin, Status, Value
+from e_rechnung.mappings import RuleStore, parse_mapping
 
 
 def test_batch_50_and_51_are_handled_without_partial_intake(sample, tmp_path):
@@ -49,6 +50,34 @@ def test_blank_page_is_not_an_invoice(tmp_path):
     assert document.state == State.FAILED and "Textlayer" in document.message
 
 
+def test_missing_position_defaults_are_unconfirmed_and_do_not_conflict():
+    doc = Document(Path("synthetic.pdf"))
+    doc.draft = Draft({}, ({}, {}))
+    doc.review = Review({}, ({}, {}), ())
+    number = Desktop._field(doc, 0, "BT-126")
+    assert number.candidates[0].text == "1"
+    assert number.candidates[0].source.kind == "generated"
+    assert Desktop._field(doc, 1, "BT-126").candidates[0].text == "2"
+    assert Desktop._field(doc, 0, "BT-130").candidates[0].text == "HUR"
+    assert Desktop._field(doc, 0, "BT-151").candidates[0].text == "S"
+    for key, text in (("BT-5", "EUR"), ("BT-40", "DE"), ("BT-55", "DE")):
+        candidate = Desktop._field(doc, -1, key).candidates[0]
+        assert candidate.text == text and candidate.source.kind == "default"
+    assert not doc.draft.header
+    assert not any(doc.draft.lines)
+
+    doc.draft.lines[1]["BT-126"] = Value("1", Origin("manual"), Status.CONFIRMED)
+    assert Desktop._field(doc, 0, "BT-126").state == Status.MISSING
+    doc.draft.lines[0]["BT-152"] = Value("0", Origin("manual"), Status.CONFIRMED)
+    assert Desktop._field(doc, 0, "BT-151").state == Status.MISSING
+    explicit = Candidate("C62", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label")
+    doc.review.lines[0]["BT-130"] = FieldReview(Status.SUGGESTED, (explicit,))
+    assert Desktop._field(doc, 0, "BT-130").candidates[0] == explicit
+    currency = Candidate("USD", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label")
+    doc.review.header["BT-5"] = FieldReview(Status.SUGGESTED, (currency,))
+    assert Desktop._field(doc, -1, "BT-5").candidates[0] == currency
+
+
 @pytest.mark.ui
 def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
     root = TkinterDnD.Tk()
@@ -70,13 +99,26 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
         monkeypatch.setattr(root, "iconbitmap", capture_bitmap)
         app = Desktop(root, tmp_path, tmp_path)
         assert icons == [((True, app._window_icon), {})]
+        assert app._header_icon.width() > 0
         if sys.platform == "win32":
             assert len(bitmaps) == 2 and bitmaps[1][1]["default"].endswith("app-icon.ico")
         assert "textbasierte PDFs" in app.info.get()
         assert any(
-            button.cget("text") == "KI-Mapping starten"
+            button.cget("text") == "KI-Zuordnung vorschlagen"
             for button in app.commands
         )
+        assert not app.guide_details.winfo_manager()
+        app.guide_toggle.invoke()
+        assert app.guide_details.winfo_manager() == "pack"
+        assert "Bestätigung allein speichert noch keine Regel" in app.guide_details.cget("text")
+        app.guide_toggle.invoke()
+        assert not app.guide_details.winfo_manager()
+        menu_button = next(button for button in app.commands
+                           if button.cget("text") == "Zuordnungen & Regeln")
+        assert not any(button.cget("text") == "CII-XML freigeben…" for button in app.commands)
+        menu = root.nametowidget(menu_button.cget("menu"))
+        assert "Zuordnung für diesen Beleg importieren" in menu.entrycget(0, "label")
+        assert "Regeln oder ZIP importieren" in menu.entrycget(2, "label")
         app.load_paths((sample,))
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:
@@ -86,6 +128,10 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
         assert app.batch.item("0")["values"][1] == State.REVIEW
         assert app.batch_count.get() == "1 / 50 PDFs"
         assert app.preview.image is not None
+        canvas_items = app.preview.canvas.find_all()
+        relief = app.preview.canvas.find_withtag("background_relief")
+        assert relief and canvas_items[0] == relief[0]
+        assert any(app.preview.canvas.type(item) == "image" for item in canvas_items[1:])
         assert app.preview.count == 1
         assert any(state == "unmapped" for _, _, state in app.preview.overlays)
         assert any(state == "unknown" for _, _, state in app.preview.overlays)
@@ -98,6 +144,7 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
             "suggested" in app.fields.item(item, "tags")
             for item in app.fields.get_children()
         )
+        assert app.fields.heading("mapping")["text"] == "Zuordnung"
         app.fields.selection_set("-1:BT-1")
         root.update()
         assert app.value.get() == "SYN-001"
@@ -113,6 +160,431 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
             root.update()
             time.sleep(.025)
         assert ran, "a failing UI callback must not stop the event pump"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_field_columns_sort_and_keep_selection_and_refresh(sample, tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        fields = app.fields
+        fields.selection_set(("-1:BT-1", "-1:BT-2"))
+        root.update()
+        for item, value in (("-1:BT-1", "10"), ("-1:BT-2", "-2.50"),
+                            ("-1:BT-3", "2,5")):
+            fields.set(item, "text", value)
+
+        def click_heading(column):
+            root.tk.call(fields.heading(column, "command"))
+
+        click_heading("text")
+        order = fields.get_children()
+        assert order.index("-1:BT-2") < order.index("-1:BT-3") < order.index("-1:BT-1")
+        assert not fields.set(order[-1], "text")
+        assert fields.heading("text", "text").endswith("▲")
+        assert set(fields.selection()) == {"-1:BT-1", "-1:BT-2"}
+        click_heading("text")
+        order = fields.get_children()
+        assert order.index("-1:BT-1") < order.index("-1:BT-3") < order.index("-1:BT-2")
+        assert not fields.set(order[-1], "text")
+        assert fields.heading("text", "text").endswith("▼")
+
+        click_heading("field")
+        assert fields.heading("field", "text").endswith("▲")
+        assert fields.heading("text", "text") == "Wert / Vorschlag"
+        app._show_document("-1:BT-1")
+        assert fields.heading("field", "text").endswith("▲")
+        assert fields.selection() == ("-1:BT-1",)
+        assert fields.index("-1:BT-2") < fields.index("-1:BT-10")
+        assert not app.documents[0].draft.header
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_button_rows_reflow_and_fill_available_width(tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        root.geometry("2400x900")
+        root.deiconify()
+        root.update()
+        app.preview.master.sashpos(0, min(1250, root.winfo_width() - 450))
+        root.update()
+        toolbar = next(button.master for button in app.commands
+                       if button.cget("text") == "KI-Zuordnung vorschlagen")
+        actions = next(button.master for button in app.commands
+                       if button.cget("text") == "Regel für Auswahl…")
+        groups = [
+            [widget for widget in frame.winfo_children()
+             if isinstance(widget, (ttk.Button, ttk.Menubutton))]
+            for frame in (toolbar, actions)
+        ]
+        wide_rows = [len({button.grid_info()["row"] for button in group}) for group in groups]
+        assert wide_rows == [1, 1]
+        assert max(groups[0], key=lambda button: button.grid_info()["column"]).cget("text") == (
+            "Zuordnungen & Regeln"
+        )
+        for group in groups:
+            assert all(button.winfo_ismapped() and button.winfo_width() >= button.winfo_reqwidth()
+                       for button in group)
+            rightmost = max(group, key=lambda button: button.winfo_x() + button.winfo_width())
+            assert rightmost.winfo_x() + rightmost.winfo_width() >= rightmost.master.winfo_width() - 15
+
+        root.geometry("1000x700")
+        root.update()
+        app.preview.master.sashpos(0, 500)
+        root.update()
+        assert all(len({button.grid_info()["row"] for button in group}) > 1 for group in groups), (
+            root.winfo_width(), toolbar.winfo_width(), actions.winfo_width(),
+            [[button.grid_info()["row"] for button in group] for group in groups],
+        )
+        for group in groups:
+            assert all(button.winfo_ismapped() and button.winfo_width() >= button.winfo_reqwidth()
+                       for button in group)
+            assert all(button.winfo_rootx() + button.winfo_width() <= app.preview.winfo_rootx()
+                       for button in group)
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_preview_uses_full_right_side_and_legend_does_not_consume_height(sample, tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        root.geometry("1000x700")
+        root.deiconify()
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        root.update()
+        assert app.preview.winfo_rootx() > app.batch.winfo_rootx()
+        assert app.preview.winfo_rooty() == root.winfo_rooty()
+        assert (app.preview.winfo_rooty() + app.preview.winfo_height()
+                == root.winfo_rooty() + root.winfo_height())
+        assert (app.preview.winfo_rooty() + app.preview.winfo_height()
+                >= app.fields.winfo_rooty() + app.fields.winfo_height())
+        assert app.preview.canvas.winfo_height() > app.preview.winfo_height() - 70
+        assert app.preview.legend.winfo_manager() == "place"
+        app.preview.legend_button.invoke()
+        assert not app.preview.legend.winfo_manager()
+        app.preview.legend_button.invoke()
+        assert app.preview.legend.winfo_manager() == "place"
+        assert not app.info_detail_label.winfo_manager()
+        app.info_toggle.invoke()
+        assert app.info_detail_label.winfo_manager() == "pack"
+        app.info_toggle.invoke()
+        assert not app.info_detail_label.winfo_manager()
+        for button in app.commands:
+            assert button.winfo_rootx() + button.winfo_width() <= root.winfo_rootx() + root.winfo_width()
+            assert button.winfo_rooty() + button.winfo_height() <= root.winfo_rooty() + root.winfo_height()
+            assert button.winfo_rootx() + button.winfo_width() <= app.preview.winfo_rootx()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_zoom_scrolling_preserves_mapping_coordinates(sample, tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        root.geometry("1000x700")
+        root.deiconify()
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        preview = app.preview
+        preview.legend_button.invoke()
+        initial_width = preview.extent[2]
+        for _ in range(6):
+            preview._change_zoom(1)
+        root.update()
+        assert preview.zoom == pytest.approx(4.0)
+        assert preview.extent[2] > initial_width * 3.9
+        assert preview.image.width > 900
+        preview.canvas.xview_moveto(.25)
+        preview.canvas.yview_moveto(.25)
+        root.update()
+        assert preview.canvas.xview()[0] > 0
+        assert preview.canvas.yview()[0] > 0
+
+        x, y = 40, 40
+        left, top, width, height = preview.extent
+        expected = (
+            (preview.canvas.canvasx(x) - left) / width,
+            (preview.canvas.canvasy(y) - top) / height,
+        )
+        assert preview.point(x, y) == pytest.approx(expected)
+        mapped = []
+        preview.mapped = lambda page, box: mapped.append((page, box))
+        end = preview.point(x + 50, y + 50)
+        preview._press(SimpleNamespace(x=x, y=y))
+        preview._release(SimpleNamespace(x=x + 50, y=y + 50))
+        assert mapped[0][0] == 1
+        assert mapped[0][1] == pytest.approx((*expected, *end))
+
+        preview._fit()
+        assert preview.zoom == pytest.approx(1.0)
+        assert preview.canvas.xview()[0] == 0
+        assert preview.canvas.yview()[0] == 0
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_selected_fields_confirm_only_unambiguous_values(sample, tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        doc = app.documents[0]
+        app.fields.selection_set(("-1:BT-1", "-1:BT-2"))
+        root.update()
+        assert str(app.entry.cget("state")) == "disabled"
+        app.confirm_field()
+        assert doc.draft.header["BT-1"].text == "SYN-001"
+        assert doc.draft.header["BT-2"].text == "2026-11-05"
+        assert doc.draft.header["BT-1"].source.kind == "label"
+        assert "BT-5" not in doc.draft.header
+
+        app.fields.selection_set(("-1:BT-5", "-1:BT-10"))
+        app.confirm_field()
+        assert doc.draft.header["BT-5"].text == "EUR"
+        assert "BT-10" in doc.ignored and "BT-10" not in doc.draft.header
+        assert app.fields.item("-1:BT-10", "values")[1] == "ausgelassen"
+        app.fields.selection_set("-1:BT-20")
+        root.update()
+        app.confirm_field()
+        assert "BT-20" in doc.ignored
+
+        app.fields.selection_set(("-1:BT-9", "-1:BT-35"))
+        with pytest.raises(InvoiceError, match="eindeutige"):
+            app.confirm_field()
+        assert "BT-9" not in doc.draft.header
+        with pytest.raises(InvoiceError, match="genau ein Feld"):
+            app.clear_field()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_selected_empty_optional_field_can_be_learned_as_omitted(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        doc = app.documents[0]
+        doc.draft.header["BT-27"] = Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)
+        app.fields.selection_set("-1:BT-10")
+        root.update()
+        app.confirm_field()
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: True)
+        app.remember_field()
+        [(_, rule)] = app.store.list()
+        assert rule["omitted"] == ["BT-10"]
+        later = Document(sample, rows=doc.rows)
+        later.apply_review(proposals(doc.rows, [rule]))
+        later.apply_omission_rules([rule])
+        assert later.ignored == later.learned_ignored == {"BT-10"}
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_confirm_unique_lists_field_names_and_respects_cancel(sample, tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        seen = []
+
+        def respond(button_text):
+            window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            frames = [w for w in window.winfo_children() if isinstance(w, ttk.Frame)]
+            table = next(w for frame in frames for w in frame.winfo_children()
+                         if isinstance(w, ttk.Treeview))
+            seen.append([table.item(item, "values") for item in table.get_children()])
+            button = next(w for frame in frames for w in frame.winfo_children()
+                          if isinstance(w, ttk.Button) and w.cget("text") == button_text)
+            button.invoke()
+
+        root.after(100, lambda: respond("Abbrechen"))
+        app.confirm_unique()
+        assert not app.documents[0].draft.header
+        assert any(row[0] == f"BT-1 {HEADER['BT-1'].label}" and row[1] == "SYN-001"
+                   for row in seen[-1])
+
+        root.after(100, lambda: respond("Vorschläge bestätigen"))
+        app.confirm_unique()
+        assert app.documents[0].draft.header["BT-1"].text == "SYN-001"
+        assert seen[0] == seen[1]
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_generated_position_numbers_warn_even_after_confirmation(sample, tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        doc = app.documents[0]
+        for line in doc.review.lines:
+            line.pop("BT-126", None)
+        app._show_document("0")
+        root.update()
+        assert "nicht im PDF" in app.info_summary.get()
+        assert "nicht im PDF" in app.fields.item("0:BT-126", "values")[3]
+        app.fields.selection_set("0:BT-126")
+        root.update()
+        app.confirm_field()
+        assert doc.draft.lines[0]["BT-126"].source.kind == "generated"
+        assert "nicht im PDF" in app.info_summary.get()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_mapping_exchange_ui_preserves_untrusted_imports(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        mapping = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+        app.documents[0].imported = mapping
+        app.store.remember(mapping)
+        target = tmp_path / "synthetic-mapping.json"
+        monkeypatch.setattr("e_rechnung.desktop.filedialog.asksaveasfilename", lambda **_k: str(target))
+        app.export_mapping()
+        assert parse_mapping(target.read_bytes()) == mapping
+        with pytest.raises(InvoiceError, match="bereits vorhanden"):
+            app.export_mapping()
+
+        target = tmp_path / "synthetic-bundle.zip"
+        app.export_rules()
+        assert target.exists()
+        app.store = RuleStore(tmp_path / "imported.sqlite")
+        monkeypatch.setattr("e_rechnung.desktop.filedialog.askopenfilename", lambda **_k: str(target))
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.showinfo", lambda *_a, **_k: None)
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: True)
+        app.import_rules()
+        assert not app.store.list() and len(app.store.pending()) == 1
+        app.manage()
+        root.update()
+        window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        listing = next(w for w in window.winfo_children() if isinstance(w, ttk.Frame))
+        canvas = next(w for w in listing.winfo_children() if isinstance(w, tk.Canvas))
+        content = next(w for w in canvas.winfo_children() if isinstance(w, ttk.Frame))
+        pending = next(w for w in content.winfo_children() if isinstance(w, ttk.LabelFrame))
+        row = next(w for w in pending.winfo_children() if isinstance(w, ttk.Frame))
+        next(w for w in row.winfo_children()
+             if isinstance(w, ttk.Button) and w.cget("text") == "Im PDF prüfen…").invoke()
+        assert app.documents[0].imported == mapping
+        assert "BT-1" not in app.documents[0].draft.header
+        assert not app.store.list()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_predefined_field_options_and_individual_confirmed_rule(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        doc = app.documents[0]
+        app.fields.selection_set("-1:BT-3")
+        root.update()
+        assert "380" in app.entry["values"]
+        app.fields.selection_set("-1:BT-5")
+        root.update()
+        assert "EUR" in app.entry["values"] and "JPY" not in app.entry["values"]
+
+        doc.imported = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+        doc.draft.header["BT-27"] = Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)
+        app.fields.selection_set("-1:BT-1")
+        root.update()
+        with pytest.raises(InvoiceError, match="Feld bestätigen"):
+            app.remember_field()
+        app.value.set("SYN-001")
+        app.confirm_field()
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: True)
+        app.remember_field()
+        [(_, mapping)] = app.store.list()
+        assert set(mapping["fields"]) == {"BT-1"}
+        assert not mapping["lines"]
+        assert "SYN-001" not in str(mapping)
+
+        app.fields.selection_set("-1:BT-2")
+        root.update()
+        app.value.set("2026-11-05")
+        app.confirm_field()
+        app.fields.selection_set(("-1:BT-1", "-1:BT-2"))
+        root.update()
+        next(button for button in app.commands
+             if button.cget("text") == "Regel für Auswahl…").invoke()
+        assert any(set(rule["fields"]) == {"BT-1", "BT-2"} for _, rule in app.store.list())
+
+        doc.imported = None
+        app.fields.selection_set("0:BT-153")
+        for index, line in enumerate(doc.draft.lines):
+            candidate = doc.review.lines[index]["BT-153"].candidates[0]
+            line["BT-153"] = Value(candidate.text, candidate.source, Status.CONFIRMED)
+            if index == 0:
+                with pytest.raises(InvoiceError, match="Tabellenzuordnungen"):
+                    app.remember_field()
+        app.remember_field()
+        tables = [rule for _, rule in app.store.list() if rule["lines"]]
+        assert len(tables) == 1
+        assert set(tables[0]["lines"][0]["columns"]) == {"BT-153"}
     finally:
         root.destroy()
 
@@ -147,14 +619,20 @@ def test_pdf_field_drop_rectangle_cancel_and_rule_persistence(sample, tmp_path, 
         left, top, width, height = app.preview.extent
         x = left + (row.box[0] + row.box[2]) / 2 * width
         y = top + (row.box[1] + row.box[3]) / 2 * height
+        app.fields.see("-1:BT-1")
+        root.update_idletasks()
         _, row_y, _, row_height = app.fields.bbox("-1:BT-1")
         drop_x = round(x + app.preview.canvas.winfo_rootx() - app.fields.winfo_rootx())
         drop_y = round(y + app.preview.canvas.winfo_rooty() - app.fields.winfo_rooty())
         app.fields.event_generate("<ButtonPress-1>", x=40, y=row_y + row_height // 2)
         app.fields.event_generate("<B1-Motion>", x=drop_x, y=drop_y)
+        assert app.drag_ghost is not None
+        assert "BT-1" in app.drag_ghost.cget("text")
         app.fields.event_generate("<ButtonRelease-1>", x=drop_x, y=drop_y)
+        assert app.drag_ghost is None
         root.update()
         assert doc.imported["fields"]["BT-1"]["page"] == 1
+        assert set(doc.manual_mappings["BT-1"]["fields"]) == {"BT-1"}
         assert doc.review.header["BT-1"].state == Status.SUGGESTED
         assert "BT-1" not in doc.draft.header
         assert app.fields.item("-1:BT-1", "values")[2] == "SYN-001"
@@ -180,9 +658,45 @@ def test_pdf_field_drop_rectangle_cancel_and_rule_persistence(sample, tmp_path, 
         app.preview._press(SimpleNamespace(x=left + box[0] * width, y=top + box[1] * height))
         app.preview._release(SimpleNamespace(x=left + box[2] * width, y=top + box[3] * height))
         assert "BT-2" in doc.imported["fields"]
+        assert set(doc.manual_mappings["BT-2"]["fields"]) == {"BT-2"}
         assert "BT-2" not in doc.draft.header
         assert app.fields.item("-1:BT-2", "values")[2] == "2026-11-05"
         assert doc.draft.header["BT-1"].text == "SYN-001"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_select_field_then_click_pdf_to_map(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        root.geometry("1000x700")
+        root.deiconify()
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        doc = app.documents[0]
+        doc.draft.header["BT-27"] = Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)
+        app.fields.selection_set("-1:BT-1")
+        root.update()
+        app.preview.legend_button.invoke()
+        app.start_region_selection()
+        assert app.preview.pick_field == "-1:BT-1"
+        assert app.preview.pick_hint.winfo_manager() == "place"
+        row = next(row for row in doc.rows if "Invoice Number:" in row.text)
+        left, top, width, height = app.preview.extent
+        x = left + (row.box[0] + row.box[2]) / 2 * width - app.preview.canvas.canvasx(0)
+        y = top + (row.box[1] + row.box[3]) / 2 * height - app.preview.canvas.canvasy(0)
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: True)
+        app.preview._press(SimpleNamespace(x=x, y=y))
+        app.preview._release(SimpleNamespace(x=x, y=y))
+        assert doc.imported and "BT-1" in doc.imported["fields"]
+        assert not app.preview.pick_field
+        assert not app.preview.pick_hint.winfo_manager()
     finally:
         root.destroy()
 
@@ -224,7 +738,7 @@ def test_preview_page_navigation_selection_and_failed_document_clear(sample, tmp
         app.batch.selection_set("1")
         root.update()
         assert app.preview.image is None
-        assert not app.preview.canvas.find_all()
+        assert app.preview.canvas.find_all() == app.preview.canvas.find_withtag("background_relief")
     finally:
         root.destroy()
 
@@ -291,29 +805,44 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
         doc = app.documents[0]
         confirmed = Value("SYN-001", Origin("manual"), Status.CONFIRMED)
         mapping = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+        doc.manual_mappings["BT-1"] = mapping
         calls = []
 
-        def fake_suggestion(source, cancel):
-            calls.append(source)
-            return AISuggestion(mapping, ())
+        release = Event()
+
+        def fake_suggestion(source, cancel, progress, *, layout_hints):
+            progress("Copilot erstellt das Mapping…")
+            calls.append((source, layout_hints))
+            assert release.wait(10)
+            return VisualSuggestion(mapping, (), {"BT-44": "Beispielkunde GmbH"}, ())
 
         monkeypatch.setattr("e_rechnung.desktop.suggest_visual_mapping", fake_suggestion)
         monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: pytest.fail("dialog"))
         monkeypatch.setattr("e_rechnung.desktop.messagebox.showwarning", lambda *_a, **_k: pytest.fail("warning"))
-        button = next(b for b in app.commands if b.cget("text") == "KI-Mapping starten")
+        button = next(b for b in app.commands if b.cget("text") == "KI-Zuordnung vorschlagen")
         button.invoke()
         deadline = time.monotonic() + 10
+        while app.ai_progress_text.get() != "Copilot erstellt das Mapping…" and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.ai_progress_frame.winfo_ismapped() or app.ai_progress_frame.winfo_manager() == "pack"
+        assert app.ai_progress_text.get() == "Copilot erstellt das Mapping…"
+        release.set()
         while app.worker is not None and time.monotonic() < deadline:
             root.update()
             time.sleep(.025)
-        assert calls == [doc.source]
+        assert calls == [(doc.source, [mapping])]
         assert doc.imported == mapping
         assert app.preview_mappings == [mapping]
         assert any(field == "-1:BT-1" and state == "mapped"
                    for field, _, state in app.preview.overlays)
         assert not doc.draft.header
         assert "BT-27" not in doc.draft.header
+        assert doc.review.header["BT-44"].state == Status.SUGGESTED
+        assert doc.review.header["BT-44"].candidates[0].source.kind == "ai"
+        assert app.fields.item("-1:BT-44", "values")[3] == "KI (prüfen)"
         assert app.store.list() == []
+        assert not app.ai_progress_frame.winfo_manager()
         assert not [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
 
         doc.draft.header["BT-1"] = confirmed
@@ -328,15 +857,40 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
         assert doc.draft.header["BT-1"] == confirmed
         assert doc.draft.lines[0]["BT-153"].text == "Montage"
         assert doc.review.lines == old_lines
+
+        warnings = []
+        monkeypatch.setattr(
+            "e_rechnung.desktop.messagebox.showwarning",
+            lambda _title, message, **_kwargs: warnings.append(message),
+        )
+
+        def fake_failure(_source, _cancel, progress, *, layout_hints):
+            progress("Copilot erstellt das Mapping…")
+            raise InvoiceError("KI-Anfrage fehlgeschlagen.")
+
+        monkeypatch.setattr("e_rechnung.desktop.suggest_visual_mapping", fake_failure)
+        button.invoke()
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert warnings == ["KI-Anfrage fehlgeschlagen."]
+        assert not app.ai_progress_frame.winfo_manager()
+        assert doc.imported == mapping
     finally:
+        if "release" in locals():
+            release.set()
         root.destroy()
 
 
 @pytest.mark.ui
-def test_release_dialog_keeps_50_documents_and_actions_reachable(tmp_path):
+def test_release_dialog_keeps_50_documents_and_actions_reachable(tmp_path, monkeypatch):
     root = TkinterDnD.Tk()
     root.withdraw()
     try:
+        warnings = []
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.showwarning",
+                            lambda _title, message, **_kwargs: warnings.append(message))
         app = Desktop(root, tmp_path, tmp_path)
         root.geometry("320x120+0+0")
         root.deiconify()
@@ -377,6 +931,8 @@ def test_release_dialog_keeps_50_documents_and_actions_reachable(tmp_path):
                 root.update_idletasks()
                 assert checks[-1].winfo_rooty() < canvas.winfo_rooty() + canvas.winfo_height()
                 assert release.winfo_ismapped() and cancel.winfo_ismapped()
+                release.invoke()
+                assert window.winfo_exists() and len(warnings) == 1
                 checks[-1].invoke()
                 release.invoke()
             except Exception as exc:
@@ -388,6 +944,36 @@ def test_release_dialog_keeps_50_documents_and_actions_reachable(tmp_path):
         result = app._approve_batch(ready, "Hybrid-PDF")
         assert not failures, failures
         assert result == [ready[-1]]
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_export_failure_is_reported_instead_of_silently_disappearing(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        warnings = []
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.showwarning",
+                            lambda title, message, **_kwargs: warnings.append((title, message)))
+
+        def fail(*_args, **_kwargs):
+            raise InvoiceError("Inhaltstreue fehlgeschlagen: Text unterscheidet sich auf Seite 1.")
+
+        monkeypatch.setattr("e_rechnung.desktop.export", fail)
+        app._export_all([(0, app.documents[0])], tmp_path, None, False)
+        while not app.jobs.empty():
+            app.jobs.get_nowait()()
+        assert app.documents[0].state == State.FAILED
+        assert "Inhaltstreue" in app.documents[0].message
+        assert warnings and "1 fehlgeschlagen" in warnings[0][1] and "Textabweichung" in warnings[0][1]
     finally:
         root.destroy()
 
@@ -417,6 +1003,7 @@ def test_native_desktop_exports_an_approved_one_file_batch(sample, draft, tmp_pa
         monkeypatch.setattr("e_rechnung.desktop.filedialog.askdirectory", lambda **_: str(tmp_path))
         monkeypatch.setattr(app, "_approve_batch", lambda ready, _mode: ready)
         monkeypatch.setattr(app, "_visual_review", lambda *_: True)
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.showinfo", lambda *_args, **_kwargs: None)
         app.start_export(False)
         finish()
         assert doc.state == State.EXPORTED, doc.message

@@ -7,8 +7,8 @@ from enum import StrEnum
 from pathlib import Path
 from threading import Event
 
-from .extract import FieldReview, Review, Row, geometry, proposals
-from .invoice import Draft, InvoiceError, Origin, Status, Value, reconcile
+from .extract import FieldReview, Review, Row, geometry, matches, proposals
+from .invoice import HEADER, Draft, InvoiceError, Origin, Status, Value, reconcile
 from .mappings import Mapping
 from .pdf import PdfSource
 
@@ -48,18 +48,48 @@ class Document:
     review: Review | None = None
     draft: Draft = field(default_factory=lambda: Draft({}, ()))
     imported: Mapping | None = None
+    manual_mappings: dict[str, Mapping] = field(default_factory=dict)
     message: str = ""
     pdfa: str = "ungeprüft"
     fidelity: str = "ungeprüft"
     xml: str = "ungeprüft"
     ignored: set[str] = field(default_factory=set)
+    learned_ignored: set[str] = field(default_factory=set)
+    empty_ignored: set[str] = field(default_factory=set)
 
     def apply_review(self, review: Review) -> None:
         """Seed a clean draft only from unambiguous already learned values."""
         self.review = review
         self.draft = Draft(_confirmed(review.header), tuple(_confirmed(line) for line in review.lines))
         self.ignored.clear()
+        self.learned_ignored.clear()
+        self.empty_ignored.clear()
+        self.manual_mappings.clear()
         self.refresh_readiness()
+
+    def apply_omission_rules(self, learned: Iterable[Mapping]) -> None:
+        """Apply trusted omissions only when no value has been detected."""
+        if self.review is None:
+            return
+        for mapping in learned:
+            if not matches(self.rows, mapping):
+                continue
+            for key in mapping.get("omitted", []):
+                if (key in HEADER and not HEADER[key].required and key not in self.draft.header
+                        and not self.review.header.get(key, FieldReview(Status.MISSING)).candidates):
+                    self.ignored.add(key)
+                    self.learned_ignored.add(key)
+                    self.empty_ignored.add(key)
+        self.refresh_readiness()
+
+    def update_review(self, review: Review) -> None:
+        """Reopen absence-based omissions when a later review finds a value."""
+        found = {key for key in self.empty_ignored
+                 if review.header.get(key, FieldReview(Status.MISSING)).candidates}
+        self.ignored.difference_update(found)
+        self.learned_ignored.difference_update(found)
+        self.empty_ignored.difference_update(found)
+        self.review = review
 
     def refresh_readiness(self) -> None:
         """Flag remaining candidate decisions even for otherwise optional header fields."""
@@ -100,6 +130,7 @@ def inspect_batch(
     notify: Callable[[int, Document], None],
 ) -> None:
     """Read each document independently and report progress, even after a bad PDF."""
+    learned = tuple(learned)
     for index, document in enumerate(documents):
         if cancel.is_set():
             document.state = State.CANCELED
@@ -108,6 +139,7 @@ def inspect_batch(
                 document.source, raw = PdfSource.open(document.path)
                 document.rows = geometry(raw)
                 document.apply_review(proposals(document.rows, learned))
+                document.apply_omission_rules(learned)
             except InvoiceError as exc:
                 document.state, document.message = State.FAILED, str(exc)
             except Exception as exc:

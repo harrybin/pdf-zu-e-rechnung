@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import zipfile
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -9,9 +10,39 @@ from pathlib import Path
 import pytest
 
 from e_rechnung.batch import Document, chosen
-from e_rechnung.extract import Row, Word, geometry, learn, map_region, proposals
+from e_rechnung.extract import Row, Word, geometry, learn, learn_selected, map_region, proposals
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
-from e_rechnung.mappings import RuleStore, mapping_bytes, parse_mapping
+from e_rechnung.mappings import (
+    MAX_MAPPING_BYTES, RuleStore, import_bundle, mapping_bundle, mapping_bytes, parse_mapping,
+)
+
+
+def test_exchange_bundle_roundtrip_stages_rules_without_trusting_them(tmp_path):
+    mapping = parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+    path = tmp_path / "synthetic.zip"
+    path.write_bytes(mapping_bundle(mapping, [mapping, mapping]))
+    preview, rules = import_bundle(path)
+    assert preview == mapping and rules == [mapping]
+    store = RuleStore(tmp_path / "rules.sqlite")
+    store.stage([preview, *rules])
+    assert store.list() == []
+    [(key, pending)] = store.pending()
+    assert pending == mapping
+    store.remove_pending(key)
+    assert store.pending() == []
+
+
+@pytest.mark.parametrize("name,content", [
+    ("../escape.json", b"{}"),
+    ("rules/" + "0" * 64 + ".json", Path("examples/synthetic.mapping.json").read_bytes()),
+    ("mapping.json", b" " * (MAX_MAPPING_BYTES + 1)),
+], ids=["path-traversal", "bad-digest", "oversize"])
+def test_exchange_bundle_rejects_unsafe_entries(tmp_path, name, content):
+    path = tmp_path / "synthetic.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, content)
+    with pytest.raises(InvoiceError):
+        import_bundle(path)
 
 
 def test_region_rule_is_previewed_persisted_and_reused_without_invoice_values(sample, tmp_path):
@@ -35,6 +66,142 @@ def test_region_rule_is_previewed_persisted_and_reused_without_invoice_values(sa
     reused = proposals(changed, [store.list()[0][1]])
     assert reused.header["BT-1"].candidates[0].text == "SYN-999"
     assert reused.header["BT-1"].state == Status.CONFIRMED
+
+
+def test_learned_omissions_are_scoped_and_never_hide_a_value(sample, tmp_path):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, ())
+    review = proposals(rows)
+    rule = learn_selected(rows, review, draft, None, [(-1, "BT-10")], {"BT-10"})
+    assert rule["omitted"] == ["BT-10"]
+    assert not rule["fields"] and not rule["lines"]
+    store = RuleStore(tmp_path / "omission-rules.sqlite")
+    store.remember(rule)
+    learned = [mapping for _, mapping in store.list()]
+    doc = Document(sample, rows=rows)
+    doc.apply_review(proposals(rows, learned))
+    doc.apply_omission_rules(learned)
+    assert doc.ignored == doc.learned_ignored == {"BT-10"}
+
+    reference = Row(1, (
+        Word("Buyer", (.1, .32, .16, .33)),
+        Word("reference:", (.17, .32, .25, .33)),
+        Word("SYN-REF", (.26, .32, .35, .33)),
+    ))
+    changed = (*rows, reference)
+    doc.update_review(proposals(changed, learned))
+    assert not doc.ignored and not doc.learned_ignored
+    assert doc.review.header["BT-10"].candidates
+    doc.rows = changed
+    doc.apply_omission_rules(learned)
+    assert not doc.ignored
+
+    unmatched = tuple(replace(row, words=tuple(
+        replace(word, text="Different") if word.text == "Musterwerk" else word
+        for word in row.words
+    )) for row in rows)
+    other = Document(sample, rows=unmatched)
+    other.apply_review(proposals(unmatched, learned))
+    other.apply_omission_rules(learned)
+    assert not other.ignored
+    imported = Document(sample, rows=rows)
+    imported.apply_review(proposals(rows, imported=rule))
+    assert not imported.ignored
+    assert b"SYN-001" not in mapping_bytes(rule)
+    original_reference = next(row for row in changed if "Buyer reference:" in row.text)
+    mapped = map_region(changed, draft, rule, "BT-10", 1, original_reference.box)
+    assert "BT-10" in mapped["fields"] and "omitted" not in mapped
+    assert rule["omitted"] == ["BT-10"]
+
+
+def test_omission_schema_rejects_required_or_mapped_fields(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({"BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)}, ())
+    rule = learn_selected(rows, proposals(rows), draft, None, [(-1, "BT-10")], {"BT-10"})
+    for invalid in ("BT-1", "BT-999"):
+        with pytest.raises(InvoiceError, match="optionale"):
+            parse_mapping(mapping_bytes({**rule, "omitted": [invalid]}))
+    due = next(row for row in rows if "Due Date:" in row.text)
+    with_value = map_region(rows, draft, rule, "BT-9", 1, due.box)
+    with pytest.raises(InvoiceError, match="optionale"):
+        parse_mapping(mapping_bytes({**with_value, "omitted": ["BT-9"]}))
+    with pytest.raises(InvoiceError, match="optionale"):
+        learn_selected(rows, proposals(rows), draft, None, [(-1, "BT-1")], {"BT-1"})
+
+
+def test_remember_imported_mapping_only_includes_confirmed_fields(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, ())
+    number = next(row for row in rows if "Invoice Number:" in row.text)
+    date_row = next(row for row in rows if "Invoice Date:" in row.text)
+    mapping = map_region(rows, draft, None, "BT-1", 1, number.box)
+    mapping = map_region(rows, draft, mapping, "BT-2", 1, date_row.box)
+    review = proposals(rows, imported=mapping)
+    draft.header["BT-1"] = chosen("SYN-001", review.header["BT-1"])
+    with pytest.raises(InvoiceError, match="Import erst nach"):
+        learn(rows, review, draft, mapping)
+    result = learn(rows, review, draft, mapping, confirmed_only=True)
+    assert set(result["fields"]) == {"BT-1"}
+    assert b"SYN-001" not in mapping_bytes(result)
+
+    draft.header.pop("BT-1")
+    with pytest.raises(InvoiceError, match="Keine bestätigten"):
+        learn(rows, review, draft, mapping, confirmed_only=True)
+
+
+def test_remember_only_fully_confirmed_table_columns(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, ({}, {}))
+    line = next(row for row in rows if "Montage" in row.text)
+    mapping = map_region(rows, draft, None, "BT-153", 1, next(
+        word.box for word in line.words if word.text == "Montage"
+    ))
+    mapping = map_region(rows, draft, mapping, "BT-129", 1, next(
+        word.box for word in line.words if word.text == "2"
+    ))
+    review = proposals(rows, imported=mapping)
+    for index, values in enumerate(draft.lines):
+        field = review.lines[index]["BT-153"]
+        values["BT-153"] = chosen(field.candidates[0].text, field)
+    draft.lines[0]["BT-129"] = chosen("2", review.lines[0]["BT-129"])
+    result = learn(rows, review, draft, mapping, confirmed_only=True)
+    assert set(result["lines"][0]["columns"]) == {"BT-153"}
+
+
+def test_selected_rules_combine_only_confirmed_fields(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, ({}, {}))
+    number = next(row for row in rows if "Invoice Number:" in row.text)
+    date_row = next(row for row in rows if "Invoice Date:" in row.text)
+    line = next(row for row in rows if "Montage" in row.text)
+    mapping = map_region(rows, draft, None, "BT-1", 1, number.box)
+    mapping = map_region(rows, draft, mapping, "BT-2", 1, date_row.box)
+    mapping = map_region(rows, draft, mapping, "BT-153", 1, next(
+        word.box for word in line.words if word.text == "Montage"
+    ))
+    review = proposals(rows, imported=mapping)
+    for key in ("BT-1", "BT-2"):
+        field = review.header[key]
+        draft.header[key] = chosen(field.candidates[0].text, field)
+    for index, values in enumerate(draft.lines):
+        field = review.lines[index]["BT-153"]
+        values["BT-153"] = chosen(field.candidates[0].text, field)
+    selected = [(-1, "BT-1"), (-1, "BT-2"), (0, "BT-153"), (1, "BT-153")]
+    result = learn_selected(rows, review, draft, mapping, selected)
+    assert set(result["fields"]) == {"BT-1", "BT-2"}
+    assert set(result["lines"][0]["columns"]) == {"BT-153"}
+    assert b"SYN-001" not in mapping_bytes(result)
+    draft.header.pop("BT-2")
+    with pytest.raises(InvoiceError, match="Feld bestätigen"):
+        learn_selected(rows, review, draft, mapping, selected)
 
 
 def test_value_only_region_stays_unconfirmed_and_preserves_existing_rules(sample):

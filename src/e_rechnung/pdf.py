@@ -447,8 +447,12 @@ def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tup
     return equal, count
 
 
-def preview_page(source: PdfSource, index: int) -> tuple[Image.Image, int]:
+def preview_page(
+    source: PdfSource, index: int, *, max_dimension: int | None = None,
+) -> tuple[Image.Image, int]:
     """Render a bounded read-only snapshot, using the same geometry as extraction."""
+    if max_dimension is not None and not 1 <= max_dimension <= 3600:
+        raise InvoiceError("PDF-Vorschau: Ungültige Rendergröße.")
     data = source.unchanged()
     try:
         with _PDFIUM, pdfium.PdfDocument(data) as document:
@@ -461,7 +465,10 @@ def preview_page(source: PdfSource, index: int) -> tuple[Image.Image, int]:
                 width, height = page.get_size()
                 if width <= 0 or height <= 0:
                     raise InvoiceError("PDF-Vorschau: Ungültige Seitengröße.")
-                scale = min(1.5, 1600 / max(width, height))
+                scale = min(
+                    1.5 if max_dimension is None else 4.0,
+                    (max_dimension or 1600) / max(width, height),
+                )
                 with closing(page.render(scale=scale, rev_byteorder=True)) as bitmap:
                     return bitmap.to_pil().copy(), count
     except pdfium.PdfiumError as exc:
@@ -480,14 +487,14 @@ def preview_pair(before: Path, after: Path, index: int) -> list[Image.Image]:
 
 
 def publish(
-    payload: bytes, destination: Path, source: Path, check_cancel: Callable[[], None],
+    payload: bytes, destination: Path, source: Path | None, check_cancel: Callable[[], None],
     journal: Path | None = None,
 ) -> None:
     """Publish a complete file exclusively, including case-folded collision protection."""
     directory = local_directory(destination.parent)
     target = directory / destination.name
     try:
-        same = target.parent == source.parent and (
+        same = source is not None and target.parent == source.parent and (
             target.name.casefold() == source.name.casefold()
             or (target.exists() and target.samefile(source)))
     except OSError:
