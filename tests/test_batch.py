@@ -1,5 +1,6 @@
 """Validate batch limits, failure isolation and the native Windows UI start path."""
 
+import gc
 import shutil
 import sys
 import time
@@ -84,6 +85,10 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
         assert app.worker is None
         assert app.batch.item("0")["values"][1] == State.REVIEW
         assert app.batch_count.get() == "1 / 50 PDFs"
+        assert app.preview.image is not None
+        assert app.preview.count == 1
+        assert any(state == "unmapped" for _, _, state in app.preview.overlays)
+        assert any(state == "unknown" for _, _, state in app.preview.overlays)
         assert app.workflow_steps[0][0].cget("style") == "StepComplete.TFrame"
         assert app.workflow_steps[1][0].cget("style") == "StepCurrent.TFrame"
         assert app.workflow_steps[1][3].cget("text") == (
@@ -108,6 +113,118 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
             root.update()
             time.sleep(.025)
         assert ran, "a failing UI callback must not stop the event pump"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_pdf_field_drop_rectangle_cancel_and_rule_persistence(sample, tmp_path, monkeypatch):
+    gc.collect()
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        original = sample.read_bytes()
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        root.deiconify()
+        root.update()
+        doc = app.documents[0]
+        doc.draft.header["BT-27"] = Value(
+            "Musterwerk GmbH", Origin("manual"), Status.CONFIRMED,
+        )
+        app.fields.selection_set("-1:BT-1")
+        root.update()
+        row = next(row for row in doc.rows if "Invoice Number:" in row.text)
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: False)
+        app._map_region(1, row.box)
+        assert doc.imported is None
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: True)
+        app.preview.draw()
+        left, top, width, height = app.preview.extent
+        x = left + (row.box[0] + row.box[2]) / 2 * width
+        y = top + (row.box[1] + row.box[3]) / 2 * height
+        _, row_y, _, row_height = app.fields.bbox("-1:BT-1")
+        drop_x = round(x + app.preview.canvas.winfo_rootx() - app.fields.winfo_rootx())
+        drop_y = round(y + app.preview.canvas.winfo_rooty() - app.fields.winfo_rooty())
+        app.fields.event_generate("<ButtonPress-1>", x=40, y=row_y + row_height // 2)
+        app.fields.event_generate("<B1-Motion>", x=drop_x, y=drop_y)
+        app.fields.event_generate("<ButtonRelease-1>", x=drop_x, y=drop_y)
+        root.update()
+        assert doc.imported["fields"]["BT-1"]["page"] == 1
+        assert doc.review.header["BT-1"].state == Status.SUGGESTED
+        assert "BT-1" not in doc.draft.header
+        assert app.fields.item("-1:BT-1", "values")[2] == "SYN-001"
+        assert app.value.get() == "SYN-001"
+        assert doc.draft.header["BT-27"].text == "Musterwerk GmbH"
+        assert any(field == "-1:BT-1" and state == "mapped"
+                   for field, _, state in app.preview.overlays)
+        assert app.store.list() == []
+        app.confirm_field()
+        app.remember()
+        assert len(app.store.list()) == 1
+        assert sample.read_bytes() == original
+        assert app.preview.point(-1, -1) is None
+        with pytest.raises(InvoiceError, match="innerhalb"):
+            app.preview.drop(-1, -1)
+
+        # A value-only rectangle creates a separate, still unconfirmed header rule.
+        app.fields.selection_set("-1:BT-2")
+        root.update()
+        date_row = next(row for row in doc.rows if "Invoice Date:" in row.text)
+        box = date_row.words[-1].box
+        left, top, width, height = app.preview.extent
+        app.preview._press(SimpleNamespace(x=left + box[0] * width, y=top + box[1] * height))
+        app.preview._release(SimpleNamespace(x=left + box[2] * width, y=top + box[3] * height))
+        assert "BT-2" in doc.imported["fields"]
+        assert "BT-2" not in doc.draft.header
+        assert app.fields.item("-1:BT-2", "values")[2] == "2026-11-05"
+        assert doc.draft.header["BT-1"].text == "SYN-001"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_preview_page_navigation_selection_and_failed_document_clear(sample, tmp_path):
+    from pypdf import PdfReader, PdfWriter
+
+    second = tmp_path / "synthetic-second-page.pdf"
+    pdf = canvas.Canvas(str(second), pagesize=(600, 800))
+    pdf.drawString(40, 740, "Buyer reference: SECOND")
+    pdf.save()
+    writer = PdfWriter()
+    writer.add_page(PdfReader(sample).pages[0])
+    writer.add_page(PdfReader(second).pages[0])
+    multi = tmp_path / "synthetic-multipage.pdf"
+    writer.write(multi)
+    broken = tmp_path / "synthetic-invalid.pdf"
+    broken.write_bytes(b"synthetic invalid input")
+    gc.collect()
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((multi, broken))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.preview.count == 2
+        app.preview.turn(1)
+        assert app.preview.page == 1
+        assert any(field == "-1:BT-10" for field, _, _ in app.preview.overlays)
+        assert not any(field == "-1:BT-1" for field, _, _ in app.preview.overlays)
+        app.fields.selection_set("-1:BT-1")
+        root.update()
+        assert app.preview.page == 0
+        assert app.preview.focused == "-1:BT-1"
+        app.batch.selection_set("1")
+        root.update()
+        assert app.preview.image is None
+        assert not app.preview.canvas.find_all()
     finally:
         root.destroy()
 
@@ -191,6 +308,9 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
             time.sleep(.025)
         assert calls == [doc.source]
         assert doc.imported == mapping
+        assert app.preview_mappings == [mapping]
+        assert any(field == "-1:BT-1" and state == "mapped"
+                   for field, _, state in app.preview.overlays)
         assert not doc.draft.header
         assert "BT-27" not in doc.draft.header
         assert app.store.list() == []

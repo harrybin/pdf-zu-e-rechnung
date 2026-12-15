@@ -1,6 +1,7 @@
 """Position-aware local proposals, layout guards and learning from confirmations."""
 
 import re
+from copy import deepcopy
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
@@ -12,7 +13,7 @@ from pdfminer.pdfparser import PDFSyntaxError
 from pdfplumber.utils import cluster_objects
 
 from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, canonical
-from .mappings import PARSER_FAMILY, Mapping, Mark, Table, mapping_bytes, parse_mapping
+from .mappings import PARSER_FAMILY, Mapping, Mark, Rule, Table, mapping_bytes, parse_mapping
 
 type Box = tuple[float, float, float, float]
 Kind = Literal["label", "imported", "learned"]
@@ -521,3 +522,85 @@ def learn(
     ):
         mapping["lines"] = tables
     return parse_mapping(mapping_bytes(mapping))
+
+
+def map_region(
+    rows: tuple[Row, ...], draft: Draft, mapping: Mapping | None,
+    key: str, page: int, box: Box,
+) -> Mapping:
+    """Turn a user-selected text region into a guarded, value-free mapping preview."""
+    if key not in HEADER and key not in LINE:
+        raise InvoiceError("Mapping: Unbekanntes Feld.")
+    if not (len(box) == 4 and all(0 <= n <= 1 for n in box)
+            and box[0] < box[2] and box[1] < box[3]):
+        raise InvoiceError("Mapping: Einen gültigen Bereich innerhalb der Seite wählen.")
+    crops = [crop for row in rows if row.page == page and (crop := _slice(row, box))]
+    if len(crops) != 1:
+        raise InvoiceError("Mapping: Genau eine Textzeile bzw. Tabellenzelle auswählen.")
+    seller = draft.header.get("BT-27")
+    if seller is None or seller.status != Status.CONFIRMED:
+        raise InvoiceError("Vor dem Zuordnen den Verkäufernamen (BT-27) bestätigen.")
+    if mapping is None:
+        issuer = next((row for row in rows if _literal_match(row.text, seller.text)), None)
+        anchor = next(((row, label) for row in rows for labels in LABELS.values()
+                       for label in labels if _after(row.text, label)), None)
+        if issuer is None or anchor is None:
+            raise InvoiceError("Mapping: Eindeutiger Aussteller und stabiler Layoutanker fehlen.")
+        anchor_row, literal = anchor
+        mapping = {
+            "version": 1,
+            "selector": {
+                "issuer": {"page": issuer.page, "box": list(issuer.box), "text": seller.text},
+                "anchors": [{"page": anchor_row.page, "box": list(anchor_row.box),
+                             "text": literal}],
+            },
+            "fields": {}, "lines": [],
+        }
+    result = deepcopy(mapping)
+    if (result["selector"]["issuer"]["text"].casefold() != seller.text.casefold()
+            or not matches(rows, result)):
+        raise InvoiceError("Mapping: Aussteller oder Layoutanker passen nicht eindeutig.")
+    crop = crops[0]
+    spec = (HEADER if key in HEADER else LINE)[key]
+    parser = spec.parser
+    raw = crop.text
+    label = next((label for label in LABELS.get(key, ()) if _after(raw, label)), None)
+    if label:
+        raw = _after(raw, label)
+    if not _possibilities(raw, parser):
+        raise InvoiceError(f"{key}: Bereich enthält keinen passenden Wert; Auswahl prüfen.")
+    if key in HEADER:
+        rule: Rule = {"page": page, "box": list(box), "parser": parser}
+        if label:
+            rule["anchor"] = label
+        result["fields"][key] = rule
+    else:
+        tables = [table for table in result["lines"]
+                  if table["page_start"] <= page <= table["page_end"]
+                  and table["box"][1] < crop.box[1] < table["box"][3]]
+        if not tables:
+            tables = [table for table in _detected_tables(rows)
+                      if table["page_start"] == page
+                      and table["box"][1] < crop.box[1] < table["box"][3]]
+            if len(tables) == 1:
+                result["lines"].append(tables[0])
+        if len(tables) != 1:
+            raise InvoiceError("Mapping: Positionsfeld benötigt eine erkennbare Tabelle mit Kopf.")
+        table = tables[0]
+        center = (box[0] + box[2]) / 2
+        column = next((column for column in table["columns"].values()
+                       if column["x"][0] <= center < column["x"][1]), None)
+        if column is not None:
+            box = (column["x"][0], box[1], column["x"][1], box[3])
+        header = next((row for row in rows if row.page == page
+                      and _literal_match(row.text, table["header"])
+                      and table["box"][1] <= row.box[1] < crop.box[1]), None)
+        if header is None:
+            raise InvoiceError("Mapping: Eine Tabellenzelle unterhalb der Überschrift auswählen.")
+        heading = _slice(header, (box[0], 0, box[2], 1))
+        if heading is None:
+            raise InvoiceError("Mapping: Spaltenbereich muss auch die Spaltenüberschrift umfassen.")
+        table["columns"][key] = {
+            "x": [box[0], box[2]], "parser": parser, "anchor": heading.text,
+        }
+    return parse_mapping(mapping_bytes(result))

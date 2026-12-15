@@ -23,10 +23,11 @@ from .ai import (
 )
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
-from .extract import FieldReview, Review, learn, matches, proposals
+from .extract import Box, FieldReview, Review, learn, map_region, matches, proposals
 from .invoice import HEADER, LINE, Draft, InvoiceError, Status, canonical
 from .mappings import Mapping, RuleStore, import_mapping
 from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, recover_work
+from .preview import PdfPreview
 
 logger = logging.getLogger(__name__)
 EMPTY = FieldReview(Status.MISSING)
@@ -62,6 +63,8 @@ class Desktop:
         self.batch_count = tk.StringVar(value="0 / 50 PDFs")
         self.commands: list[ttk.Button | ttk.Menubutton] = []
         self.workflow_steps: list[tuple[ttk.Frame, ttk.Label, ttk.Label, ttk.Label]] = []
+        self.drag_field = ""
+        self.preview_mappings: list[Mapping] = []
         self._layout()
         if recovered:
             self.busy_status.set(f"{recovered} verwaiste(r) Arbeitsordner mit unbekannten Dateien "
@@ -177,13 +180,24 @@ class Desktop:
             fields_heading, text="Quelle und Prüfstatus je Feld beachten",
             style="SectionMeta.TLabel",
         ).pack(side=tk.RIGHT)
-        fields_table = ttk.Frame(fields, style="Surface.TFrame")
-        fields_table.pack(fill=tk.BOTH, expand=True)
+        split = ttk.Panedwindow(fields, orient=tk.HORIZONTAL)
+        split.pack(fill=tk.BOTH, expand=True)
+        fields_table = ttk.Frame(split, style="Surface.TFrame")
+        split.add(fields_table, weight=3)
         self.fields = self._tree(fields_table, (
-            ("field", "Feld / Position", 350), ("state", "Prüfstatus", 110),
-            ("text", "Aktueller Wert / Vorschlag", 330), ("source", "Herkunft / Seite", 300),
+            ("field", "Feld / Position", 230), ("state", "Prüfstatus", 110),
+            ("text", "Wert / Vorschlag", 180), ("source", "Herkunft / Seite", 140),
+            ("mapping", "Mapping", 95),
         ), 6)
         self.fields.bind("<<TreeviewSelect>>", lambda _: self._show_field())
+        self.fields.bind("<ButtonPress-1>", self._drag_start, add="+")
+        self.fields.bind("<B1-Motion>", self._drag_motion, add="+")
+        self.fields.bind("<ButtonRelease-1>", self._drag_release, add="+")
+        self.preview = PdfPreview(
+            split, self._action, self._map_region, self._select_overlay,
+            lambda: self._show_preview(self._document()),
+        )
+        split.add(self.preview, weight=2)
         ttk.Label(
             fields, textvariable=self.editor_label, style="SectionMeta.TLabel",
             wraplength=1180, padding=(2, 6),
@@ -411,6 +425,7 @@ class Desktop:
         tree.tag_configure("confirmed", background="#e4f5ef", foreground="#17644f")
         tree.tag_configure("suggested", background="#fff3d8", foreground="#76500b")
         tree.tag_configure("ambiguous", background="#fde9e8", foreground="#8f3535")
+        tree.tag_configure("unmapped", background="#fff3d8", foreground="#76500b")
         tree.tag_configure("ready", foreground="#17644f")
         tree.tag_configure("failed", foreground="#8f3535")
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -538,12 +553,19 @@ class Desktop:
         selection = self.batch.selection()
         if not selection:
             self.info.set(EMPTY_GUIDANCE)
+            self.preview.show(None, (), [])
             return
         doc = self.documents[int(selection[0])]
         if doc.review is None:
             self.info.set(doc.message or "Extraktion läuft…")
+            self.preview.show(None, (), [])
             return
         self.info.set(" · ".join((doc.message, *doc.review.notes)).strip(" ·"))
+        self.preview_mappings = [
+            rule for rule in ([doc.imported] if doc.imported is not None else
+                              [rule for _, rule in self.store.list()])
+            if matches(doc.rows, rule)
+        ]
         for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
             for key, spec in (HEADER if index == -1 else LINE).items():
                 field = self._field(doc, index, key)
@@ -559,7 +581,9 @@ class Desktop:
                     "suggested" if field.state == Status.SUGGESTED else
                     "ambiguous" if field.state == Status.AMBIGUOUS else ""
                 )
-                self.fields.insert("", tk.END, iid=f"{index}:{key}", tags=(tag,) if tag else (),
+                mapped = self._has_mapping(index, key)
+                self.fields.insert("", tk.END, iid=f"{index}:{key}",
+                    tags=(tag,) if tag else ("unmapped",) if not mapped else (),
                     values=(
                     name, ("automatisch (gelernt)" if confirmed.source.kind == "learned" else "bestätigt")
                     if confirmed else "ausgelassen" if (
@@ -569,11 +593,115 @@ class Desktop:
                         Status.AMBIGUOUS: "mehrdeutig", Status.SUGGESTED: "Vorschlag",
                         Status.CONFIRMED: "Vorschlag",
                     }[field.state], confirmed.text if confirmed else candidate.text if candidate else "",
-                    location,
+                    location, "Regel" if mapped else "Ohne Regel",
                 ))
         if selected is not None and self.fields.exists(selected):
             self.fields.selection_set(selected)
             self.fields.see(selected)
+        self._show_preview(doc)
+
+    def _has_mapping(self, index: int, key: str) -> bool:
+        return any((
+            key in rule["fields"] if index < 0 else
+            any(key in table["columns"] for table in rule["lines"])
+        ) for rule in self.preview_mappings)
+
+    def _show_preview(self, doc: Document) -> None:
+        overlays = []
+        covered = set()
+        page = self.preview.page + 1 if self.preview.source == doc.source else 1
+        for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+            for key in HEADER if index < 0 else LINE:
+                field = self._field(doc, index, key)
+                sources = [candidate.source for candidate in field.candidates]
+                if key in values:
+                    sources.append(values[key].source)
+                for source in set(sources):
+                    if source.page == page and source.box:
+                        box = source.box
+                        mapped = (
+                            source.kind in {"imported", "learned"}
+                            and self._has_mapping(index, key)
+                        )
+                        if index < 0:
+                            rule = next((mapping["fields"][key] for mapping in self.preview_mappings
+                                         if key in mapping["fields"]
+                                         and mapping["fields"][key]["page"] == source.page
+                                         and mapping["fields"][key]["box"][1] < box[3]
+                                         and mapping["fields"][key]["box"][3] > box[1]), None)
+                            if rule is not None:
+                                box = tuple(rule["box"])
+                                mapped = True
+                        overlays.append((
+                            f"{index}:{key}", box,
+                            "mapped" if mapped else "unmapped",
+                        ))
+                        covered.add((source.page, box))
+        for row in doc.rows:
+            if row.page == page:
+                for word in row.words:
+                    if not any(
+                        source_page == row.page
+                        and box[0] <= (word.box[0] + word.box[2]) / 2 <= box[2]
+                        and box[1] <= (word.box[1] + word.box[3]) / 2 <= box[3]
+                        for source_page, box in covered
+                    ):
+                        overlays.append(("", word.box, "unknown"))
+        selected = self.fields.selection()
+        self.preview.show(doc.source, doc.rows, overlays, selected[0] if selected else "")
+
+    def _select_overlay(self, field: str) -> None:
+        if self.fields.exists(field):
+            self.fields.selection_set(field)
+            self.fields.see(field)
+
+    def _drag_start(self, event: tk.Event) -> None:
+        self.drag_field = self.fields.identify_row(event.y)
+
+    def _drag_motion(self, _event: tk.Event) -> None:
+        if self.drag_field:
+            self.fields.configure(cursor="hand2")
+
+    def _drag_release(self, event: tk.Event) -> None:
+        field, self.drag_field = self.drag_field, ""
+        self.fields.configure(cursor="")
+        canvas = self.preview.canvas
+        x, y = event.x_root - canvas.winfo_rootx(), event.y_root - canvas.winfo_rooty()
+        if field and 0 <= x < canvas.winfo_width() and 0 <= y < canvas.winfo_height():
+            self.fields.selection_set(field)
+            self.preview.focused = field
+            self._action(lambda: self.preview.drop(x, y))
+
+    def _map_region(self, page: int, box: Box) -> None:
+        if self.worker is not None:
+            raise InvoiceError("Bitte die laufende Verarbeitung abwarten.")
+        doc, index, key = self._selected_field()
+        if doc.source is None:
+            raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
+        doc.source.unchanged()
+        base = doc.imported
+        if base is None:
+            base = next((rule for _, rule in self.store.list() if matches(doc.rows, rule)), None)
+        mapping = map_region(doc.rows, doc.draft, base, key, page, box)
+        review = proposals(doc.rows, imported=mapping)
+        if index < 0 and not review.header[key].candidates:
+            raise InvoiceError("Mapping liefert keinen Wert; Bereich und Format prüfen.")
+        if not messagebox.askyesno(
+            "PDF-Bereich als Regel übernehmen",
+            f"{key} auf Seite {page} als lokale Mapping-Vorschau übernehmen?\n"
+            "Der betroffene Wert bleibt unbestätigt. Bei Positionsfeldern werden alle "
+            "Positionen neu vorgeschlagen.\n"
+            "Dauerhaft speichern: Werte prüfen und »Zuordnung merken« wählen.",
+            parent=self.root,
+        ):
+            return
+        doc.imported, doc.review = mapping, review
+        if index < 0:
+            doc.draft.header.pop(key, None)
+            doc.ignored.discard(key)
+        else:
+            doc.draft = Draft(doc.draft.header, tuple({} for _ in review.lines))
+        self._draft_changed(doc, f"{index}:{key}")
 
     @staticmethod
     def _field(doc: Document, index: int, key: str) -> FieldReview:
@@ -607,6 +735,10 @@ class Desktop:
             sources.append(f"{candidate.text} / S. {candidate.source.page} [{box}] / {candidate.score}: {candidate.reason}")
         self.editor_label.set(" | ".join(sources) if sources else
                               "Manuell prüfen. Datum JJJJ-MM-TT, Zahlen ohne Gruppierung mit Dezimalpunkt.")
+        if field.candidates and (page := field.candidates[0].source.page):
+            if self.preview.source == doc.source and self.preview.page != page - 1:
+                self.preview.page, self.preview.image = page - 1, None
+        self._show_preview(doc)
 
     def _draft_changed(self, doc: Document, selected: str | None = None) -> None:
         doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"

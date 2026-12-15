@@ -447,6 +447,27 @@ def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tup
     return equal, count
 
 
+def preview_page(source: PdfSource, index: int) -> tuple[Image.Image, int]:
+    """Render a bounded read-only snapshot, using the same geometry as extraction."""
+    data = source.unchanged()
+    try:
+        with _PDFIUM, pdfium.PdfDocument(data) as document:
+            count = len(document)
+            if not 0 <= index < count:
+                raise InvoiceError("PDF-Vorschau: Seite nicht vorhanden.")
+            with closing(document[index]) as page:
+                # pdfplumber coordinates cover MediaBox, not a smaller CropBox.
+                page.set_cropbox(*page.get_mediabox())
+                width, height = page.get_size()
+                if width <= 0 or height <= 0:
+                    raise InvoiceError("PDF-Vorschau: Ungültige Seitengröße.")
+                scale = min(1.5, 1600 / max(width, height))
+                with closing(page.render(scale=scale, rev_byteorder=True)) as bitmap:
+                    return bitmap.to_pil().copy(), count
+    except pdfium.PdfiumError as exc:
+        raise InvoiceError("PDF-Vorschau konnte nicht lokal gerendert werden.") from exc
+
+
 def preview_pair(before: Path, after: Path, index: int) -> list[Image.Image]:
     """Render one side-by-side review pair under the PDFium global lock."""
     images = []
