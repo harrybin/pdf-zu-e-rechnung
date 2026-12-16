@@ -21,7 +21,7 @@ import pdfplumber
 from facturx import generate_from_file
 from PIL import Image
 from pdfminer.pdfparser import PDFSyntaxError
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
 
 from .cii import XmlReport, XmlValidator, cii_bytes, manifest, xml_tree
@@ -113,7 +113,9 @@ def recover_work(directory: Path) -> int:
             continue
         try:
             files = list(scratch.iterdir())
-            known = {"original.pdf", "basis.pdf", "hybrid.pdf", "profile.icc", "pdfa.ps"}
+            known = {
+                "original.pdf", "basis.pdf", "unadjusted.pdf", "hybrid.pdf", "profile.icc", "pdfa.ps",
+            }
             if any(path.name not in known or path.is_symlink() or not path.is_file() for path in files):
                 skipped += 1
                 continue
@@ -543,6 +545,25 @@ class ExportResult:
     fidelity: str
 
 
+def _compatible_xmp(source: Path, destination: Path) -> None:
+    """Declare the inherited RDF namespace locally for older PDF/A validators."""
+    try:
+        with closing(PdfWriter(clone_from=str(source))) as writer:
+            metadata = writer.root_object["/Metadata"].get_object().get_data()
+            rdf = b"<rdf:RDF>"
+            if metadata.count(rdf) != 1:
+                raise InvoiceError("Hybrid: XMP-Metadaten haben eine unerwartete Struktur.")
+            writer.xmp_metadata = metadata.replace(
+                rdf, b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">', 1,
+            )
+            with destination.open("wb") as stream:
+                writer.write(stream)
+    except InvoiceError:
+        raise
+    except (OSError, KeyError, AttributeError, PdfReadError, TypeError, ValueError) as exc:
+        raise InvoiceError("Hybrid: XMP-Metadaten konnten nicht verarbeitet werden.") from exc
+
+
 def export(
     source: PdfSource, draft: Draft, destination: Path, validator: XmlValidator, *,
     tools: PdfTools | None, xml_only: bool, work_directory: Path,
@@ -566,13 +587,15 @@ def export(
         original_path.write_bytes(original)
         base = original_path if pdfa_valid(original_path, tools) else _convert(original_path, tools)
         check_cancel()
+        generated = original_path.with_name("unadjusted.pdf")
         final = original_path.with_name("hybrid.pdf")
         try:
             generate_from_file(str(base), payload, flavor="factur-x", level="en16931",
                                check_xsd=False, check_schematron=False, afrelationship="alternative",
-                               output_pdf_file=str(final), pdf_metadata={"title": "E-Rechnung"})
+                               output_pdf_file=str(generated), pdf_metadata={"title": "E-Rechnung"})
         except (OSError, ValueError, PdfReadError, TypeError) as exc:
             raise InvoiceError("Hybrid: CII konnte nicht eingebettet werden.") from exc
+        _compatible_xmp(generated, final)
         verified = final.read_bytes()
         check_attachment(final, payload)
         if not pdfa_valid(final, tools):

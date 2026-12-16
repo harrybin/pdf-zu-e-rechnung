@@ -13,11 +13,24 @@ from e_rechnung.cii import XmlValidator, cii_bytes
 from e_rechnung.invoice import InvoiceError, reconcile
 from e_rechnung.extract import geometry
 from e_rechnung.pdf import (
-    PdfSource, PdfTools, _compare, check_attachment, export, pdfa_valid, preview_page, publish,
+    PdfSource, PdfTools, _compare, _compatible_xmp, check_attachment, export, pdfa_valid, preview_page, publish,
     recover_work,
 )
 
 RUNTIME = Path(os.environ.get("ERECHNUNG_RESOURCES", ".runtime")).resolve()
+
+
+def test_compatible_xmp_rejects_unexpected_structure_without_output(tmp_path):
+    source = tmp_path / "synthetic.pdf"
+    destination = tmp_path / "result.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    writer.xmp_metadata = b"<unexpected/>"
+    with source.open("wb") as stream:
+        writer.write(stream)
+    with pytest.raises(InvoiceError, match="unerwartete Struktur"):
+        _compatible_xmp(source, destination)
+    assert not destination.exists()
 
 
 def test_fidelity_text_comparison_ignores_pdf_content_stream_order(tmp_path):
@@ -172,6 +185,8 @@ def test_verified_hybrid_and_cii(draft, sample, tmp_path):
     hybrid = export(source, draft, tmp_path, validator, xml_only=False,
                     review=synthetic_visual_check, **options)
     assert hybrid.pdfa is True and pdfa_valid(hybrid.path, tools)
+    metadata = PdfReader(hybrid.path).trailer["/Root"]["/Metadata"].get_object().get_data()
+    assert b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' in metadata
     check_attachment(hybrid.path, cii.path.read_bytes())
     with pytest.raises(InvoiceError, match="weicht ab"):
         check_attachment(hybrid.path, b"wrong")

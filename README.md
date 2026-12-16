@@ -40,6 +40,8 @@ In VS Code **Terminal > Run Task > Start PDF zu E-Rechnung** wählen.
 
 Für **Hybrid-PDF** zusätzlich Java, die [veraPDF-CLI 1.30.4](https://software.verapdf.org/releases/1.30/) und für gewöhnliche PDFs einen getrennt installierten [Ghostscript 10.08.1](https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/tag/gs10081) samt lokalem sRGB-ICC-Profil bereitstellen. Die Werkzeuge werden nicht mitgeliefert; `.runtime` ist ein lokaler Entwicklungsordner und wird nicht veröffentlicht. Bei eigener Installation die absoluten lokalen Pfade über `ERECHNUNG_VERAPDF_JAR`, `ERECHNUNG_GHOSTSCRIPT` und `ERECHNUNG_ICC` setzen; `ERECHNUNG_JAVA` ist optional, wenn Java im `PATH` steht. Die veraPDF-JAR sowie die Ghostscript-Dateien und das ICC-Profil müssen dem SHA-256 im [Ressourcenmanifest](src/e_rechnung/resources.json) entsprechen; per Variable gesetzte eigene Werkzeuge verantwortet der Anwender. `.runtime` wird im Startordner oder im Projektordner gesucht, alternativ `ERECHNUNG_RESOURCES` setzen. Bei fehlendem oder fehlerhaftem Werkzeug wird kein Hybrid-PDF ausgegeben.
 
+Die XMP-Metadaten deklarieren den RDF-Namespace auch direkt am RDF-Element, damit ältere Prüfprogramme das PDF/A-3-Profil erkennen. Bereits erzeugte Dateien werden nicht geändert; für die kompatible Fassung den Beleg erneut in einen anderen Ausgabeordner exportieren.
+
 ### macOS (Apple Silicon, noch nicht abgenommen)
 
 Python 3.13 mit Tk, `uv` und für Hybrid zusätzlich lokales Java, veraPDF und einen separat installierten nativen Ghostscript-Pfad samt ICC verwenden. Aus dem Projektordner:
