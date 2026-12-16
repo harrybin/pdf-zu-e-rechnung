@@ -1193,13 +1193,21 @@ class Desktop:
 
     def clear_field(self) -> None:
         """Clear a field without confirming or learning the displayed proposal."""
-        doc, index, key = self._selected_field()
-        (doc.draft.header if index < 0 else doc.draft.lines[index]).pop(key, None)
-        if index < 0:
-            doc.ignored.add(key)
-            doc.learned_ignored.discard(key)
-            doc.empty_ignored.discard(key)
-        self._draft_changed(doc, f"{index}:{key}")
+        selected = self.fields.selection()
+        if not selected:
+            raise InvoiceError("Zuerst ein Feld auswählen.")
+        doc = self._document()
+        for item in selected:
+            index_text, key = item.split(":")
+            index = int(index_text)
+            (doc.draft.header if index < 0 else doc.draft.lines[index]).pop(key, None)
+            if index < 0:
+                doc.ignored.add(key)
+                doc.learned_ignored.discard(key)
+                doc.empty_ignored.discard(key)
+        self._draft_changed(doc, selected[0] if len(selected) == 1 else None)
+        if len(selected) > 1:
+            self.fields.selection_set(selected)
 
     def confirm_unique(self) -> None:
         """Confirm shown single candidates for the selected invoice, never ambiguities."""
@@ -1275,15 +1283,36 @@ class Desktop:
 
     def remove_line(self) -> None:
         """Explicitly remove a position and its aligned proposal, if present."""
-        doc, index, _ = self._selected_field()
-        if index < 0:
-            raise InvoiceError("Feld in der zu entfernenden Position auswählen.")
-        if messagebox.askyesno("Position entfernen", f"Position {index + 1} entfernen?",
-                               parent=self.root):
-            doc.draft = Draft(doc.draft.header, doc.draft.lines[:index] + doc.draft.lines[index + 1:])
-            if doc.review is not None and index < len(doc.review.lines):
+        selected = self.fields.selection()
+        if not selected:
+            raise InvoiceError("Felder der zu entfernenden Position auswählen.")
+        doc = self._document()
+        positions = set()
+        for item in selected:
+            index_text, _ = item.split(":")
+            index = int(index_text)
+            if index < 0:
+                raise InvoiceError("Nur Positionsfelder zum Entfernen auswählen.")
+            if index >= len(doc.draft.lines):
+                raise InvoiceError("Ausgewählte Position nicht mehr vorhanden; Beleg neu laden.")
+            positions.add(index)
+        ordered = sorted(positions)
+        label = "Position" if len(ordered) == 1 else "Positionen"
+        numbers = ", ".join(str(index + 1) for index in ordered)
+        if messagebox.askyesno(
+            "Position entfernen", f"{label} {numbers} entfernen?", parent=self.root
+        ):
+            doc.draft = Draft(
+                doc.draft.header,
+                tuple(line for index, line in enumerate(doc.draft.lines) if index not in positions),
+            )
+            if doc.review is not None:
                 old = doc.review
-                doc.review = type(old)(old.header, old.lines[:index] + old.lines[index + 1:], old.notes)
+                doc.review = type(old)(
+                    old.header,
+                    tuple(line for index, line in enumerate(old.lines) if index not in positions),
+                    old.notes,
+                )
             self._draft_changed(doc)
 
     def show_text(self) -> None:

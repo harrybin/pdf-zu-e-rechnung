@@ -117,6 +117,52 @@ def test_confirm_selected_fields_applies_one_validated_value_to_each():
     assert "BT-3" not in doc.draft.header
 
 
+def test_remove_selected_positions_deduplicates_fields_and_rejects_header_fields(monkeypatch):
+    original_lines = (
+        {"BT-129": Value("1", Origin("manual"), Status.CONFIRMED)},
+        {"BT-129": Value("2", Origin("manual"), Status.CONFIRMED)},
+        {"BT-129": Value("3", Origin("manual"), Status.CONFIRMED)},
+    )
+    review_lines = (
+        {"BT-129": FieldReview(Status.MISSING)},
+        {"BT-129": FieldReview(Status.SUGGESTED, (
+            Candidate("2", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label"),
+        ))},
+        {"BT-129": FieldReview(Status.AMBIGUOUS)},
+    )
+    doc = Document(Path("synthetic.pdf"))
+    doc.draft = Draft({}, original_lines)
+    doc.review = Review({}, review_lines, ())
+
+    class Selection:
+        selected = ("-1:BT-1",)
+
+        def selection(self):
+            return self.selected
+
+    fields = Selection()
+    app = SimpleNamespace(
+        fields=fields,
+        _document=lambda: doc,
+        _draft_changed=lambda _doc: None,
+        root=None,
+    )
+    confirmations = []
+    monkeypatch.setattr(
+        "e_rechnung.desktop.messagebox.askyesno",
+        lambda _title, text, **_kwargs: confirmations.append(text) or True,
+    )
+    with pytest.raises(InvoiceError, match="Nur Positionsfelder"):
+        Desktop.remove_line(app)
+    assert not confirmations
+
+    fields.selected = ("0:BT-129", "0:BT-131", "2:BT-152")
+    Desktop.remove_line(app)
+    assert confirmations == ["Positionen 1, 3 entfernen?"]
+    assert doc.draft.lines == (original_lines[1],)
+    assert doc.review.lines == (review_lines[1],)
+
+
 @pytest.mark.ui
 def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
     root = TkinterDnD.Tk()
@@ -438,14 +484,18 @@ def test_selected_fields_confirm_only_unambiguous_values(sample, tmp_path):
         with pytest.raises(InvoiceError, match="eindeutige"):
             app.confirm_field()
         assert "BT-9" not in doc.draft.header
-        with pytest.raises(InvoiceError, match="genau ein Feld"):
-            app.clear_field()
+        app.clear_field()
+        assert "BT-9" not in doc.draft.header and "BT-35" not in doc.draft.header
+        assert {"BT-9", "BT-35"} <= doc.ignored
+        assert set(app.fields.selection()) == {"-1:BT-9", "-1:BT-35"}
         app.fields.selection_set(("0:BT-152", "1:BT-152"))
         root.update()
         assert str(app.entry.cget("state")) != "disabled"
         app.value.set("19")
         app.confirm_field()
         assert all(line["BT-152"].text == "19" for line in doc.draft.lines)
+        app.clear_field()
+        assert all("BT-152" not in line for line in doc.draft.lines)
     finally:
         root.destroy()
 
