@@ -12,7 +12,7 @@ import pytest
 from e_rechnung.batch import Document, chosen
 from e_rechnung.extract import (
     Candidate, FieldReview, Review, Row, Word, apply_line_defaults, geometry, improves_rule, learn,
-    learn_defaults, learn_selected, map_region, proposals,
+    learn_defaults, learn_selected, map_region, proposals, rule_gaps,
 )
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import (
@@ -173,6 +173,66 @@ def test_learned_amount_table_replays_changed_rows_without_ai(tmp_path):
     broken = deepcopy(confirmed)
     broken["lines"][0]["amount_rows"]["stop"] = ["Page"]
     assert not improves_rule(before, broken, (rows, changed))
+
+
+def test_variable_address_block_and_total_page_are_mapped_by_one_rule(tmp_path):
+    def row(y, *cells, page=1):
+        return Row(page, tuple(Word(text, (x, y, x + .08, y + .01)) for x, text in cells))
+
+    def invoice(address, total_page):
+        return (
+            row(.05, (.05, "Test Seller")),
+            row(.1, (.05, "BILL TO"), (.2, "Buyer AG")),
+            *(row(.12 + .02 * index, (.2, text)) for index, text in enumerate(address)),
+            row(.3, (.05, "SUBJECT"), (.2, "October")),
+            row(.2, (.6, "Total Invoiced"), (.8, "119,00"), page=total_page),
+        )
+
+    mapping = parse_mapping(json.dumps({
+        "version": 1,
+        "selector": {"issuer": {"page": 1, "box": [0, .04, .4, .07], "text": "Test Seller"},
+                     "anchors": [{"page": 1, "box": [0, .09, .15, .12], "text": "BILL TO"}]},
+        "fields": {
+            "BT-27": {"page": 1, "box": [0, .04, .4, .07], "parser": "text"},
+            "BT-50": {"page": 1, "box": [.15, .115, .6, .29], "parser": "text",
+                      "select": "before-postcode"},
+            "BT-53": {"page": 1, "box": [.15, .115, .6, .29], "parser": "postcode-de",
+                      "select": "first"},
+            "BT-52": {"page": 1, "box": [.15, .115, .6, .29], "parser": "city-de", "select": "first"},
+            "BT-112": {"page": 1, "page_end": 2, "box": [.55, 0, 1, 1], "anchor": "Total Invoiced",
+                       "parser": "decimal-comma"},
+        },
+        "lines": [],
+    }).encode())
+    short = invoice(["Main St. 1", "12345 Berlin"], 1)
+    long = invoice(["Attn. Purchasing", "Dock 7", "54321 Hamburg", "Delivery", "99999 Elsewhere"], 2)
+
+    def found(rows, rules=(), imported=None):
+        review = proposals(rows, rules, imported)
+        return {key: [c.text for c in review.header[key].candidates]
+                for key in ("BT-50", "BT-52", "BT-53", "BT-112")}
+
+    assert found(short, imported=mapping) == {
+        "BT-50": ["Main St. 1"], "BT-52": ["Berlin"], "BT-53": ["12345"], "BT-112": ["119"]}
+    assert found(long, imported=mapping) == {
+        "BT-50": ["Dock 7"], "BT-52": ["Hamburg"], "BT-53": ["54321"], "BT-112": ["119"]}
+    assert found(invoice(["12345 Berlin"], 3), imported=mapping) == {
+        "BT-50": [], "BT-52": ["Berlin"], "BT-53": ["12345"], "BT-112": []}
+
+    preview = proposals(short, imported=mapping)
+    draft = Draft({key: chosen(field.candidates[0].text, field)
+                   for key, field in preview.header.items() if len(field.candidates) == 1}, ())
+    store = RuleStore(tmp_path / "address.sqlite")
+    store.remember(learn(short, preview, draft, mapping, confirmed_only=True))
+    [(_, saved)] = store.list()
+    assert saved["fields"]["BT-50"]["select"] == "before-postcode"
+    assert found(long, [saved])["BT-50"] == ["Dock 7"]
+    assert proposals(long, [saved]).header["BT-112"].state == Status.CONFIRMED
+    assert rule_gaps(long, mapping) < rule_gaps(long, {**mapping, "fields": {}})
+    assert rule_gaps((row(.05, (.05, "Other Seller")),), mapping) is None
+    with pytest.raises(InvoiceError):
+        parse_mapping(json.dumps({**mapping, "fields": {"BT-112": {
+            **mapping["fields"]["BT-112"], "page": 2, "page_end": 1}}}).encode())
 
 
 def test_learned_omissions_are_scoped_and_never_hide_a_value(sample, tmp_path):

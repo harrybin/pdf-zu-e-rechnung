@@ -25,9 +25,11 @@
         "additionalProperties": false,
         "properties": {
           "page": {"$ref": "#/$defs/page"},
+          "page_end": {"$ref": "#/$defs/page"},
           "box": {"$ref": "#/$defs/box"},
           "anchor": {"$ref": "#/$defs/literal"},
-          "parser": {"$ref": "#/$defs/parser"}
+          "parser": {"$ref": "#/$defs/parser"},
+          "select": {"enum": ["first", "before-postcode"]}
         }
       }
     },

@@ -31,7 +31,7 @@ from .cii import XmlValidator, manifest
 from .extract import (
     Box, Candidate, FieldReview, Review, apply_line_defaults, improves_rule, learn, learn_defaults, learn_selected,
     map_region, matches,
-    merge_ai_suggestions, proposals,
+    merge_ai_suggestions, proposals, rule_gaps,
 )
 from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, canonical
 from .mappings import (
@@ -1706,6 +1706,9 @@ class Desktop:
                 return
             failures = []
             proposed = 0
+            # Every batch rule is replayed locally on every PDF; the best-covering rule wins.
+            pool = list({mapping_bytes(s.mapping): s.mapping for s in suggestions
+                         if not isinstance(s, InvoiceError) and s.mapping is not None}.values())
             for index, ((doc, item), suggestion) in enumerate(zip(inputs, suggestions, strict=True), 1):
                 if self.cancel.is_set():
                     return
@@ -1713,29 +1716,25 @@ class Desktop:
                     if isinstance(suggestion, InvoiceError):
                         raise suggestion
                     item.source.unchanged()
-                    mapping = suggestion.mapping
-                    rejected = mapping is not None and not matches(doc.rows, mapping)
-                    if mapping is None or rejected:
-                        mapping = doc.imported
+                    own = mapping_bytes(suggestion.mapping) if suggestion.mapping is not None else None
+                    scored = sorted(
+                        (gaps, mapping_bytes(candidate) != own, position, candidate)
+                        for position, candidate in enumerate(pool)
+                        if (gaps := rule_gaps(doc.rows, candidate)) is not None
+                    )
+                    mapping = scored[0][3] if scored else doc.imported
                     review = proposals(doc.rows, relevant, mapping)
                     notes = list(review.notes)
-                    if rejected:
-                        notes.append("KI-Mapping passt nicht eindeutig und wurde nicht übernommen.")
-                    elif suggestion.mapping is None:
-                        notes.append("KI lieferte keine wiederverwendbare Layoutregel für dieses PDF.")
+                    if not scored:
+                        notes.append("KI-Mapping passt nicht eindeutig und wurde nicht übernommen."
+                                     if own is not None else
+                                     "KI lieferte keine wiederverwendbare Layoutregel für dieses PDF.")
                     else:
-                        replay = proposals(doc.rows, imported=suggestion.mapping)
-                        unresolved = sum(
-                            field.required and len(fields[key].candidates) != 1
-                            for definitions, fields in (
-                                (HEADER, replay.header), *((LINE, line) for line in replay.lines),
-                            )
-                            for key, field in definitions.items()
-                        )
-                        if unresolved or not replay.lines:
-                            notes.append(f"Lokaler Regeltest ohne KI-Feldwerte: "
-                                         f"{unresolved} Pflichtfeld(er) nicht eindeutig, "
-                                         f"{len(replay.lines)} Position(en).")
+                        if scored[0][1]:
+                            notes.append("Regel eines anderen Stapel-PDFs deckt dieses PDF besser ab.")
+                        notes.append(f"Lokaler Regeltest ohne KI-Feldwerte: {scored[0][0]} "
+                                     "Pflichtangabe(n) nicht eindeutig." if scored[0][0] else
+                                     "Lokaler Regeltest: Regel findet alle Pflichtangaben ohne KI.")
                     if any(doc.draft.lines) and doc.review is not None:
                         notes.append("Bestehende Positionen bleiben unverändert; KI-Tabelle prüfen.")
                         review = Review(review.header, doc.review.lines, review.notes)

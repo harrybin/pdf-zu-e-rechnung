@@ -52,10 +52,17 @@ class Selector(TypedDict):
 
 
 class Rule(Region):
-    """A field crop, optionally extracting only after a stable literal label."""
+    """A field crop, optionally extracting only after a stable literal label.
 
+    ``page_end`` repeats the crop on following pages; ``select`` picks one row of a
+    variable-height block: the first parseable row or the row before the first
+    German postcode row.
+    """
+
+    page_end: NotRequired[int]
     anchor: NotRequired[str]
     parser: str
+    select: NotRequired[str]
 
 
 class Column(TypedDict):
@@ -163,6 +170,8 @@ def parse_mapping(data: bytes) -> Mapping:
             raise InvoiceError("Mapping: Unbekanntes Kopffeld.")
         _parser(rule["parser"], HEADER[key].parser)
         _box(rule["box"])
+        if rule.get("page_end", rule["page"]) < rule["page"]:
+            raise InvoiceError("Mapping: Seitenbereich läuft rückwärts.")
         if "anchor" in rule:
             _literal(rule["anchor"])
     for key, value in mapping.get("defaults", {}).items():

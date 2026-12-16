@@ -573,27 +573,35 @@ def proposals(
         for key, value in mapping.get("defaults", {}).items():
             (header_defaults if key in HEADER else line_defaults).setdefault(key, []).append(value)
         for key, rule in mapping["fields"].items():
+            crops = [(row, crop) for row in rows
+                     if rule["page"] <= row.page <= rule.get("page_end", rule["page"])
+                     and (crop := _slice(row, rule["box"]))]
+            select = rule.get("select")
+            if select == "before-postcode":
+                postcode = next((index for index, (_, crop) in enumerate(crops)
+                                 if _possibilities(crop.text, "postcode-de")), 0)
+                crops = crops[postcode - 1:postcode] if postcode else []
             hits = []
-            for row in rows:
-                if row.page != rule["page"] or not (crop := _slice(row, rule["box"])):
-                    continue
+            for row, crop in crops:
                 raw = _after(crop.text, rule["anchor"]) if "anchor" in rule else crop.text
                 hits.extend(_propose(raw, rule["parser"], row, kind, 5 if kind == "learned" else 4,
                                      "Aussteller, Layout, Region und Format", rule.get("anchor")))
-                # Anchor-less learned regions (e.g. remembered imports) stay a suggestion.
-                if len(hits) != 1 and kind == "learned" or kind == "learned" and "anchor" not in rule:
-                    hits = [Candidate(hit.text, Origin("imported", hit.source.page, hit.source.box),
-                                      hit.score, "Gelernte Regel: bitte bestätigen"
-                                      if len(hits) == 1 else "Gelernte Regel nicht eindeutig",
-                                      hit.anchor) for hit in hits]
-                if (kind == "learned" and len(hits) == 1
-                        and rule["parser"] in PARSER_FAMILY and rule.get("anchor")):
-                    # The locally confirmed parser resolves locale ambiguity at that exact site.
-                    hit = hits[0]
-                    head[key] = [c for c in head[key] if not (
-                        c.source.kind == "label" and c.source.page == hit.source.page
-                        and c.source.box == hit.source.box and c.anchor == hit.anchor
-                    )]
+                if select == "first" and hits:
+                    break
+            # Anchor-less learned regions (e.g. remembered imports) stay a suggestion.
+            if len(hits) != 1 and kind == "learned" or kind == "learned" and "anchor" not in rule:
+                hits = [Candidate(hit.text, Origin("imported", hit.source.page, hit.source.box),
+                                  hit.score, "Gelernte Regel: bitte bestätigen"
+                                  if len(hits) == 1 else "Gelernte Regel nicht eindeutig",
+                                  hit.anchor) for hit in hits]
+            if (kind == "learned" and len(hits) == 1
+                    and rule["parser"] in PARSER_FAMILY and rule.get("anchor")):
+                # The locally confirmed parser resolves locale ambiguity at that exact site.
+                hit = hits[0]
+                head[key] = [c for c in head[key] if not (
+                    c.source.kind == "label" and c.source.page == hit.source.page
+                    and c.source.box == hit.source.box and c.anchor == hit.anchor
+                )]
             head[key].extend(hits)
         if mapping["lines"]:
             mapped_lines = []
@@ -654,6 +662,18 @@ def proposals(
             notes.append(f"Seite(n) {', '.join(map(str, uncovered))} ohne Tabellenkopf: "
                          "dort stehende Positionen wurden nicht übernommen – prüfen.")
     return Review({key: _rank(value) for key, value in head.items()}, tuple(lines), tuple(notes))
+
+
+def rule_gaps(rows: tuple[Row, ...], mapping: Mapping) -> int | None:
+    """Count required fields a rule alone leaves missing or ambiguous; None if it does not match."""
+    if not matches(rows, mapping):
+        return None
+    review = proposals(rows, imported=mapping)
+    required = [key for key, field in LINE.items() if field.required]
+    return (sum(field.required and len(review.header[key].candidates) != 1
+                for key, field in HEADER.items())
+            + sum(len(line[key].candidates) != 1 for line in review.lines for key in required)
+            + (0 if review.lines else len(required)))
 
 
 def improves_rule(before: Mapping, after: Mapping, samples: Iterable[tuple[Row, ...]]) -> bool:
