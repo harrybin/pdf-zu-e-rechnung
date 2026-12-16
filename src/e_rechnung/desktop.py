@@ -21,14 +21,15 @@ from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from .ai import (
     CopilotDeviceCode,
+    VisualInput,
     copilot_device_login,
     mapping_diff,
-    suggest_visual_mapping,
+    suggest_visual_batch,
 )
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
 from .extract import (
-    Box, Candidate, FieldReview, Review, apply_line_defaults, learn, learn_defaults, learn_selected,
+    Box, Candidate, FieldReview, Review, apply_line_defaults, improves_rule, learn, learn_defaults, learn_selected,
     map_region, matches,
     merge_ai_suggestions, proposals,
 )
@@ -254,7 +255,7 @@ class Desktop:
         self.guide_toggle.pack(side=tk.RIGHT)
         disclosure = ttk.Label(
             guide_header, text="Ablauf: PDF → optional KI → Werte prüfen → optional Regel → Export.\n"
-            "KI: PDF-Seitenbilder und passende Zuordnungen werden an GitHub Copilot gesendet.",
+            "KI: Text, mögliche Seitenbilder und passende Regeln des Stapels gehen an GitHub Copilot.",
             padding=(12, 0),
         )
         disclosure.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -1423,9 +1424,22 @@ class Desktop:
         omitted = self._learnable_omissions(doc)
         mapping = learn(doc.rows, doc.review, doc.draft, doc.imported,
                         confirmed_only=True, omitted=omitted)
+        improvement = False
+        if replace is None and doc.imported is not None:
+            existing = self.store.list()
+            same_layout = [(key, previous) for key, previous in existing
+                           if previous["selector"] == mapping["selector"]]
+            if len(same_layout) == 1 and all(previous != mapping for _, previous in existing):
+                key, previous = same_layout[0]
+                if improves_rule(previous, mapping, (item.rows for item in self.documents if item.review)):
+                    replace, improvement = key, True
         action = "Gewählte Regel durch das aktuelle Layout ersetzen?" if replace else (
             "Bestätigte Layoutregeln und den Ausstelleranker lokal speichern?"
         )
+        if improvement:
+            action = ("Geprüfte Verbesserung als neue Version speichern? Auf den passenden "
+                      "Belegen im aktuellen Stapel werden mehr Felder eindeutig erkannt, "
+                      "ohne bisherige eindeutige Ergebnisse zu ändern.")
         if messagebox.askyesno("Zuordnung lokal merken", action + " "
                               f"{len(mapping['fields'])} Kopffelder und "
                               f"{sum(len(table['columns']) for table in mapping['lines'])} "
@@ -1653,58 +1667,95 @@ class Desktop:
             )
 
     def ai_mapping(self) -> None:
-        """Create a local proposal from page images without further dialogs."""
+        """Create separate, unconfirmed proposals with shared batch context."""
         if self.worker is not None:
             raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
-        doc = self._document()
-        if doc.source is None:
-            raise InvoiceError("PDF muss zuerst geprüft werden.")
-        source = doc.source
         relevant = [mapping for _, mapping in self.store.list()]
-        hints = [mapping for mapping in [*doc.manual_mappings.values(), *relevant]
-                 if matches(doc.rows, mapping)]
-        self.busy_status.set("PDF-Seiten werden an GitHub Copilot gesendet…")
+        inputs = [
+            (doc, VisualInput(source, doc.rows, tuple(
+                mapping for mapping in (*doc.manual_mappings.values(), *relevant)
+                if matches(doc.rows, mapping)
+            )))
+            for doc in self.documents if (source := doc.source) is not None and doc.review is not None
+        ]
+        if not inputs:
+            raise InvoiceError("Zuerst mindestens ein PDF mit lesbarem Text laden.")
+        skipped = len(self.documents) - len(inputs)
+        if not messagebox.askyesno(
+            "KI-Zuordnung für den Stapel",
+            f"Text und, wenn das Modell es unterstützt, Seitenbilder von {len(inputs)} geprüften "
+            "PDFs sowie passende Regeln an GitHub Copilot senden? "
+            f"Nicht verarbeitbare PDFs: {skipped}. Nur zustimmen, wenn diese Übertragung zulässig ist.",
+            parent=self.root,
+        ):
+            return
+        self.busy_status.set("KI-Zuordnung für den Stapel läuft…")
         self.ai_progress_text.set("KI-Mapping wird gestartet…")
         self.ai_progress_frame.pack(fill=tk.X, padx=14, before=self.listing)
         self.ai_progress.start(12)
 
         def task() -> None:
             try:
-                suggestion = suggest_visual_mapping(
-                    source, self.cancel,
+                suggestions = suggest_visual_batch(
+                    tuple(item for _, item in inputs), self.cancel,
                     lambda text: self.jobs.put(lambda: self.ai_progress_text.set(text)),
-                    layout_hints=hints,
-                )
-                if self.cancel.is_set():
-                    return
-                source.unchanged()
-                mapping = suggestion.mapping
-                rejected = mapping is not None and not matches(doc.rows, mapping)
-                if mapping is None or rejected:
-                    mapping = doc.imported
-                review = proposals(doc.rows, relevant, mapping)
-                if rejected:
-                    review = Review(
-                        review.header, review.lines,
-                        (*review.notes, "KI-Mapping passt nicht eindeutig und wurde nicht übernommen."),
-                    )
-                if any(doc.draft.lines) and doc.review is not None:
-                    review = Review(
-                        review.header, doc.review.lines,
-                        (*review.notes, "Bestehende Positionen bleiben unverändert; KI-Tabelle prüfen."),
-                    )
-                review = merge_ai_suggestions(
-                    review, doc.draft, suggestion.header, suggestion.lines, suggestion.common_line,
-                )
-                review = apply_line_defaults(
-                    review, doc.rows, [*relevant, *([mapping] if mapping is not None else [])],
                 )
             except InvoiceError as exc:
                 if not self.cancel.is_set():
                     self.jobs.put(lambda error=str(exc): self._ai_error(error))
                 return
-            if not self.cancel.is_set():
-                self.jobs.put(lambda: self._apply_ai_mapping(doc, mapping, review))
+            failures = []
+            proposed = 0
+            for index, ((doc, item), suggestion) in enumerate(zip(inputs, suggestions, strict=True), 1):
+                if self.cancel.is_set():
+                    return
+                try:
+                    if isinstance(suggestion, InvoiceError):
+                        raise suggestion
+                    item.source.unchanged()
+                    mapping = suggestion.mapping
+                    rejected = mapping is not None and not matches(doc.rows, mapping)
+                    if mapping is None or rejected:
+                        mapping = doc.imported
+                    review = proposals(doc.rows, relevant, mapping)
+                    notes = list(review.notes)
+                    if rejected:
+                        notes.append("KI-Mapping passt nicht eindeutig und wurde nicht übernommen.")
+                    elif suggestion.mapping is None:
+                        notes.append("KI lieferte keine wiederverwendbare Layoutregel für dieses PDF.")
+                    else:
+                        replay = proposals(doc.rows, imported=suggestion.mapping)
+                        unresolved = sum(
+                            field.required and len(fields[key].candidates) != 1
+                            for definitions, fields in (
+                                (HEADER, replay.header), *((LINE, line) for line in replay.lines),
+                            )
+                            for key, field in definitions.items()
+                        )
+                        if unresolved or not replay.lines:
+                            notes.append(f"Lokaler Regeltest ohne KI-Feldwerte: "
+                                         f"{unresolved} Pflichtfeld(er) nicht eindeutig, "
+                                         f"{len(replay.lines)} Position(en).")
+                    if any(doc.draft.lines) and doc.review is not None:
+                        notes.append("Bestehende Positionen bleiben unverändert; KI-Tabelle prüfen.")
+                        review = Review(review.header, doc.review.lines, review.notes)
+                    review = merge_ai_suggestions(
+                        Review(review.header, review.lines, tuple(notes)),
+                        doc.draft, suggestion.header, suggestion.lines, suggestion.common_line,
+                    )
+                    review = apply_line_defaults(
+                        review, doc.rows, [*relevant, *([mapping] if mapping is not None else [])],
+                    )
+                except InvoiceError as exc:
+                    failures.append(f"Stapelbeleg {index}: {exc}")
+                    continue
+                proposed += 1
+                self.jobs.put(lambda d=doc, m=mapping, r=review: self._apply_ai_mapping(d, m, r))
+            self.jobs.put(lambda: self.busy_status.set(
+                f"KI-Vorschläge für {proposed} von {len(inputs)} geprüften PDFs; {skipped} nicht verarbeitet."
+            ))
+            if failures:
+                self.jobs.put(lambda: self._ai_error("\n".join(failures)))
         def guarded_task() -> None:
             try:
                 task()
@@ -1736,7 +1787,7 @@ class Desktop:
         ttk.Label(
             window,
             text=("Bei Bedarf bei GitHub anmelden. Das KI-Mapping startet direkt "
-                  "über den Hauptbutton und sendet PDF-Seitenbilder an GitHub Copilot."),
+                  "über den Hauptbutton und sendet PDF-Text und mögliche Seitenbilder an GitHub Copilot."),
             wraplength=650,
             justify=tk.LEFT,
         ).grid(row=0, column=0, columnspan=3, sticky=tk.W, padx=8, pady=8)

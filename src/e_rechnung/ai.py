@@ -18,6 +18,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pypdfium2 as pdfium
 
+from .extract import Row
 from .invoice import HEADER, LINE, InvoiceError, canonical
 from .mappings import Mapping, mapping_bytes, parse_mapping
 from .pdf import MAX_RENDER_PIXELS, PdfSource, _PDFIUM
@@ -72,6 +73,37 @@ VISION_PROMPT = (
     "Angaben, die für alle Positionen gelten oder als gemeinsame Annahme vorgeschlagen werden)."
 )
 MAX_VISION_BYTES = 20 * 1024 * 1024
+BATCH_PROMPT = VISION_PROMPT + (
+    "\nFür den Stapel gilt das Antwortformat auf Dokumentebene: genau ein JSON-Objekt "
+    "mit Schlüssel documents und optional rules. Darin pro eingehender Dokument-ID genau ein Eintrag mit "
+    "mapping, notes und values wie oben. Identische Regeln nur einmal in rules unter "
+    "einer Kennung wie R1 ausgeben und in mapping dann diese Kennung als String verwenden. "
+    "Auch bei gleichem Layout die Werte je Dokument "
+    "getrennt ausgeben; nie Werte aus anderen PDFs übernehmen. Das Textlayout enthält "
+    "je Zeile Gruppen [x0, y0, x1, y1, Text]; rules_by_id enthält die im Dokument "
+    "referenzierten layout_hints. Zeitenachweise und Belege "
+    "hinter der Hauptrechnung sind Anlagen, keine Rechnungspositionen. "
+    "Lerne gemeinsame stabile Layoutanker und vergleiche die mitgesendeten Bestandsregeln "
+    "mit allen passenden Beispielen. Gib eine vollständige, wiederverwendbare Regel pro "
+    "Dokument zurück, wenn sie sich mit dem Schema ausdrücken lässt. Ersetze fixe "
+    "Positionszahlen durch eine Tabelle; verwende amount_rows für Layouts, in denen "
+    "AMOUNT eine neue Position markiert und eine reine Textzeile die Beschreibung fortsetzt. "
+    "Nenne in amount_rows.stop sichtbare Zeilenanfänge hinter der Tabelle (z. B. NOTES oder Page); "
+    "der Tabellenbereich muss den Stopp einschließen. quantity_unit nur angeben, wenn sie "
+    "für alle Zeilen mit ausgewiesener Menge gilt. Nutze postcode-de und city-de für "
+    "Zeilen der Form '12345 Ort', currency-label für einen Währungscode in Klammern nach "
+    "dem Anker. Nur ausdrücklich vom Schema erlaubte defaults einsetzen. Bei eindeutiger "
+    "Überweisung mit Verkäufer-IBAN kann 30 als ungeprüfter Standard vorgeschlagen werden; "
+    "kein SEPA-Merkmal raten. Ein Standardsteuersatz ist nur eine prüfbedürftige Annahme "
+    "für ein eindeutig einheitlich besteuertes Layout, nie ein Ersatz für widersprechende Angaben. "
+    "RATE ist unter DETAILS der Einzelpreis, nicht der Steuersatz. Bei leerer QTY und RATE "
+    "einer Pauschale: Menge 1, Einzelpreis gleich AMOUNT, Einheit C62; bei ausgewiesener "
+    "Menge, leerer RATE und AMOUNT exakt null: Einzelpreis null. Nutze C62 nicht als "
+    "Ersatz für unbekannte Einheiten bei ausgewiesener Menge. Bei fehlender eindeutiger "
+    "Regel trotzdem belegspezifische Werte ausgeben und die Regellücke benennen. "
+    "Verwende Bestellnummern nicht als Käuferreferenz und die Lieferadresse nicht als "
+    "Rechnungsanschrift, wenn BILL TO eine andere Anschrift ausweist."
+)
 
 
 @dataclass(frozen=True)
@@ -91,6 +123,13 @@ class VisualSuggestion:
     header: dict[str, str]
     lines: tuple[dict[str, str], ...]
     common_line: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class VisualInput:
+    source: PdfSource
+    rows: tuple[Row, ...]
+    layout_hints: tuple[Mapping, ...]
 
 
 @dataclass(frozen=True)
@@ -234,7 +273,11 @@ def _copilot_suggestion(model: str, content: str) -> str:
     return _run_copilot(fetch())
 
 
-def _render_invoice(source: PdfSource, cancel: Event) -> list[bytes]:
+class VisionLimit(InvoiceError):
+    """The PDF snapshot is valid but its rendered images exceed the budget."""
+
+
+def _render_invoice(source: PdfSource, cancel: Event, budget: int = MAX_VISION_BYTES) -> list[bytes]:
     """Render the checked snapshot in memory without writing invoice images to disk."""
     data = source.unchanged()
     images: list[bytes] = []
@@ -246,14 +289,15 @@ def _render_invoice(source: PdfSource, cancel: Event) -> list[bytes]:
                 with closing(document[index]) as page:
                     width, height = page.get_size()
                     if width <= 0 or height <= 0 or width * height * 2.25 > MAX_RENDER_PIXELS:
-                        raise InvoiceError("PDF-Seite ist für das KI-Mapping zu groß.")
+                        raise VisionLimit("PDF-Seite ist für das KI-Mapping zu groß.")
                     with closing(page.render(scale=1.5, rev_byteorder=True)) as bitmap:
                         image = bitmap.to_pil()
                         with BytesIO() as output:
                             image.save(output, format="PNG")
                             images.append(output.getvalue())
-                if sum(map(len, images)) > MAX_VISION_BYTES:
-                    raise InvoiceError("PDF-Seitenbilder überschreiten 20 MiB.")
+                budget -= len(images[-1])
+                if budget < 0:
+                    raise VisionLimit("PDF-Seitenbilder überschreiten das Bildbudget.")
     except InvoiceError:
         raise
     except (pdfium.PdfiumError, ValueError, OSError) as exc:
@@ -261,84 +305,153 @@ def _render_invoice(source: PdfSource, cancel: Event) -> list[bytes]:
     return images
 
 
-def suggest_visual_mapping(
-    source: PdfSource, cancel: Event, on_progress: Callable[[str], None] = lambda _: None,
-    *, layout_hints: list[Mapping] | None = None,
-) -> VisualSuggestion:
-    """Request a mapping from image-capable Copilot using the selected PDF's page images."""
-    on_progress("PDF-Seiten werden für Copilot vorbereitet…")
-    images = _render_invoice(source, cancel)
-    schema = json.loads(
-        files("e_rechnung").joinpath("mapping-v1.schema.json").read_text(encoding="utf-8")
-    )
-    fields = {
-        group: {
-            key: {"label": field.label, "parser": field.parser,
-                  "required": field.required, "rule": field.rule}
-            for key, field in definitions.items()
-        }
-        for group, definitions in (("header", HEADER), ("lines", LINE))
-    }
-    hints = []
-    seen = set()
-    for hint in layout_hints or []:
-        body = mapping_bytes(parse_mapping(mapping_bytes(hint)))
-        if body not in seen:
-            hints.append(json.loads(body))
-            seen.add(body)
-    content = json.dumps(
-        {"mapping_schema": schema, "field_rules": fields, "layout_hints": hints},
-        ensure_ascii=False, separators=(",", ":"),
-    )
+type LayoutSpan = tuple[float, float, float, float, str]
+
+
+def _layout_text(rows: tuple[Row, ...]) -> dict[int, list[list[LayoutSpan]]]:
+    pages: dict[int, list[list[LayoutSpan]]] = {}
+    for row in rows:
+        groups: list[LayoutSpan] = []
+        right = 0.0
+        for word in row.words:
+            x0, y0, x1, y1 = (round(coord, 4) for coord in word.box)
+            if not groups or word.box[0] - right > .014:
+                groups.append((x0, y0, x1, y1, word.text))
+            else:
+                gx0, gy0, gx1, gy1, text = groups[-1]
+                groups[-1] = (gx0, min(gy0, y0), max(gx1, x1), max(gy1, y1), text + " " + word.text)
+            right = max(right, word.box[2])
+        pages.setdefault(row.page, []).append(groups)
+    return pages
+
+
+def suggest_visual_batch(
+    documents: tuple[VisualInput, ...], cancel: Event,
+    on_progress: Callable[[str], None],
+) -> tuple[VisualSuggestion | InvoiceError, ...]:
+    """Send every inspected document in one context; isolate malformed results by ID."""
+    if not documents:
+        raise InvoiceError("Keine geprüften PDFs für das KI-Mapping vorhanden.")
+    inputs = {}
+    hints: dict[bytes, int] = {}
+    context = _rule_context_schema()
+    for index, document in enumerate(documents, 1):
+        if cancel.is_set():
+            raise InvoiceError("KI-Mapping abgebrochen.")
+        if not document.rows:
+            raise InvoiceError(f"PDF {index}: Kein geprüfter Text für das KI-Mapping.")
+        document.source.unchanged()
+        refs = []
+        for mapping in document.layout_hints:
+            body = mapping_bytes(parse_mapping(mapping_bytes(mapping)))
+            refs.append(hints.setdefault(body, len(hints) + 1))
+        inputs[str(index)] = {"pages": _layout_text(document.rows), "layout_hints": sorted(set(refs))}
+    content = json.dumps({
+        **context, "documents": inputs, "rules_by_id": {i: json.loads(body) for body, i in hints.items()},
+    }, ensure_ascii=False, separators=(",", ":"))
     if len(content.encode("utf-8")) > MAX_CONTEXT_BYTES:
-        raise InvoiceError("Passende Mapping-Hinweise überschreiten 192 KiB; Regeln prüfen.")
+        raise InvoiceError("KI-Stapel überschreitet 192 KiB Textkontext; weniger PDFs auswählen.")
 
     async def fetch() -> str:
-        on_progress("Ein bildfähiges Copilot-Modell wird gesucht…")
         async with _copilot_client() as client:
-            models = await client.list_models()
-            eligible = []
+            models = [model for model in await client.list_models()
+                      if re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", model.id)]
+            if not models:
+                raise InvoiceError("Kein Copilot-Modell für das KI-Mapping verfügbar.")
+
+            def batch_capacity(model) -> tuple[int, int, str]:
+                limits = model.capabilities.limits
+                return (-(limits.max_prompt_tokens or limits.max_context_window_tokens or 0) if limits else 0,
+                        -(limits.max_output_tokens or 0) if limits else 0, model.id)
+
+            models.sort(key=batch_capacity)
+            image_models = {}
             for model in models:
-                capabilities = model.capabilities
-                supports = capabilities.supports
-                limits = capabilities.limits
-                vision = limits.vision if limits else None
-                if (supports and supports.vision is True and vision
-                        and "image/png" in vision.supported_media_types
+                caps = model.capabilities
+                vision = caps.limits.vision if caps.limits else None
+                if caps.supports and caps.supports.vision is True and vision \
+                        and "image/png" in vision.supported_media_types:
+                    image_models[model.id] = vision
+            images: list[tuple[str, bytes]] = []
+            if image_models:
+                on_progress("PDF-Seitenbilder werden für den Stapel vorbereitet…")
+                budget = MAX_VISION_BYTES
+                try:
+                    for index, document in enumerate(documents, 1):
+                        for page, data in enumerate(_render_invoice(document.source, cancel, budget), 1):
+                            images.append((f"Dokument {index} - Seite {page}.png", data))
+                            budget -= len(data)
+                        if not any(len(images) <= vision.max_prompt_images
+                                   for vision in image_models.values()):
+                            images.clear()
+                            break
+                except VisionLimit:
+                    images.clear()
+            eligible = [model_id for model_id, vision in image_models.items() if images
                         and len(images) <= vision.max_prompt_images
-                        and all(len(image) <= vision.max_prompt_image_size for image in images)
-                        and re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", model.id)):
-                    eligible.append(model.id)
-            if not eligible:
-                raise InvoiceError(
-                    "Kein verfügbares Copilot-Bildmodell unterstützt alle PDF-Seiten "
-                    "und deren Bildgrößen."
-                )
+                        and all(len(data) <= vision.max_prompt_image_size for _, data in images)]
             if cancel.is_set():
                 raise InvoiceError("KI-Mapping abgebrochen.")
+            for document in documents:
+                document.source.unchanged()
             attachments = [
-                {"type": "blob", "data": base64.b64encode(image).decode("ascii"),
-                 "mimeType": "image/png", "displayName": f"Seite {index}.png"}
-                for index, image in enumerate(images, 1)
+                {"type": "blob", "data": base64.b64encode(data).decode("ascii"),
+                 "mimeType": "image/png", "displayName": name}
+                for name, data in images if eligible
             ]
             async with await client.create_session(
-                model=sorted(eligible)[0],
-                system_message={"mode": "replace", "content": VISION_PROMPT},
+                model=eligible[0] if eligible else models[0].id,
+                system_message={"mode": "replace", "content": BATCH_PROMPT},
                 tools={"available_tools": []},
                 enable_config_discovery=False,
             ) as session:
-                on_progress("Copilot erstellt das Mapping…")
+                on_progress("Copilot erstellt Werte und Regeln für den Stapel…"
+                            if eligible else "Bildlimit: Copilot nutzt den Text aller geprüften PDFs…")
                 response = await session.send_and_wait(content, attachments=attachments, timeout=120)
-            if response is None:
-                raise InvoiceError("GitHub Copilot lieferte keinen Regelvorschlag.")
-            text = getattr(response.data, "content", None)
+            text = getattr(response.data, "content", None) if response is not None else None
             if not isinstance(text, str) or not text.strip() or getattr(response.data, "tool_requests", None):
                 raise InvoiceError("GitHub Copilot lieferte keinen reinen Text-Regelvorschlag.")
             return text
 
+    on_progress("PDF-Text und Layoutregeln werden vorbereitet…")
     answer = _run_copilot(fetch())
-    on_progress("KI-Mapping wird geprüft…")
-    return _visual_answer(answer)
+    on_progress("KI-Mappings werden geprüft…")
+    payload = _visual_json(answer)
+    if not isinstance(payload, dict) or payload.keys() - {"documents", "rules"} \
+            or not isinstance(results := payload.get("documents"), dict) or results.keys() - inputs.keys():
+        raise InvoiceError("KI-Stapelantwort enthält unerwartete Dokumentkennungen.")
+    shared = payload.get("rules", {})
+    if not isinstance(shared, dict) or len(shared) > len(inputs) \
+            or any(not re.fullmatch(r"R[1-9][0-9]?", key) for key in shared):
+        raise InvoiceError("KI-Stapelantwort enthält ungültige gemeinsame Regelkennungen.")
+    suggestions: list[VisualSuggestion | InvoiceError] = []
+    for index in inputs:
+        try:
+            if index not in results:
+                raise InvoiceError("KI-Antwort für dieses PDF fehlt.")
+            entry = results[index]
+            if isinstance(entry, dict) and isinstance(rule_id := entry.get("mapping"), str) and rule_id in shared:
+                entry = {**entry, "mapping": shared[rule_id]}
+            suggestions.append(_parse_visual_result(entry, keep_values=True))
+        except InvoiceError as exc:
+            suggestions.append(exc)
+    return tuple(suggestions)
+
+
+def _rule_context_schema() -> dict:
+    return {
+        "mapping_schema": json.loads(
+            files("e_rechnung").joinpath("mapping-v1.schema.json").read_text(encoding="utf-8")
+        ),
+        "field_rules": {
+            group: {
+                key: {"label": field.label, "parser": field.parser,
+                      "required": field.required, "rule": field.rule}
+                for key, field in definitions.items()
+            }
+            for group, definitions in (("header", HEADER), ("lines", LINE))
+        },
+    }
 
 
 def copilot_device_login(
@@ -573,7 +686,7 @@ def _answer(text: str) -> AISuggestion:
     return AISuggestion(mapping, safe_notes)
 
 
-def _visual_answer(text: str) -> VisualSuggestion:
+def _visual_json(text: str) -> object:
     try:
         if len(text.encode("utf-8")) > MAX_API_RESPONSE:
             raise InvoiceError("KI-Antwort überschreitet 2 MiB.")
@@ -583,31 +696,39 @@ def _visual_answer(text: str) -> VisualSuggestion:
         )
         if fenced:
             text = fenced.group(1)
-        result = json.loads(text, object_pairs_hook=_strict_object)
+        return json.loads(text, object_pairs_hook=_strict_object)
     except (UnicodeError, ValueError, RecursionError) as exc:
         if isinstance(exc, InvoiceError):
             raise
         raise InvoiceError(
             "KI-Antwort ist kein eindeutiges JSON-Objekt. Bitte erneut versuchen."
         ) from exc
+
+
+def _visual_answer(text: str) -> VisualSuggestion:
+    return _parse_visual_result(_visual_json(text))
+
+
+def _parse_visual_result(result: object, *, keep_values: bool = False) -> VisualSuggestion:
     if not isinstance(result, dict) or set(result) != {"mapping", "notes", "values"}:
         raise InvoiceError("KI-Antwort hat nicht das erwartete Format.")
-    if result["mapping"] is None:
-        notes = result["notes"]
-        if (not isinstance(notes, list) or len(notes) > 8
-                or any(not isinstance(note, str) or len(note) > 500 for note in notes)):
-            raise InvoiceError("KI-Hinweise haben ein ungültiges Format.")
-        safe_notes = tuple(
-            "".join(c for c in note if c in "\t\n" or 32 <= ord(c) < 0xD800
-                    or 0xE000 <= ord(c) <= 0x10FFFF)
-            for note in notes
-        )
-        mapping = None
-    else:
-        parsed = _answer(json.dumps(
-            {"mapping": result["mapping"], "notes": result["notes"]}, ensure_ascii=False,
-        ))
-        mapping, safe_notes = parsed.mapping, parsed.notes
+    notes = result["notes"]
+    if (not isinstance(notes, list) or len(notes) > 8
+            or any(not isinstance(note, str) or len(note) > 500 for note in notes)):
+        raise InvoiceError("KI-Hinweise haben ein ungültiges Format.")
+    safe_notes = tuple(
+        "".join(c for c in note if c in "\t\n" or 32 <= ord(c) < 0xD800
+                or 0xE000 <= ord(c) <= 0x10FFFF)
+        for note in notes
+    )
+    mapping = None
+    if result["mapping"] is not None:
+        try:
+            mapping = parse_mapping(json.dumps(result["mapping"], ensure_ascii=False).encode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            if not keep_values:
+                raise InvoiceError("KI-Regelvorschlag entspricht nicht Mapping v1.") from exc
+            safe_notes += ("KI-Regelvorschlag entspricht nicht Mapping v1 und wurde verworfen.",)
     values = result["values"]
     if (not isinstance(values, dict) or not {"header", "lines"} <= set(values)
             or set(values) - {"header", "lines", "common_line"}):

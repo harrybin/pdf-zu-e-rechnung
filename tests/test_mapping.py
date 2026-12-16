@@ -11,7 +11,7 @@ import pytest
 
 from e_rechnung.batch import Document, chosen
 from e_rechnung.extract import (
-    Candidate, FieldReview, Review, Row, Word, apply_line_defaults, geometry, learn,
+    Candidate, FieldReview, Review, Row, Word, apply_line_defaults, geometry, improves_rule, learn,
     learn_defaults, learn_selected, map_region, proposals,
 )
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
@@ -98,6 +98,81 @@ def test_manually_confirmed_pdf_value_can_become_a_value_free_rule(sample):
     with pytest.raises(InvoiceError, match="eindeutig im PDF-Text"):
         learn_selected((*rows, number_row), proposals((*rows, number_row)), draft, None,
                        [(-1, "BT-1")])
+
+
+def test_learned_amount_table_replays_changed_rows_without_ai(tmp_path):
+    def row(y, *cells, page=1):
+        return Row(page, tuple(Word(text, (x, y, x + .08, y + .01)) for x, text in cells))
+
+    def invoice(number, amount):
+        return (
+            row(.05, (.05, "Test Seller")),
+            row(.09, (.05, f"Invoice #{number}")),
+            row(.2, (.05, "DETAILS"), (.5, "QTY"), (.65, "RATE"), (.8, "AMOUNT")),
+            row(.24, (.05, "Milestone"), (.8, amount)),
+            row(.26, (.05, "with continuation 2026")),
+            row(.3, (.05, "Non-billable"), (.5, "2,5"), (.8, "0,00")),
+            row(.34, (.05, "Services"), (.5, "2"), (.65, "40,00"), (.8, "80,00")),
+            row(.4, (.05, "NOTES"), (.8, "999,00")),
+            row(.2, (.05, "Attached receipt"), (.8, "125,00"), page=2),
+        )
+
+    rows = invoice("SYN-001", "120,00")
+    mapping = parse_mapping(json.dumps({
+        "version": 1,
+        "selector": {"issuer": {"page": 1, "box": [0, .04, .4, .07], "text": "Test Seller"},
+                     "anchors": [{"page": 1, "box": [0, .19, .4, .22], "text": "DETAILS"}]},
+        "fields": {
+            "BT-1": {"page": 1, "box": [0, .08, .5, .11], "anchor": "Invoice #", "parser": "text"},
+            "BT-27": {"page": 1, "box": [0, .04, .4, .07], "parser": "text"},
+        },
+        "lines": [{
+            "page_start": 1, "page_end": 1, "box": [0, .18, 1, 1], "header": "DETAILS",
+            "amount_rows": {"stop": ["NOTES", "Page"], "quantity_unit": "HUR"},
+            "columns": {
+                "BT-153": {"x": [0, .49], "anchor": "DETAILS", "parser": "text"},
+                "BT-129": {"x": [.49, .63], "anchor": "QTY", "parser": "decimal-comma"},
+                "BT-146": {"x": [.63, .78], "anchor": "RATE", "parser": "decimal-comma"},
+                "BT-131": {"x": [.78, 1], "anchor": "AMOUNT", "parser": "decimal-comma"},
+            },
+        }],
+        "defaults": {"BT-55": "DE", "BT-152": "19"},
+    }).encode())
+
+    def values(fields):
+        return {key: chosen(field.candidates[0].text, field)
+                for key, field in fields.items() if field.candidates}
+
+    preview = proposals(rows, imported=mapping)
+    draft = Draft(values(preview.header), tuple(values(line) for line in preview.lines))
+    confirmed = learn(rows, preview, draft, mapping, confirmed_only=True)
+    store = RuleStore(tmp_path / "amounts.sqlite")
+    store.remember(confirmed)
+    saved = [rule for _, rule in store.list()]
+    assert b"SYN-001" not in mapping_bytes(saved[0])
+
+    changed = invoice("SYN-002", "240,00")
+    replay = proposals(changed, saved)
+    assert replay.header["BT-1"].candidates[0].text == "SYN-002"
+    assert replay.header["BT-55"].state == Status.SUGGESTED
+    expected = [
+        ("1", "1", "C62", "240", "240", "S", "19", "Milestone with continuation 2026"),
+        ("2", "2.5", "HUR", "0", "0", "S", "19", "Non-billable"),
+        ("3", "2", "HUR", "80", "40", "S", "19", "Services"),
+    ]
+    assert [
+        tuple(line[key].candidates[0].text for key in
+              ("BT-126", "BT-129", "BT-130", "BT-131", "BT-146", "BT-151", "BT-152", "BT-153"))
+        for line in replay.lines
+    ] == expected
+    assert not proposals(tuple(row for row in changed if "NOTES" not in row.text), saved).lines
+    before = deepcopy(confirmed)
+    before.pop("defaults")
+    assert improves_rule(before, confirmed, (rows, changed))
+    assert not improves_rule(confirmed, before, (rows, changed))
+    broken = deepcopy(confirmed)
+    broken["lines"][0]["amount_rows"]["stop"] = ["Page"]
+    assert not improves_rule(before, broken, (rows, changed))
 
 
 def test_learned_omissions_are_scoped_and_never_hide_a_value(sample, tmp_path):

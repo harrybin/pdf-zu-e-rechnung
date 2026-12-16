@@ -147,7 +147,8 @@ def _literal_match(text: str, literal: str) -> bool:
 
 
 def _after(text: str, literal: str) -> str:
-    match = re.match(re.escape(literal) + r"(?!\w)", text, re.IGNORECASE)
+    boundary = "" if literal.endswith("#") else r"(?!\w)"
+    match = re.match(re.escape(literal) + boundary, text, re.IGNORECASE)
     return text[match.end():].lstrip(" \t:–-") if match else ""
 
 
@@ -163,6 +164,16 @@ def _slice(row: Row, box: Iterable[float]) -> Row | None:
 
 def _possibilities(raw: str, parser: str) -> tuple[str, ...]:
     raw = raw.strip()
+    if parser in {"postcode-de", "city-de"}:
+        address = re.fullmatch(r"(\d{5})\s+(\D.+)", raw)
+        if not address:
+            return ()
+        raw = address[1 if parser == "postcode-de" else 2]
+    if parser == "currency-label":
+        currency = re.match(r"\(([A-Z]{3})\)(?:\s|$)", raw)
+        if not currency:
+            return ()
+        raw = currency[1]
     result: set[str] = set()
     family = PARSER_FAMILY.get(parser, parser)
     if family == "date" and (match := re.fullmatch(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})", raw)):
@@ -346,7 +357,7 @@ def _layout_issuer(rows: tuple[Row, ...], draft: Draft) -> Mark | None:
 
 
 def _table(
-    rows: tuple[Row, ...], table: Table, kind: Kind, *, strict: bool
+    rows: tuple[Row, ...], table: Table, kind: Kind, *, strict: bool, offset: int = 0,
 ) -> list[dict[str, FieldReview]] | None:
     result = []
     for page in range(table["page_start"], table["page_end"] + 1):
@@ -362,7 +373,14 @@ def _table(
             for column in table["columns"].values()
         ):
             return None
-        for row in region[headers[0] + 1:]:
+        body = region[headers[0] + 1:]
+        if "amount_rows" in table:
+            parsed = _amount_rows(body, table, kind, offset + len(result))
+            if not parsed:
+                return None
+            result.extend(parsed)
+            continue
+        for row in body:
             if not strict and any(_after(row.text, label) for key in ("BT-109", "BT-110", "BT-112", "BT-115")
                                   for label in LABELS[key]):
                 break
@@ -377,6 +395,59 @@ def _table(
             # Keep even unparsed table rows: a wrapped or unclear row must be reviewed.
             if strict or proposals:
                 result.append({key: proposals.get(key, FieldReview(Status.MISSING)) for key in LINE})
+    return result
+
+
+def _amount_rows(body: list[Row], table: Table, kind: Kind, offset: int) -> list[dict[str, FieldReview]] | None:
+    config = table["amount_rows"]
+    columns = table["columns"]
+    groups: list[tuple[Row, dict[str, Row], list[Word]]] = []
+    stopped = False
+    for row in body:
+        if any(row.text.casefold() == label.casefold() or _after(row.text, label)
+               for label in config["stop"]):
+            stopped = True
+            break
+        cells = {key: cell for key, column in columns.items()
+                 if (cell := _slice(row, (column["x"][0], 0, column["x"][1], 1)))}
+        description = cells.get("BT-153")
+        if "BT-131" in cells and description:
+            groups.append((row, cells, list(description.words)))
+        elif set(cells) == {"BT-153"} and description and groups:
+            groups[-1][2].extend(description.words)
+        elif cells:
+            return None
+    if not stopped:
+        return None
+    result = []
+    for number, (row, cells, description_words) in enumerate(groups, offset + 1):
+        cells["BT-153"] = Row(row.page, tuple(description_words))
+        line = {key: FieldReview(Status.MISSING) for key in LINE}
+        for key, cell in cells.items():
+            line[key] = _rank(_propose(cell.text, columns[key]["parser"], cell, kind, 4,
+                                       "Tabellenkopf, Spalte und Format"))
+            if not line[key].candidates:
+                return None
+
+        def assumption(key: str, text: str) -> None:
+            if not line[key].candidates:
+                line[key] = _rank([Candidate(text, Origin("default", row.page, row.box), 0,
+                                             "Tabellenregel: bitte fachlich prüfen")])
+
+        if "BT-126" not in columns:
+            assumption("BT-126", str(number))
+        amounts = line["BT-131"].candidates
+        if len(amounts) == 1 and "BT-146" not in cells:
+            amount = amounts[0].text
+            if "BT-129" not in cells:
+                assumption("BT-129", "1")
+                assumption("BT-146", amount)
+                assumption("BT-130", "C62")
+            elif Decimal(amount) == 0:
+                assumption("BT-146", "0")
+        if "BT-129" in cells and (unit := config.get("quantity_unit")):
+            assumption("BT-130", unit)
+        result.append(line)
     return result
 
 
@@ -445,6 +516,12 @@ def _apply_line_defaults(
                                             "Regel-Standardwert; bitte fachlich prüfen")
                                   for value in values))
                 )
+        rate = updated.get("BT-152", FieldReview(Status.MISSING))
+        if (len(rate.candidates) == 1 and rate.candidates[0].source.kind == "default"
+                and Decimal(rate.candidates[0].text) > 0
+                and not updated.get("BT-151", FieldReview(Status.MISSING)).candidates):
+            updated["BT-151"] = _rank([Candidate("S", Origin("default"), 0,
+                                                  "Positiver Regel-Steuersatz; bitte prüfen")])
         result.append(updated)
     return tuple(result)
 
@@ -519,11 +596,15 @@ def proposals(
                     )]
             head[key].extend(hits)
         if mapping["lines"]:
-            tables = [_table(rows, table, kind, strict=True) for table in mapping["lines"]]
-            if any(table is None for table in tables):
-                notes.append("Tabelle passt nicht: erwarteten Kopf auf jeder Seite prüfen.")
+            mapped_lines = []
+            for table in mapping["lines"]:
+                view = _table(rows, table, kind, strict=True, offset=len(mapped_lines))
+                if view is None:
+                    notes.append("Tabelle passt nicht: Spalten, Zeilen und Seitenende prüfen.")
+                    break
+                mapped_lines.extend(view)
             else:
-                line_views.append([line for table in tables if table is not None for line in table])
+                line_views.append(mapped_lines)
     heuristics = _heuristic_tables(rows)
     lines = line_views[0] if line_views else heuristics
     def line_values(view: list[dict[str, FieldReview]]) -> list:
@@ -555,8 +636,8 @@ def proposals(
             for index in range(count)
         ]
     for key, values in header_defaults.items():
-        if not head[key]:
-            head[key] = _rank(
+        if not head[key] and (key != "BT-81" or len(_rank(head["BT-84"]).candidates) == 1):
+            head[key].extend(
                 Candidate(value, Origin("default"), 0,
                           "Regel-Standardwert; bitte fachlich prüfen")
                 for value in values
@@ -573,6 +654,33 @@ def proposals(
             notes.append(f"Seite(n) {', '.join(map(str, uncovered))} ohne Tabellenkopf: "
                          "dort stehende Positionen wurden nicht übernommen – prüfen.")
     return Review({key: _rank(value) for key, value in head.items()}, tuple(lines), tuple(notes))
+
+
+def improves_rule(before: Mapping, after: Mapping, samples: Iterable[tuple[Row, ...]]) -> bool:
+    """Require more unambiguous fields without changing any previous sample result."""
+    improved = False
+
+    def values(fields: dict[str, FieldReview]) -> dict[str, str]:
+        return {key: field.candidates[0].text for key, field in fields.items()
+                if len(field.candidates) == 1}
+
+    for rows in samples:
+        if not matches(rows, before):
+            continue
+        if not matches(rows, after):
+            return False
+        old, new = proposals(rows, imported=before), proposals(rows, imported=after)
+        if old.lines and len(old.lines) != len(new.lines):
+            return False
+        comparisons = [(values(old.header), values(new.header))]
+        comparisons.extend((values(first), values(second)) for first, second in zip(old.lines, new.lines))
+        if any(previous.items() - updated.items() for previous, updated in comparisons):
+            return False
+        improved |= any(updated.items() - previous.items() for previous, updated in comparisons)
+        improved |= bool(new.lines and not old.lines and all(
+            all(key in values(line) for key, field in LINE.items() if field.required) for line in new.lines
+        ))
+    return improved
 
 
 def learn(
@@ -625,6 +733,10 @@ def learn(
             }
             subset["lines"] = []
             for table in imported["lines"]:
+                if "amount_rows" in table:
+                    if matching_lines(preview.lines):
+                        subset["lines"].append(table)
+                    continue
                 columns = {}
                 for key, rule in table["columns"].items():
                     single = {**table, "columns": {key: rule}}
@@ -637,7 +749,7 @@ def learn(
                     subset["lines"].append({**table, "columns": columns})
             accepted_defaults = {}
             for key, value in imported.get("defaults", {}).items():
-                if key == "BT-3":
+                if key in HEADER:
                     choice = draft.header.get(key)
                     field = preview.header[key]
                     if (choice is not None and choice.status == Status.CONFIRMED
@@ -672,8 +784,10 @@ def learn(
         if imported["lines"]:
             if not matching_lines(preview.lines) or not all(
                 (view := _table(rows, table, "imported", strict=True)) is not None
-                and view and all(field.candidates for line in view
-                                 for key, field in line.items() if key in table["columns"])
+                and view and ("amount_rows" in table or all(
+                    field.candidates for line in view
+                    for key, field in line.items() if key in table["columns"]
+                ))
                 for table in imported["lines"]
             ):
                 raise InvoiceError("Import: Tabellenzuordnungen und Zeilenzahl erst eindeutig bestätigen.")
@@ -687,6 +801,8 @@ def learn(
         literals = [mark["text"] for mark in imported["selector"]["anchors"]]
         literals += [rule["anchor"] for rule in imported["fields"].values() if "anchor" in rule]
         literals += [table["header"] for table in imported["lines"]]
+        literals += [stop for table in imported["lines"] if "amount_rows" in table
+                     for stop in table["amount_rows"]["stop"]]
         literals += [column["anchor"] for table in imported["lines"] for column in table["columns"].values()]
         if any(value in literal.casefold() for literal in literals for value in values):
             raise InvoiceError("Import enthält Rechnungswerte als Anker; so nicht merkbar.")

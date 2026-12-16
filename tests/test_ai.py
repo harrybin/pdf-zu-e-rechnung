@@ -173,11 +173,14 @@ def test_copilot_uses_toolless_sdk_and_validates_response(monkeypatch, mapping):
         ai.suggest_mapping(ai.COPILOT_PROVIDER, "", "gpt-5.2", context)
 
 
-def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
-    monkeypatch, sample, mapping,
+@pytest.mark.parametrize("image_limit", [1, 2])
+def test_visual_batch_keeps_every_document_and_uses_text_when_images_do_not_fit(
+    monkeypatch, sample, mapping, image_limit,
 ):
-    source, _ = PdfSource.open(sample)
-    calls = {}
+    from e_rechnung.extract import geometry
+
+    source, raw = PdfSource.open(sample)
+    calls = []
 
     class FakeSession:
         async def __aenter__(self):
@@ -186,15 +189,13 @@ def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
         async def __aexit__(self, *_):
             return None
 
-        async def send_and_wait(self, prompt, **kwargs):
-            calls["prompt"] = json.loads(prompt)
-            calls["attachments"] = kwargs["attachments"]
-            return SimpleNamespace(data=SimpleNamespace(
-                content="```json\n" + json.dumps({
-                    "mapping": mapping, "notes": [],
-                    "values": {"header": {"BT-1": "SYN-001", "BT-5": "eur"}, "lines": []},
-                }) + "\n```", tool_requests=None,
-            ))
+        async def send_and_wait(self, prompt, *, attachments, timeout):
+            calls.append((json.loads(prompt), attachments))
+            return SimpleNamespace(data=SimpleNamespace(content=json.dumps({
+                "rules": {"R1": mapping},
+                "documents": {"2": {"mapping": "R1", "notes": [],
+                                    "values": {"header": {"BT-1": "SYN-002"}, "lines": []}}},
+            }), tool_requests=None))
 
     class FakeClient:
         async def __aenter__(self):
@@ -204,39 +205,42 @@ def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
             return None
 
         async def list_models(self):
-            limits = SimpleNamespace(vision=SimpleNamespace(
-                supported_media_types=["image/png"], max_prompt_images=2,
+            vision = SimpleNamespace(
+                supported_media_types=["image/png"], max_prompt_images=image_limit,
                 max_prompt_image_size=20_000_000,
-            ))
-            return [SimpleNamespace(
-                id="vision-model", capabilities=SimpleNamespace(
-                    supports=SimpleNamespace(vision=True), limits=limits,
-                ),
-            )]
+            )
+            return [SimpleNamespace(id="vision-model", capabilities=SimpleNamespace(
+                supports=SimpleNamespace(vision=True),
+                limits=SimpleNamespace(vision=vision, max_prompt_tokens=100_000,
+                                       max_context_window_tokens=120_000, max_output_tokens=16_000),
+            ))]
 
         async def create_session(self, **kwargs):
-            calls["session"] = kwargs
+            assert kwargs["tools"] == {"available_tools": []}
             return FakeSession()
 
     monkeypatch.setattr(ai, "_copilot_client", FakeClient)
-    progress = []
-    result = ai.suggest_visual_mapping(source, Event(), progress.append, layout_hints=[mapping, mapping])
-    assert result.mapping == mapping
-    assert result.header == {"BT-1": "SYN-001", "BT-5": "EUR"}
-    assert progress == [
-        "PDF-Seiten werden für Copilot vorbereitet…",
-        "Ein bildfähiges Copilot-Modell wird gesucht…",
-        "Copilot erstellt das Mapping…",
-        "KI-Mapping wird geprüft…",
-    ]
-    assert set(calls["prompt"]) == {"mapping_schema", "field_rules", "layout_hints"}
-    assert calls["prompt"]["layout_hints"] == [mapping]
-    assert "BT-1" in calls["prompt"]["field_rules"]["header"]
-    assert calls["session"]["tools"] == {"available_tools": []}
-    assert calls["session"]["model"] == "vision-model"
-    [image] = calls["attachments"]
-    assert image["mimeType"] == "image/png"
-    assert base64.b64decode(image["data"]).startswith(b"\x89PNG\r\n\x1a\n")
+    first = ai.VisualInput(source, geometry(raw), (mapping,))
+    second_path = sample.with_name("second.pdf")
+    second_path.write_bytes(raw)
+    second_source, second_raw = PdfSource.open(second_path)
+    second = ai.VisualInput(second_source, geometry(second_raw), (mapping,))
+    missing, found = ai.suggest_visual_batch((first, second), Event(), lambda _: None)
+    assert isinstance(missing, InvoiceError)
+    assert isinstance(found, ai.VisualSuggestion)
+    assert found.mapping == mapping and found.header == {"BT-1": "SYN-002"}
+    [(context, attachments)] = calls
+    assert set(context["documents"]) == {"1", "2"}
+    assert all("SYN-001" in str(doc["pages"]["1"]) and doc["layout_hints"] == [1]
+               for doc in context["documents"].values())
+    assert context["rules_by_id"] == {"1": mapping}
+    assert "BT-1" in context["field_rules"]["header"]
+    assert [attachment["displayName"] for attachment in attachments] == (
+        ["Dokument 1 - Seite 1.png", "Dokument 2 - Seite 1.png"] if image_limit == 2 else []
+    )
+    assert all(attachment["mimeType"] == "image/png" and
+               base64.b64decode(attachment["data"]).startswith(b"\x89PNG\r\n\x1a\n")
+               for attachment in attachments)
 
 
 @pytest.mark.parametrize("opening", ["```json", "```JSON", "```"])
@@ -355,7 +359,7 @@ def test_visual_mapping_rejects_changed_original_and_cancellation(sample):
         ai._render_invoice(source, Event())
 
 
-def test_visual_mapping_rejects_models_that_cannot_accept_all_pages(monkeypatch, tmp_path):
+def test_visual_mapping_renders_all_pages(tmp_path):
     from reportlab.pdfgen import canvas
 
     path = tmp_path / "synthetic-multipage.pdf"
@@ -366,29 +370,6 @@ def test_visual_mapping_rejects_models_that_cannot_accept_all_pages(monkeypatch,
     pdf.save()
     source, _ = PdfSource.open(path)
     assert len(ai._render_invoice(source, Event())) == 2
-
-    class FakeClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return None
-
-        async def list_models(self):
-            vision = SimpleNamespace(
-                supported_media_types=["image/png"], max_prompt_images=1,
-                max_prompt_image_size=20_000_000,
-            )
-            return [SimpleNamespace(
-                id="limited", capabilities=SimpleNamespace(
-                    supports=SimpleNamespace(vision=True),
-                    limits=SimpleNamespace(vision=vision),
-                ),
-            )]
-
-    monkeypatch.setattr(ai, "_copilot_client", FakeClient)
-    with pytest.raises(InvoiceError, match="alle PDF-Seiten"):
-        ai.suggest_visual_mapping(source, Event())
 
 
 def test_copilot_device_login_uses_sdk_flow_and_cancels_invalid_device_code(monkeypatch):

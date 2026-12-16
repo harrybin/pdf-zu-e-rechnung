@@ -956,11 +956,12 @@ def test_stored_tax_default_applies_to_ai_and_manually_added_lines(sample, tmp_p
         doc.apply_review(proposals(doc.rows, [rule]))
         assert not doc.review.lines
         monkeypatch.setattr(
-            "e_rechnung.desktop.suggest_visual_mapping",
-            lambda *_args, **_kwargs: VisualSuggestion(
+            "e_rechnung.desktop.suggest_visual_batch",
+            lambda *_args, **_kwargs: (VisualSuggestion(
                 None, (), {}, ({"BT-153": "Montage"}, {"BT-153": "Beratung"}),
-            ),
+            ),),
         )
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: True)
         app.ai_mapping()
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:
@@ -1000,14 +1001,14 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
 
         release = Event()
 
-        def fake_suggestion(source, cancel, progress, *, layout_hints):
+        def fake_suggestion(documents, cancel, progress):
             progress("Copilot erstellt das Mapping…")
-            calls.append((source, layout_hints))
+            calls.append([(item.source, item.layout_hints) for item in documents])
             assert release.wait(10)
-            return VisualSuggestion(mapping, (), {"BT-44": "Beispielkunde GmbH"}, ())
+            return (VisualSuggestion(mapping, (), {"BT-44": "Beispielkunde GmbH"}, ()),)
 
-        monkeypatch.setattr("e_rechnung.desktop.suggest_visual_mapping", fake_suggestion)
-        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: pytest.fail("dialog"))
+        monkeypatch.setattr("e_rechnung.desktop.suggest_visual_batch", fake_suggestion)
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_k: True)
         monkeypatch.setattr("e_rechnung.desktop.messagebox.showwarning", lambda *_a, **_k: pytest.fail("warning"))
         button = next(b for b in app.commands if b.cget("text") == "KI-Zuordnung vorschlagen")
         button.invoke()
@@ -1021,7 +1022,7 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
         while app.worker is not None and time.monotonic() < deadline:
             root.update()
             time.sleep(.025)
-        assert calls == [(doc.source, [mapping])]
+        assert calls == [[(doc.source, (mapping,))]]
         assert doc.imported == mapping
         assert app.preview_mappings == [mapping]
         assert any(field == "-1:BT-1" and state == "mapped"
@@ -1054,11 +1055,11 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
             lambda _title, message, **_kwargs: warnings.append(message),
         )
 
-        def fake_failure(_source, _cancel, progress, *, layout_hints):
+        def fake_failure(_documents, _cancel, progress):
             progress("Copilot erstellt das Mapping…")
             raise InvoiceError("KI-Anfrage fehlgeschlagen.")
 
-        monkeypatch.setattr("e_rechnung.desktop.suggest_visual_mapping", fake_failure)
+        monkeypatch.setattr("e_rechnung.desktop.suggest_visual_batch", fake_failure)
         button.invoke()
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:

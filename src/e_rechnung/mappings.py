@@ -24,8 +24,10 @@ MAX_MAPPING_BYTES = 256 * 1024
 MAX_MAPPINGS = 200
 MAX_BUNDLE_BYTES = (MAX_MAPPINGS + 1) * MAX_MAPPING_BYTES
 PARSER_FAMILY = {
-    "decimal-comma": "number", "decimal-point": "number", "date-dmy": "date", "date-mdy": "date"
+    "decimal-comma": "number", "decimal-point": "number", "date-dmy": "date", "date-mdy": "date",
+    "postcode-de": "text", "city-de": "text", "currency-label": "currency",
 }
+HEADER_DEFAULTS = {"BT-3": "380", "BT-5": "EUR", "BT-40": "DE", "BT-55": "DE", "BT-81": "30"}
 
 
 class Region(TypedDict):
@@ -64,6 +66,11 @@ class Column(TypedDict):
     anchor: str
 
 
+class AmountRows(TypedDict):
+    stop: list[str]
+    quantity_unit: NotRequired[str]
+
+
 class Table(TypedDict):
     """A sequence of bounded regions after a literal table header."""
 
@@ -72,6 +79,7 @@ class Table(TypedDict):
     box: list[float]
     header: str
     columns: dict[str, Column]
+    amount_rows: NotRequired[AmountRows]
 
 
 class Mapping(TypedDict):
@@ -158,9 +166,9 @@ def parse_mapping(data: bytes) -> Mapping:
         if "anchor" in rule:
             _literal(rule["anchor"])
     for key, value in mapping.get("defaults", {}).items():
-        if key == "BT-3":
-            if value != "380":
-                raise InvoiceError("Mapping: Für BT-3 ist nur der Standardwert 380 erlaubt.")
+        if key in HEADER_DEFAULTS:
+            if value != HEADER_DEFAULTS[key]:
+                raise InvoiceError(f"Mapping: Unzulässiger Standardwert für {key}.")
         elif key == "BT-152":
             try:
                 normalized = canonical(value, LINE[key].parser)
@@ -176,6 +184,11 @@ def parse_mapping(data: bytes) -> Mapping:
         _literal(table["header"])
         if table["page_start"] > table["page_end"]:
             raise InvoiceError("Mapping: Seitenbereich läuft rückwärts.")
+        if "amount_rows" in table:
+            if not {"BT-129", "BT-131", "BT-146", "BT-153"} <= table["columns"].keys():
+                raise InvoiceError("Mapping: Betragszeilen brauchen Text, Menge, Preis und Betrag.")
+            for stop in table["amount_rows"]["stop"]:
+                _literal(stop)
         intervals = []
         for key, column in table["columns"].items():
             if key not in LINE:
