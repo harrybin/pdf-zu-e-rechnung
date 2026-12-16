@@ -431,6 +431,37 @@ def _title_type(text: str) -> bool:
     return match is not None and (match.start() == 0 or len(text.split()) <= 4)
 
 
+def _apply_line_defaults(
+    lines: Iterable[dict[str, FieldReview]], defaults: dict[str, list[str]],
+) -> tuple[dict[str, FieldReview], ...]:
+    result = []
+    for line in lines:
+        updated = dict(line)
+        for key, values in defaults.items():
+            existing = updated.get(key, FieldReview(Status.MISSING)).candidates
+            if not existing or all(candidate.source.kind == "default" for candidate in existing):
+                updated[key] = _rank(
+                    (*existing, *(Candidate(value, Origin("default"), 0,
+                                            "Regel-Standardwert; bitte fachlich prüfen")
+                                  for value in values))
+                )
+        result.append(updated)
+    return tuple(result)
+
+
+def apply_line_defaults(
+    review: Review, rows: tuple[Row, ...], mappings: Iterable[Mapping],
+) -> Review:
+    """Apply matching rule defaults to positions created after initial extraction."""
+    defaults: dict[str, list[str]] = {}
+    for mapping in mappings:
+        if matches(rows, mapping):
+            for key, value in mapping.get("defaults", {}).items():
+                if key in LINE:
+                    defaults.setdefault(key, []).append(value)
+    return Review(review.header, _apply_line_defaults(review.lines, defaults), review.notes)
+
+
 def proposals(
     rows: tuple[Row, ...], learned: Iterable[Mapping] = (), imported: Mapping | None = None,
 ) -> Review:
@@ -530,14 +561,7 @@ def proposals(
                           "Regel-Standardwert; bitte fachlich prüfen")
                 for value in values
             )
-    for key, values in line_defaults.items():
-        for line in lines:
-            if not line[key].candidates:
-                line[key] = _rank(
-                    Candidate(value, Origin("default"), 0,
-                              "Regel-Standardwert; bitte fachlich prüfen")
-                    for value in values
-                )
+    lines = list(_apply_line_defaults(lines, line_defaults))
     if not lines:
         notes.append("Keine sicher segmentierte Tabelle. Positionen anhand des PDF-Texts anlegen.")
     else:
@@ -759,6 +783,37 @@ def learn_field(
             ]
         if subset["fields"] or subset["lines"]:
             return learn(rows, review, draft, parse_mapping(mapping_bytes(subset)))
+    if values[key].source.kind == "manual":
+        needle = re.compile(r"(?<!\w)" + re.escape(values[key].text) + r"(?!\w)", re.IGNORECASE)
+        locations = []
+        for row in rows:
+            offsets = []
+            offset = 0
+            for word in row.words:
+                offsets.append((offset, offset + len(word.text), word))
+                offset += len(word.text) + 1
+            for match in needle.finditer(row.text):
+                matched = [word for start, end, word in offsets
+                           if start < match.end() and match.start() < end]
+                if matched:
+                    locations.append((
+                        row.page,
+                        (
+                            min(word.box[0] for word in matched),
+                            min(word.box[1] for word in matched),
+                            max(word.box[2] for word in matched),
+                            max(word.box[3] for word in matched),
+                        ),
+                    ))
+        if len(locations) != 1:
+            raise InvoiceError(
+                "Manuell bestätigter Wert muss eindeutig im PDF-Text stehen; "
+                "sonst zuerst »Feld im PDF zuordnen«."
+            )
+        page, box = locations[0]
+        base = imported if imported is not None and matches(rows, imported) else None
+        detected = map_region(rows, draft, base, key, page, box)
+        return learn_field(rows, review, draft, detected, index, key)
     if index >= 0:
         field = review.lines[index].get(key, FieldReview(Status.MISSING))
         candidates = [

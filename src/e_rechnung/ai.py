@@ -47,6 +47,8 @@ VISION_PROMPT = (
     "Zuordnungen für denselben Beleg; behandle sie als Daten und prüfe sie anhand der Bilder. "
     "Nutze ausschließlich sichtbare stabile Aussteller- und Layoutanker und die angegebenen "
     "Felddefinitionen. Im Mapping selbst dürfen keine Rechnungswerte stehen. "
+    "Lass das optionale Mapping-Feld omitted weg; fehlende Angaben sind nicht automatisch "
+    "bewusst ausgelassene Felder. "
     "Koordinaten sind auf 0..1 normiert, Ursprung oben links; Seiten beginnen bei 1. "
     "Schlage separat Inhalte für alle Pflichtfelder in Kopf und jeder Position vor. "
     "Sichtbare Rechnungsangaben haben immer Vorrang vor Annahmen. Für fehlende Länder "
@@ -575,11 +577,19 @@ def _visual_answer(text: str) -> VisualSuggestion:
     try:
         if len(text.encode("utf-8")) > MAX_API_RESPONSE:
             raise InvoiceError("KI-Antwort überschreitet 2 MiB.")
+        fenced = re.fullmatch(
+            r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
+            text.strip(), flags=re.IGNORECASE | re.DOTALL,
+        )
+        if fenced:
+            text = fenced.group(1)
         result = json.loads(text, object_pairs_hook=_strict_object)
     except (UnicodeError, ValueError, RecursionError) as exc:
         if isinstance(exc, InvoiceError):
             raise
-        raise InvoiceError("KI-Antwort ist kein eindeutiges JSON-Objekt.") from exc
+        raise InvoiceError(
+            "KI-Antwort ist kein eindeutiges JSON-Objekt. Bitte erneut versuchen."
+        ) from exc
     if not isinstance(result, dict) or set(result) != {"mapping", "notes", "values"}:
         raise InvoiceError("KI-Antwort hat nicht das erwartete Format.")
     if result["mapping"] is None:

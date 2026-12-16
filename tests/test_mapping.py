@@ -11,7 +11,8 @@ import pytest
 
 from e_rechnung.batch import Document, chosen
 from e_rechnung.extract import (
-    Row, Word, geometry, learn, learn_defaults, learn_selected, map_region, proposals,
+    Candidate, FieldReview, Review, Row, Word, apply_line_defaults, geometry, learn,
+    learn_defaults, learn_selected, map_region, proposals,
 )
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import (
@@ -68,6 +69,35 @@ def test_region_rule_is_previewed_persisted_and_reused_without_invoice_values(sa
     reused = proposals(changed, [store.list()[0][1]])
     assert reused.header["BT-1"].candidates[0].text == "SYN-999"
     assert reused.header["BT-1"].state == Status.CONFIRMED
+
+
+def test_manually_confirmed_pdf_value_can_become_a_value_free_rule(sample):
+    extracted = geometry(sample.read_bytes())
+    rows = tuple(
+        replace(row, words=(
+            replace(row.words[0], text="Invoice"),
+            replace(row.words[-1], text="#SYN-001"),
+        )) if "Invoice Number:" in row.text else row
+        for row in extracted
+    )
+    number_row = next(row for row in rows if row.words[-1].text == "#SYN-001")
+    draft = Draft({
+        "BT-1": Value("#SYN-001", Origin("manual"), Status.CONFIRMED),
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, ())
+
+    rule = learn_selected(rows, proposals(rows), draft, None, [(-1, "BT-1")])
+
+    assert set(rule["fields"]) == {"BT-1"}
+    assert b"#SYN-001" not in mapping_bytes(rule)
+    changed = tuple(replace(row, words=tuple(
+        replace(word, text="#SYN-999") if word.text == "#SYN-001" else word
+        for word in row.words
+    )) for row in rows)
+    assert proposals(changed, [rule]).header["BT-1"].candidates[0].text == "#SYN-999"
+    with pytest.raises(InvoiceError, match="eindeutig im PDF-Text"):
+        learn_selected((*rows, number_row), proposals((*rows, number_row)), draft, None,
+                       [(-1, "BT-1")])
 
 
 def test_learned_omissions_are_scoped_and_never_hide_a_value(sample, tmp_path):
@@ -173,6 +203,30 @@ def test_issuer_scoped_tax_default_is_saved_and_proposed_without_confirmation(sa
     unmatched = proposals(other_issuer, [rule])
     assert all(line["BT-152"].state == Status.MISSING for line in unmatched.lines)
     assert b"19" in mapping_bytes(rule)
+
+
+def test_defaults_on_later_positions_preserve_evidence_and_conflicts(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, ({"BT-152": Value("19", Origin("manual"), Status.CONFIRMED)},))
+    rule = learn_defaults(rows, draft, [(0, "BT-152")])
+    explicit = Candidate("7", Origin("ai"), 0, "KI-Vorschlag")
+    review = Review({}, ({}, {"BT-152": FieldReview(Status.SUGGESTED, (explicit,))}), ())
+
+    updated = apply_line_defaults(review, rows, [rule])
+    assert updated.lines[0]["BT-152"].candidates[0].text == "19"
+    assert updated.lines[1]["BT-152"].candidates == (explicit,)
+    assert not review.lines[0]
+
+    other = deepcopy(rule)
+    other["defaults"]["BT-152"] = "7"
+    conflict = apply_line_defaults(review, rows, [rule, other])
+    assert conflict.lines[0]["BT-152"].state == Status.AMBIGUOUS
+    assert {item.text for item in conflict.lines[0]["BT-152"].candidates} == {"7", "19"}
+    assert conflict.lines[1]["BT-152"].candidates == (explicit,)
+    assert apply_line_defaults(updated, rows, [other]).lines[0]["BT-152"] == conflict.lines[0]["BT-152"]
+    assert "BT-152" not in apply_line_defaults(review, (), [rule]).lines[0]
 
 
 def test_default_rules_reject_other_fields_and_invalid_tax_values(sample):

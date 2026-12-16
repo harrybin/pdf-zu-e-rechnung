@@ -190,10 +190,10 @@ def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
             calls["prompt"] = json.loads(prompt)
             calls["attachments"] = kwargs["attachments"]
             return SimpleNamespace(data=SimpleNamespace(
-                content=json.dumps({
+                content="```json\n" + json.dumps({
                     "mapping": mapping, "notes": [],
                     "values": {"header": {"BT-1": "SYN-001", "BT-5": "eur"}, "lines": []},
-                }), tool_requests=None,
+                }) + "\n```", tool_requests=None,
             ))
 
     class FakeClient:
@@ -237,6 +237,29 @@ def test_visual_mapping_sends_page_images_and_fields_without_existing_mapping(
     [image] = calls["attachments"]
     assert image["mimeType"] == "image/png"
     assert base64.b64decode(image["data"]).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.parametrize("opening", ["```json", "```JSON", "```"])
+def test_visual_response_accepts_single_json_code_fence(opening):
+    text = json.dumps({
+        "mapping": None, "notes": [], "values": {
+            "header": {"BT-1": "SYN-001"}, "lines": [],
+        },
+    })
+    result = ai._visual_answer(f" \n{opening}\r\n{text}\r\n```\n ")
+    assert result.header == {"BT-1": "SYN-001"}
+
+
+@pytest.mark.parametrize("text", [
+    '```json\n{"mapping": null, "mapping": null, "notes": [], "values": {}}\n```',
+    'Explanation\n```json\n{"mapping": null}\n```',
+    '```json\n{"mapping": null}\n```\nExtra',
+    '```python\n{"mapping": null}\n```',
+    '```json\n{"mapping": null}\n```json\n{"mapping": null}\n```',
+])
+def test_visual_response_rejects_ambiguous_or_invalid_fenced_json(text):
+    with pytest.raises(InvoiceError, match="eindeutiges JSON"):
+        ai._visual_answer(text)
 
 
 def test_visual_response_accepts_partial_values_and_rejects_bad_fields():

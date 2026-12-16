@@ -6,6 +6,7 @@ import sys
 import time
 import tkinter as tk
 from tkinter import ttk
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from tkinterdnd2 import TkinterDnD
 from e_rechnung.ai import VisualSuggestion
 from e_rechnung.batch import Document, State, inspect_batch, queue_documents
 from e_rechnung.desktop import Desktop
-from e_rechnung.extract import Candidate, FieldReview, Review, proposals
+from e_rechnung.extract import Candidate, FieldReview, Review, learn_defaults, proposals
 from e_rechnung.invoice import HEADER, Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import RuleStore, parse_mapping
 
@@ -183,9 +184,20 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
             for item in app.fields.get_children()
         )
         assert app.fields.heading("mapping")["text"] == "Zuordnung"
+        field_items = app.fields.get_children()
+        app.fields.selection_set(field_items[0])
+        assert app.fields.bind("<Control-a>")
+        app._select_all_fields()
+        root.update()
+        assert set(app.fields.selection()) == set(field_items)
         app.fields.selection_set("-1:BT-1")
         root.update()
         assert app.value.get() == "SYN-001"
+        assert app.fields.bind("<KeyPress>")
+        assert app._type_into_field(SimpleNamespace(char="x")) == "break"
+        assert app.value.get() == "x"
+        app.fields.selection_set("-1:BT-1")
+        root.update()
         app.confirm_field()
         assert app.documents[0].draft.header["BT-1"].text == "SYN-001"
         assert app.documents[0].state == State.REVIEW
@@ -835,6 +847,85 @@ def test_drop_loads_multiple_pdfs_and_rejects_invalid_batches(sample, tmp_path, 
         assert app.worker is None
         assert [doc.path for doc in app.documents] == [first]
         assert app.documents[0].state == State.REVIEW
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_mapping_a_field_keeps_matching_tax_default(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        doc = app.documents[0]
+        doc.rows = tuple(replace(row, words=tuple(
+            word for word in row.words if word.text != "19"
+        )) for row in doc.rows)
+        draft = Draft({
+            "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+        }, ({"BT-152": Value("19", Origin("manual"), Status.CONFIRMED)},))
+        rule = learn_defaults(doc.rows, draft, [(0, "BT-152")])
+        app.store.remember(rule)
+        doc.apply_review(proposals(doc.rows, [rule]))
+        app.fields.selection_set("-1:BT-1")
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: True)
+        row = next(row for row in doc.rows if "Invoice Number:" in row.text)
+        app._map_region(1, row.box)
+        assert all(
+            line["BT-152"].candidates[0].source.kind == "default"
+            for line in doc.review.lines
+        )
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_stored_tax_default_applies_to_ai_and_manually_added_lines(sample, tmp_path, monkeypatch):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        doc = app.documents[0]
+        rule = learn_defaults(doc.rows, Draft({
+            "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+        }, ({"BT-152": Value("19", Origin("manual"), Status.CONFIRMED)},)), [(0, "BT-152")])
+        app.store.remember(rule)
+        doc.rows = tuple(row for row in doc.rows if "Beschreibung" not in row.text)
+        doc.apply_review(proposals(doc.rows, [rule]))
+        assert not doc.review.lines
+        monkeypatch.setattr(
+            "e_rechnung.desktop.suggest_visual_mapping",
+            lambda *_args, **_kwargs: VisualSuggestion(
+                None, (), {}, ({"BT-153": "Montage"}, {"BT-153": "Beratung"}),
+            ),
+        )
+        app.ai_mapping()
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        assert len(doc.draft.lines) == 2
+        for index in range(2):
+            field = app._field(doc, index, "BT-152")
+            assert field.state == Status.SUGGESTED
+            assert field.candidates[0].text == "19"
+            assert field.candidates[0].source.kind == "default"
+            assert "BT-152" not in doc.draft.lines[index]
+        app.add_line()
+        assert app._field(doc, 2, "BT-152").candidates[0].text == "19"
     finally:
         root.destroy()
 

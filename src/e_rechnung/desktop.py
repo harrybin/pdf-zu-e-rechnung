@@ -28,7 +28,8 @@ from .ai import (
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
 from .extract import (
-    Box, Candidate, FieldReview, Review, learn, learn_defaults, learn_selected, map_region, matches,
+    Box, Candidate, FieldReview, Review, apply_line_defaults, learn, learn_defaults, learn_selected,
+    map_region, matches,
     merge_ai_suggestions, proposals,
 )
 from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, canonical
@@ -345,6 +346,9 @@ class Desktop:
             self.fields.heading(column, command=lambda key=column: self._sort_fields(key))
         self.fields.configure(selectmode="extended")
         self.fields.bind("<<TreeviewSelect>>", lambda _: self._show_field())
+        self.fields.bind("<Control-a>", self._select_all_fields)
+        self.fields.bind("<Control-A>", self._select_all_fields)
+        self.fields.bind("<KeyPress>", self._type_into_field, add="+")
         self.fields.bind("<ButtonPress-1>", self._drag_start, add="+")
         self.fields.bind("<B1-Motion>", self._drag_motion, add="+")
         self.fields.bind("<ButtonRelease-1>", self._drag_release, add="+")
@@ -617,6 +621,21 @@ class Desktop:
             marker = (" ▼" if self.field_sort_reverse else " ▲") if key == column else ""
             self.fields.heading(key, text=label + marker)
         self._apply_field_sort()
+
+    def _select_all_fields(self, _event: tk.Event | None = None) -> str:
+        items = self.fields.get_children()
+        if items:
+            self.fields.selection_set(items)
+        return "break"
+
+    def _type_into_field(self, event: tk.Event) -> str | None:
+        if (len(self.fields.selection()) != 1 or not event.char
+                or not event.char.isprintable() or self.entry.instate(["disabled"])):
+            return None
+        self.value.set(event.char)
+        self.entry.focus_set()
+        self.entry.icursor(tk.END)
+        return "break"
 
     def _apply_field_sort(self) -> None:
         if self.field_sort_column is None:
@@ -928,6 +947,7 @@ class Desktop:
             base = next((rule for _, rule in self.store.list() if matches(doc.rows, rule)), None)
         mapping = map_region(doc.rows, doc.draft, base, key, page, box)
         review = proposals(doc.rows, imported=mapping)
+        review = apply_line_defaults(review, doc.rows, (rule for _, rule in self.store.list()))
         if index < 0 and not review.header[key].candidates:
             raise InvoiceError("Mapping liefert keinen Wert; Bereich und Format prüfen.")
         if not messagebox.askyesno(
@@ -1240,6 +1260,16 @@ class Desktop:
         doc = self._document()
         if len(doc.draft.lines) >= 500:
             raise InvoiceError("Höchstens 500 Positionen im Pilot.")
+        if doc.review is not None:
+            rules = [rule for _, rule in self.store.list()]
+            if doc.imported is not None:
+                rules.append(doc.imported)
+            review = Review(
+                doc.review.header,
+                (*doc.review.lines, *({} for _ in range(len(doc.draft.lines) + 1 - len(doc.review.lines)))),
+                doc.review.notes,
+            )
+            doc.update_review(apply_line_defaults(review, doc.rows, rules))
         doc.draft = Draft(doc.draft.header, (*doc.draft.lines, {}))
         self._draft_changed(doc, f"{len(doc.draft.lines) - 1}:BT-126")
 
@@ -1636,6 +1666,9 @@ class Desktop:
                     )
                 review = merge_ai_suggestions(
                     review, doc.draft, suggestion.header, suggestion.lines, suggestion.common_line,
+                )
+                review = apply_line_defaults(
+                    review, doc.rows, [*relevant, *([mapping] if mapping is not None else [])],
                 )
             except InvoiceError as exc:
                 if not self.cancel.is_set():
