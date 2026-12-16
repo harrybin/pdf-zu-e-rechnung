@@ -80,6 +80,142 @@ def test_missing_position_defaults_are_unconfirmed_and_do_not_conflict():
     assert Desktop._field(doc, -1, "BT-5").candidates[0] == currency
 
 
+def test_missing_amount_due_defaults_to_zero_without_overriding_evidence():
+    doc = Document(Path("synthetic.pdf"))
+    doc.review = Review({}, (), ())
+    field = Desktop._field(doc, -1, "BT-115")
+    assert field.state == Status.SUGGESTED
+    assert field.candidates[0].text == "0"
+    assert field.candidates[0].source.kind == "default"
+    assert "BT-115" not in doc.draft.header
+
+    candidate = Candidate("142.80", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label")
+    doc.review.header["BT-115"] = FieldReview(Status.SUGGESTED, (candidate,))
+    assert Desktop._field(doc, -1, "BT-115").candidates == (candidate,)
+    doc.review.header["BT-115"] = FieldReview(Status.AMBIGUOUS, (candidate,))
+    assert Desktop._field(doc, -1, "BT-115").state == Status.AMBIGUOUS
+
+
+def test_missing_payment_method_suggests_sepa_without_overriding_evidence():
+    doc = Document(Path("synthetic.pdf"))
+    doc.review = Review({}, (), ())
+    field = Desktop._field(doc, -1, "BT-81")
+    assert field.state == Status.SUGGESTED
+    assert field.candidates[0].text == "58"
+    assert field.candidates[0].source.kind == "default"
+    assert "BT-81" not in doc.draft.header
+
+    candidate = Candidate("30", Origin("default"), 0, "Regel")
+    doc.review.header["BT-81"] = FieldReview(Status.SUGGESTED, (candidate,))
+    assert Desktop._field(doc, -1, "BT-81").candidates == (candidate,)
+    explicit = Candidate("30", Origin("imported", 1, (0.1, 0.1, 0.2, 0.2)), 2, "PDF")
+    doc.review.header["BT-81"] = FieldReview(Status.SUGGESTED, (explicit,))
+    assert Desktop._field(doc, -1, "BT-81").candidates == (explicit,)
+    doc.review.header["BT-81"] = FieldReview(Status.AMBIGUOUS, (candidate, explicit))
+    assert Desktop._field(doc, -1, "BT-81").state == Status.AMBIGUOUS
+
+
+def test_confirm_unique_does_not_replace_confirmed_or_omitted_payment_method():
+    doc = Document(Path("synthetic.pdf"))
+    doc.review = Review({}, (), ())
+    app = SimpleNamespace(
+        _document=lambda: doc,
+        _field=Desktop._field,
+        _confirm_suggestions=lambda _suggestions: True,
+        _draft_changed=lambda _doc: None,
+    )
+    confirmed = Value("30", Origin("manual"), Status.CONFIRMED)
+    doc.draft.header["BT-81"] = confirmed
+    Desktop.confirm_unique(app)
+    assert doc.draft.header["BT-81"] == confirmed
+    doc.draft.header.pop("BT-81")
+    doc.ignored.add("BT-81")
+    doc.draft.header.pop("BT-3")
+    Desktop.confirm_unique(app)
+    assert "BT-81" not in doc.draft.header
+
+
+@pytest.mark.ui
+def test_missing_required_fields_and_absent_positions_are_visible(tmp_path):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        doc = Document(Path("synthetic.pdf"))
+        doc.review = Review({}, ({},), ())
+        doc.draft = Draft({"BT-1": Value("SYN-001", Origin("manual"), Status.CONFIRMED)}, ({},))
+        doc.refresh_readiness()
+        app.documents = [doc]
+        app.batch.insert("", tk.END, iid="0")
+        app.batch.selection_set("0")
+        app._show_document()
+        assert app.fields.item("-1:BT-2", "values")[1] == "fehlt"
+        assert "missing" in app.fields.item("-1:BT-2", "tags")
+        assert app.fields.tag_configure("missing")["background"] == "#fde9e8"
+        assert "missing" in app.fields.item("0:BT-129", "tags")
+        assert "missing" not in app.fields.item("-1:BT-10", "tags")
+        assert "suggested" in app.fields.item("-1:BT-3", "tags")
+        assert "confirmed" in app.fields.item("-1:BT-1", "tags")
+        doc.draft = Draft(doc.draft.header, ())
+        doc.review = Review({}, (), ())
+        doc.refresh_readiness()
+        app._show_document()
+        assert "Position hinzufügen" in app.info_summary.get()
+        assert app.info_summary_label.cget("style") == "Warning.TLabel"
+        doc.draft = Draft(doc.draft.header, ({},))
+        doc.review = Review({}, ({},), ())
+        app._show_document()
+        assert app.info_summary_label.cget("style") == "Info.TLabel"
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("xml_only", [True, False])
+def test_export_offers_ready_document_even_when_other_documents_need_review(
+    draft, tmp_path, monkeypatch, xml_only,
+):
+    ready = Document(Path("ready.pdf"), draft=draft, review=Review({}, (), ()))
+    ready.refresh_readiness()
+    incomplete = Document(Path("incomplete.pdf"), review=Review({}, (), ()))
+    incomplete.refresh_readiness()
+    assert ready.state == State.APPROVABLE and incomplete.state == State.REVIEW
+    released = []
+    exported = []
+
+    def approve(documents, mode):
+        released.append((documents, mode))
+        return documents
+
+    app = SimpleNamespace(
+        documents=[incomplete, ready], root=None, runtime=tmp_path,
+        _approve_batch=approve,
+        _run=lambda task: task(),
+        _export_all=lambda documents, destination, tools, xml_only: exported.append(
+            (documents, destination, tools, xml_only)
+        ),
+    )
+    monkeypatch.setattr("e_rechnung.desktop.filedialog.askdirectory", lambda **_: str(tmp_path))
+    monkeypatch.setattr("e_rechnung.desktop.local_directory", lambda path: path)
+    tools = object()
+    monkeypatch.setattr("e_rechnung.desktop.PdfTools.discover", lambda _runtime: tools)
+    Desktop.start_export(app, xml_only)
+    mode = "CII-XML (kein ZUGFeRD, keine XRechnung)" if xml_only else "Hybrid-PDF"
+    assert released == [([(1, ready)], mode)]
+    assert exported == [([(1, ready)], tmp_path, None if xml_only else tools, xml_only)]
+
+
+def test_export_explains_selected_document_missing_positions(draft):
+    doc = Document(
+        Path("incomplete.pdf"), draft=Draft(draft.header.copy(), ()), review=Review({}, (), ()),
+    )
+    doc.refresh_readiness()
+    app = SimpleNamespace(documents=[doc], batch=SimpleNamespace(selection=lambda: ("0",)))
+    with pytest.raises(InvoiceError, match="Position hinzufügen") as error:
+        Desktop.start_export(app, True)
+    assert "Andere Belege" in str(error.value)
+    assert "Positionen" in str(error.value)
+
+
 def test_confirm_selected_fields_applies_one_validated_value_to_each():
     doc = Document(Path("synthetic.pdf"))
     doc.draft = Draft({}, ({}, {}))

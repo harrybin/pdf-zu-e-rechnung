@@ -316,10 +316,11 @@ class Desktop:
         info_header.pack(fill=tk.X)
         self.info_toggle = ttk.Button(info_header, text="Hinweise anzeigen", command=self._toggle_info)
         self.info_toggle.pack(side=tk.RIGHT, padx=4)
-        ttk.Label(
+        self.info_summary_label = ttk.Label(
             info_header, textvariable=self.info_summary, style="Info.TLabel",
             wraplength=500, padding=(12, 7),
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        )
+        self.info_summary_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.info_detail_label = ttk.Label(
             info_box, textvariable=self.info_details, style="Info.TLabel",
             wraplength=500, padding=(12, 7),
@@ -457,6 +458,9 @@ class Desktop:
         )
         style.configure(
             "Info.TLabel", background=colors["info_bg"], foreground=colors["info_ink"],
+        )
+        style.configure(
+            "Warning.TLabel", background=colors["ambiguous_bg"], foreground=colors["ambiguous_ink"],
         )
         style.configure(
             "Step.TFrame", background=colors["surface"], relief="solid",
@@ -608,6 +612,7 @@ class Desktop:
         tree.tag_configure("confirmed", background="#e4f5ef", foreground="#17644f")
         tree.tag_configure("suggested", background="#fff3d8", foreground="#76500b")
         tree.tag_configure("ambiguous", background="#fde9e8", foreground="#8f3535")
+        tree.tag_configure("missing", background="#fde9e8", foreground="#8f3535")
         tree.tag_configure("unmapped", background="#fff3d8", foreground="#76500b")
         tree.tag_configure("ready", foreground="#17644f")
         tree.tag_configure("failed", foreground="#8f3535")
@@ -768,6 +773,7 @@ class Desktop:
 
     def _show_document(self, selected: str | None = None) -> None:
         self.fields.delete(*self.fields.get_children())
+        self.info_summary_label.configure(style="Info.TLabel")
         self.entry["values"] = ()
         self.value.set("")
         self.editor_label.set("")
@@ -796,8 +802,12 @@ class Desktop:
             "Positionsnummern aus der Reihenfolge sind nicht im PDF belegt; bitte prüfen."
             if generated else "",
         )).strip(" ·")
+        no_positions = not doc.draft.lines
+        if no_positions:
+            self.info_summary_label.configure(style="Warning.TLabel")
         self.info_summary.set(
             doc.message + (" · Positionsnummern nicht im PDF belegt." if generated else "")
+            + (" · Keine Position vorhanden: Position hinzufügen und prüfen." if no_positions else "")
         )
         self.info_details.set(details)
         self.info.set(" · ".join((doc.message, details)).strip(" ·"))
@@ -823,7 +833,8 @@ class Desktop:
                 tag = (
                     "confirmed" if confirmed else
                     "suggested" if field.state == Status.SUGGESTED else
-                    "ambiguous" if field.state == Status.AMBIGUOUS else ""
+                    "ambiguous" if field.state == Status.AMBIGUOUS else
+                    "missing" if spec.required and field.state == Status.MISSING else ""
                 )
                 mapped = self._has_mapping(index, key)
                 self.fields.insert("", tk.END, iid=f"{index}:{key}",
@@ -986,7 +997,10 @@ class Desktop:
             return EMPTY
         if index < 0:
             field = doc.review.header.get(key, EMPTY)
-            default = {"BT-3": "380", "BT-5": "EUR", "BT-40": "DE", "BT-55": "DE"}.get(key)
+            default = {
+                "BT-3": "380", "BT-5": "EUR", "BT-40": "DE", "BT-55": "DE",
+                "BT-81": "58", "BT-115": "0",
+            }.get(key)
             if field.state == Status.MISSING and default is not None:
                 return FieldReview(Status.SUGGESTED, (
                     Candidate(default, Origin("default"), 0, "Standardannahme, fachlich prüfen"),
@@ -1924,7 +1938,16 @@ class Desktop:
                     doc.message = f"Erneuter Versuch; zuvor: {previous}"
         ready = [(index, doc) for index, doc in enumerate(self.documents) if doc.state == State.APPROVABLE]
         if not ready:
-            raise InvoiceError("Keine freigabefähigen Belege; fehlende Angaben und Positionen prüfen.")
+            selection = self.batch.selection()
+            selected = self.documents[int(selection[0])] if selection else None
+            detail = f"\nAusgewählter Beleg: {selected.message}" if selected and selected.message else ""
+            if selected and selected.review is not None and not selected.draft.lines:
+                detail += ("\nKeine Position vorhanden: »Position hinzufügen« wählen und "
+                           "alle Pflichtangaben der Position mit dem PDF abgleichen und bestätigen.")
+            raise InvoiceError(
+                "Keine freigabefähigen Belege. Andere Belege müssen nicht fertig sein."
+                + detail
+            )
         tools = None if xml_only else PdfTools.discover(self.runtime)
         mode = "CII-XML (kein ZUGFeRD, keine XRechnung)" if xml_only else "Hybrid-PDF"
         chosen_documents = self._approve_batch(ready, mode)
