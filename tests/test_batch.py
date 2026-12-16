@@ -63,6 +63,7 @@ def test_missing_position_defaults_are_unconfirmed_and_do_not_conflict():
     for key, text in (("BT-5", "EUR"), ("BT-40", "DE"), ("BT-55", "DE")):
         candidate = Desktop._field(doc, -1, key).candidates[0]
         assert candidate.text == text and candidate.source.kind == "default"
+    assert Desktop._field(doc, -1, "BT-3").candidates[0].text == "380"
     assert not doc.draft.header
     assert not any(doc.draft.lines)
 
@@ -76,6 +77,43 @@ def test_missing_position_defaults_are_unconfirmed_and_do_not_conflict():
     currency = Candidate("USD", Origin("label", 1, (0.1, 0.1, 0.2, 0.2)), 2, "label")
     doc.review.header["BT-5"] = FieldReview(Status.SUGGESTED, (currency,))
     assert Desktop._field(doc, -1, "BT-5").candidates[0] == currency
+
+
+def test_confirm_selected_fields_applies_one_validated_value_to_each():
+    doc = Document(Path("synthetic.pdf"))
+    doc.draft = Draft({}, ({}, {}))
+    doc.review = Review({}, (
+        {"BT-152": FieldReview(Status.MISSING)},
+        {"BT-152": FieldReview(Status.MISSING)},
+    ), ())
+
+    class Selection:
+        selected = ("0:BT-152", "1:BT-152")
+
+        def selection(self):
+            return self.selected
+
+        def selection_set(self, selected):
+            self.selected = tuple(selected)
+
+    fields = Selection()
+    app = SimpleNamespace(
+        fields=fields,
+        value=SimpleNamespace(get=lambda: "19"),
+        _document=lambda: doc,
+        _field=Desktop._field,
+        _draft_changed=lambda _doc: None,
+    )
+    Desktop.confirm_field(app)
+    assert [line["BT-152"] for line in doc.draft.lines] == [
+        Value("19", Origin("manual"), Status.CONFIRMED),
+        Value("19", Origin("manual"), Status.CONFIRMED),
+    ]
+
+    fields.selected = ("0:BT-152", "-1:BT-3")
+    with pytest.raises(InvoiceError, match="gleichartige Feldtypen"):
+        Desktop.confirm_field(app)
+    assert "BT-3" not in doc.draft.header
 
 
 @pytest.mark.ui
@@ -374,6 +412,11 @@ def test_selected_fields_confirm_only_unambiguous_values(sample, tmp_path):
         assert doc.draft.header["BT-5"].text == "EUR"
         assert "BT-10" in doc.ignored and "BT-10" not in doc.draft.header
         assert app.fields.item("-1:BT-10", "values")[1] == "ausgelassen"
+        app.fields.selection_set("-1:BT-3")
+        root.update()
+        assert app.value.get() == "380"
+        app.confirm_field()
+        assert doc.draft.header["BT-3"].text == "380"
         app.fields.selection_set("-1:BT-20")
         root.update()
         app.confirm_field()
@@ -385,6 +428,12 @@ def test_selected_fields_confirm_only_unambiguous_values(sample, tmp_path):
         assert "BT-9" not in doc.draft.header
         with pytest.raises(InvoiceError, match="genau ein Feld"):
             app.clear_field()
+        app.fields.selection_set(("0:BT-152", "1:BT-152"))
+        root.update()
+        assert str(app.entry.cget("state")) != "disabled"
+        app.value.set("19")
+        app.confirm_field()
+        assert all(line["BT-152"].text == "19" for line in doc.draft.lines)
     finally:
         root.destroy()
 

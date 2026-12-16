@@ -10,7 +10,9 @@ from pathlib import Path
 import pytest
 
 from e_rechnung.batch import Document, chosen
-from e_rechnung.extract import Row, Word, geometry, learn, learn_selected, map_region, proposals
+from e_rechnung.extract import (
+    Row, Word, geometry, learn, learn_defaults, learn_selected, map_region, proposals,
+)
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import (
     MAX_MAPPING_BYTES, RuleStore, import_bundle, mapping_bundle, mapping_bytes, parse_mapping,
@@ -131,6 +133,62 @@ def test_omission_schema_rejects_required_or_mapped_fields(sample):
         learn_selected(rows, proposals(rows), draft, None, [(-1, "BT-1")], {"BT-1"})
 
 
+def test_issuer_scoped_tax_default_is_saved_and_proposed_without_confirmation(sample, tmp_path):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, tuple({"BT-152": Value("19", Origin("manual"), Status.CONFIRMED)} for _ in range(2)))
+    rule = learn_defaults(rows, draft, [(0, "BT-152"), (1, "BT-152")])
+    assert rule["defaults"] == {"BT-152": "19"}
+    assert not rule["selector"]["anchors"]
+    store = RuleStore(tmp_path / "defaults.sqlite")
+    store.remember(rule)
+
+    missing_rates = tuple(replace(row, words=tuple(
+        word for word in row.words if word.text != "19"
+    )) for row in rows)
+    review = proposals(missing_rates, [store.list()[0][1]])
+    assert len(review.lines) == 2
+    for line in review.lines:
+        rate = line["BT-152"]
+        assert rate.state == Status.SUGGESTED
+        assert rate.candidates[0].text == "19"
+        assert rate.candidates[0].source.kind == "default"
+    evidence = proposals(rows, [rule])
+    assert all(line["BT-152"].candidates[0].source.kind != "default"
+               for line in evidence.lines)
+
+    conflict = deepcopy(rule)
+    conflict["defaults"]["BT-152"] = "7"
+    conflict = parse_mapping(mapping_bytes(conflict))
+    conflicting = proposals(missing_rates, [rule, conflict])
+    for line in conflicting.lines:
+        assert line["BT-152"].state == Status.AMBIGUOUS
+        assert {candidate.text for candidate in line["BT-152"].candidates} == {"7", "19"}
+
+    other_issuer = tuple(replace(row, words=tuple(
+        replace(word, text="Anderswerk GmbH") if word.text == "Musterwerk" else word
+        for word in row.words
+    )) for row in missing_rates)
+    unmatched = proposals(other_issuer, [rule])
+    assert all(line["BT-152"].state == Status.MISSING for line in unmatched.lines)
+    assert b"19" in mapping_bytes(rule)
+
+
+def test_default_rules_reject_other_fields_and_invalid_tax_values(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+    }, (
+        {"BT-146": Value("19", Origin("manual"), Status.CONFIRMED),
+         "BT-152": Value("101", Origin("manual"), Status.CONFIRMED)},
+    ))
+    with pytest.raises(InvoiceError, match="Standardwert"):
+        learn_defaults(rows, draft, [(0, "BT-146")])
+    with pytest.raises(InvoiceError, match="Steuersatz-Standardwert"):
+        learn_defaults(rows, draft, [(0, "BT-152")])
+
+
 def test_remember_imported_mapping_only_includes_confirmed_fields(sample):
     rows = geometry(sample.read_bytes())
     draft = Draft({
@@ -219,11 +277,11 @@ def test_value_only_region_stays_unconfirmed_and_preserves_existing_rules(sample
     assert any(c.text == "2026-11-05" for c in review.header["BT-2"].candidates)
 
 
-def test_region_requires_confirmed_issuer_single_row_and_matching_parser(sample):
+def test_region_does_not_require_confirmed_issuer_and_checks_single_row_and_parser(sample):
     rows = geometry(sample.read_bytes())
     row = next(row for row in rows if "Invoice Number:" in row.text)
-    with pytest.raises(InvoiceError, match="Verkäufernamen"):
-        map_region(rows, Draft({}, ()), None, "BT-1", 1, row.box)
+    mapping = map_region(rows, Draft({}, ()), None, "BT-1", 1, row.box)
+    assert mapping["fields"]["BT-1"]["parser"] == "text"
     draft = Draft({"BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)}, ())
     for box in ((0, 0, 1, 1), (.9, .8, 1, .9)):
         with pytest.raises(InvoiceError, match="Genau eine Textzeile"):

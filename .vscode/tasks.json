@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Start PDF zu E-Rechnung",
+      "type": "process",
+      "command": "bash",
+      "args": ["./start.sh"],
+      "windows": {
+        "command": "cmd.exe",
+        "args": ["/d", "/c", "start.bat"]
+      },
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

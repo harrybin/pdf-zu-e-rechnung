@@ -8,6 +8,7 @@ import sqlite3
 import zipfile
 from contextlib import closing
 from dataclasses import dataclass
+from decimal import Decimal
 from hashlib import sha256
 from importlib.resources import files
 from io import BytesIO
@@ -17,7 +18,7 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
-from .invoice import HEADER, LINE, InvoiceError, Parser
+from .invoice import HEADER, LINE, InvoiceError, Parser, canonical
 
 MAX_MAPPING_BYTES = 256 * 1024
 MAX_MAPPINGS = 200
@@ -81,6 +82,7 @@ class Mapping(TypedDict):
     fields: dict[str, Rule]
     lines: list[Table]
     omitted: NotRequired[list[str]]
+    defaults: NotRequired[dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -139,7 +141,8 @@ def parse_mapping(data: bytes) -> Mapping:
     if not validator.is_valid(parsed) or type(parsed["version"]) is not int:
         raise InvoiceError("Mapping: Struktur stimmt nicht mit Schema v1 überein.")
     mapping = cast(Mapping, parsed)
-    if not mapping["fields"] and not mapping["lines"] and not mapping.get("omitted"):
+    if not mapping["fields"] and not mapping["lines"] and not mapping.get("omitted") \
+            and not mapping.get("defaults"):
         raise InvoiceError("Mapping enthält keine Feld- oder Tabellenregeln.")
     if any(key not in HEADER or HEADER[key].required or key in mapping["fields"]
            for key in mapping.get("omitted", [])):
@@ -154,6 +157,19 @@ def parse_mapping(data: bytes) -> Mapping:
         _box(rule["box"])
         if "anchor" in rule:
             _literal(rule["anchor"])
+    for key, value in mapping.get("defaults", {}).items():
+        if key == "BT-3":
+            if value != "380":
+                raise InvoiceError("Mapping: Für BT-3 ist nur der Standardwert 380 erlaubt.")
+        elif key == "BT-152":
+            try:
+                normalized = canonical(value, LINE[key].parser)
+            except ValueError as exc:
+                raise InvoiceError("Mapping: Ungültiger Steuersatz-Standardwert.") from exc
+            if normalized != value or not 0 < Decimal(value) <= 100:
+                raise InvoiceError("Mapping: Steuersatz-Standardwert muss über 0 und höchstens 100 liegen.")
+        else:
+            raise InvoiceError("Mapping: Unzulässiger Standardwert.")
     tables = mapping["lines"]
     for table in tables:
         _box(table["box"])

@@ -318,6 +318,33 @@ def matches(rows: tuple[Row, ...], mapping: Mapping) -> bool:
     return all(_mark_hits(rows, mark) == 1 for mark in [selector["issuer"], *selector["anchors"]])
 
 
+def _layout_issuer(rows: tuple[Row, ...], draft: Draft) -> Mark | None:
+    """Return a stable layout issuer mark, using BT-27 when available."""
+    seller = draft.header.get("BT-27")
+    if seller is not None and seller.status == Status.CONFIRMED:
+        issuer = next((row for row in rows if _literal_match(row.text, seller.text)), None)
+        if issuer is not None:
+            box = [
+                max(0, issuer.box[0] - .018),
+                max(0, issuer.box[1] - .012),
+                min(1, issuer.box[2] + .04),
+                min(1, issuer.box[3] + .012),
+            ]
+            return {"page": issuer.page, "box": box, "text": seller.text, "tolerance": .01}
+
+    candidates: list[tuple[Row, str]] = []
+    for row in rows:
+        for labels in LABELS.values():
+            for label in labels:
+                if _after(row.text, label):
+                    candidates.append((row, label))
+    for row, label in candidates:
+        hits = [item for item in rows if _literal_match(item.text, label)]
+        if len(hits) == 1:
+            return {"page": row.page, "box": list(row.box), "text": label, "tolerance": .01}
+    return None
+
+
 def _table(
     rows: tuple[Row, ...], table: Table, kind: Kind, *, strict: bool
 ) -> list[dict[str, FieldReview]] | None:
@@ -427,12 +454,16 @@ def proposals(
         rules.append(("imported", imported))
     notes: list[str] = []
     line_views = []
+    header_defaults: dict[str, list[str]] = {}
+    line_defaults: dict[str, list[str]] = {}
     for kind, mapping in rules:
         if not matches(rows, mapping):
             if kind == "imported":
                 notes.append("Import passt nicht: Aussteller oder Layoutanker fehlen bzw. sind mehrdeutig.")
             continue
         notes.append(f"{'Gelernte Regel' if kind == 'learned' else 'Import'}: Aussteller + {len(mapping['selector']['anchors'])} Layoutanker eindeutig.")
+        for key, value in mapping.get("defaults", {}).items():
+            (header_defaults if key in HEADER else line_defaults).setdefault(key, []).append(value)
         for key, rule in mapping["fields"].items():
             hits = []
             for row in rows:
@@ -492,6 +523,21 @@ def proposals(
                         for c in view[index][key].candidates) for key in LINE}
             for index in range(count)
         ]
+    for key, values in header_defaults.items():
+        if not head[key]:
+            head[key] = _rank(
+                Candidate(value, Origin("default"), 0,
+                          "Regel-Standardwert; bitte fachlich prüfen")
+                for value in values
+            )
+    for key, values in line_defaults.items():
+        for line in lines:
+            if not line[key].candidates:
+                line[key] = _rank(
+                    Candidate(value, Origin("default"), 0,
+                              "Regel-Standardwert; bitte fachlich prüfen")
+                    for value in values
+                )
     if not lines:
         notes.append("Keine sicher segmentierte Tabelle. Positionen anhand des PDF-Texts anlegen.")
     else:
@@ -515,11 +561,9 @@ def learn(
            or review.header.get(key, FieldReview(Status.MISSING)).candidates for key in omitted):
         raise InvoiceError("Nur optionale Felder ohne Wert können als ausgelassen gelernt werden.")
     seller = draft.header.get("BT-27")
-    if seller is None or seller.status != Status.CONFIRMED:
-        raise InvoiceError("Vor dem Merken den Aussteller bestätigen.")
-    issuer = next((row for row in rows if _literal_match(row.text, seller.text)), None)
+    issuer = _layout_issuer(rows, draft)
     if issuer is None:
-        raise InvoiceError("Aussteller muss als stabiler Literalanker im PDF erkennbar sein.")
+        raise InvoiceError("Mapping: Eindeutiger Layoutanker fehlt.")
 
     def region(row: Row) -> list[float]:
         return [max(0, row.box[0] - .018), max(0, row.box[1] - .012),
@@ -541,7 +585,8 @@ def learn(
             imported["fields"].pop(key, None)
         if omitted:
             imported["omitted"] = sorted(omitted)
-        if not imported["fields"] and not imported["lines"] and not omitted:
+        if (not imported["fields"] and not imported["lines"] and not omitted
+                and not imported.get("defaults")):
             raise InvoiceError("Keine bestätigten Felder mit eindeutiger PDF-Zuordnung zum Speichern gefunden.")
         preview = proposals(rows, imported=imported)
         if confirmed_only:
@@ -566,7 +611,28 @@ def learn(
                         columns[key] = rule
                 if columns:
                     subset["lines"].append({**table, "columns": columns})
-            if not subset["fields"] and not subset["lines"] and not omitted:
+            accepted_defaults = {}
+            for key, value in imported.get("defaults", {}).items():
+                if key == "BT-3":
+                    choice = draft.header.get(key)
+                    field = preview.header[key]
+                    if (choice is not None and choice.status == Status.CONFIRMED
+                            and choice.text == value and field.candidates
+                            and field.candidates[0].text == value):
+                        accepted_defaults[key] = value
+                elif key == "BT-152" and draft.lines and len(preview.lines) == len(draft.lines):
+                    if all(
+                        (choice := line.get(key)) is not None
+                        and choice.status == Status.CONFIRMED and choice.text == value
+                        for line in draft.lines
+                    ):
+                        accepted_defaults[key] = value
+            if accepted_defaults:
+                subset["defaults"] = accepted_defaults
+            else:
+                subset.pop("defaults", None)
+            if (not subset["fields"] and not subset["lines"] and not omitted
+                    and not subset.get("defaults")):
                 raise InvoiceError(
                     "Keine bestätigten Felder mit eindeutiger PDF-Zuordnung zum Speichern gefunden."
                 )
@@ -587,7 +653,8 @@ def learn(
                 for table in imported["lines"]
             ):
                 raise InvoiceError("Import: Tabellenzuordnungen und Zeilenzahl erst eindeutig bestätigen.")
-        if imported["selector"]["issuer"]["text"].casefold() != seller.text.casefold():
+        if (seller is not None and seller.status == Status.CONFIRMED
+                and imported["selector"]["issuer"]["text"].casefold() != seller.text.casefold()):
             raise InvoiceError("Mapping: Ausstelleranker muss dem bestätigten Verkäufernamen entsprechen.")
         values = {value.text.casefold() for key, value in draft.header.items()
                   if key != "BT-27" and len(value.text) >= 4}
@@ -602,10 +669,10 @@ def learn(
         return imported
 
     mapping: Mapping = {
-        "version": 1, "selector": {
-            "issuer": {"page": issuer.page, "box": region(issuer), "text": seller.text, "tolerance": .01},
-            "anchors": [],
-        }, "fields": {}, "lines": [],
+        "version": 1,
+        "selector": {"issuer": issuer, "anchors": []},
+        "fields": {},
+        "lines": [],
     }
     if omitted:
         mapping["omitted"] = sorted(omitted)
@@ -765,6 +832,60 @@ def learn_selected(
     return learn(rows, review, draft, combined, omitted=omitted)
 
 
+def learn_defaults(
+    rows: tuple[Row, ...], draft: Draft, selected: list[tuple[int, str]],
+) -> Mapping:
+    """Build explicit, issuer-scoped defaults for supported fields without PDF values."""
+    if not selected:
+        raise InvoiceError("Zuerst mindestens ein Feld auswählen.")
+    defaults: dict[str, str] = {}
+    for index, key in selected:
+        if key not in {"BT-3", "BT-152"} or (key == "BT-3" and index >= 0) \
+                or (key == "BT-152" and index < 0):
+            raise InvoiceError("Als Standardwert können nur BT-3 und Positions-Steuersatz BT-152 dienen.")
+        values = draft.header if index < 0 else (
+            draft.lines[index] if index < len(draft.lines) else {}
+        )
+        value = values.get(key)
+        if value is None or value.status != Status.CONFIRMED:
+            raise InvoiceError("Zuerst alle ausgewählten Standardwerte bestätigen.")
+        try:
+            normalized = canonical(value.text, (HEADER if index < 0 else LINE)[key].parser)
+        except ValueError as exc:
+            raise InvoiceError(f"{key}: Eingabeformat prüfen.") from exc
+        if key == "BT-3" and normalized != "380":
+            raise InvoiceError("Als Standard-Belegtyp ist nur 380 (Rechnung) zulässig.")
+        if key == "BT-152" and not 0 < Decimal(normalized) <= 100:
+            raise InvoiceError("Ein Steuersatz-Standardwert muss über 0 und höchstens 100 liegen.")
+        if key in defaults and defaults[key] != normalized:
+            raise InvoiceError(f"{key}: Ausgewählte Standardwerte müssen übereinstimmen.")
+        defaults[key] = normalized
+
+    seller = draft.header.get("BT-27")
+    if seller is None or seller.status != Status.CONFIRMED:
+        raise InvoiceError("Vor dem Merken den Aussteller bestätigen.")
+    row = next((row for row in rows if _literal_match(row.text, seller.text)), None)
+    if row is None:
+        raise InvoiceError("Aussteller muss als stabiler Literalanker im PDF erkennbar sein.")
+    issuer: Mark = {
+        "page": row.page,
+        "box": [max(0, row.box[0] - .018), max(0, row.box[1] - .012),
+                min(1, row.box[2] + .04), min(1, row.box[3] + .012)],
+        "text": seller.text,
+        "tolerance": .01,
+    }
+    return parse_mapping(mapping_bytes({
+        "version": 1,
+        "selector": {
+            "issuer": issuer,
+            "anchors": [],
+        },
+        "fields": {},
+        "lines": [],
+        "defaults": defaults,
+    }))
+
+
 def map_region(
     rows: tuple[Row, ...], draft: Draft, mapping: Mapping | None,
     key: str, page: int, box: Box,
@@ -778,29 +899,25 @@ def map_region(
     crops = [crop for row in rows if row.page == page and (crop := _slice(row, box))]
     if len(crops) != 1:
         raise InvoiceError("Mapping: Genau eine Textzeile bzw. Tabellenzelle auswählen.")
-    seller = draft.header.get("BT-27")
-    if seller is None or seller.status != Status.CONFIRMED:
-        raise InvoiceError("Vor dem Zuordnen den Verkäufernamen (BT-27) bestätigen.")
     if mapping is None:
-        issuer = next((row for row in rows if _literal_match(row.text, seller.text)), None)
-        anchor = next(((row, label) for row in rows for labels in LABELS.values()
-                       for label in labels if _after(row.text, label)), None)
-        if issuer is None or anchor is None:
-            raise InvoiceError("Mapping: Eindeutiger Aussteller und stabiler Layoutanker fehlen.")
-        anchor_row, literal = anchor
+        issuer = _layout_issuer(rows, draft)
+        if issuer is None:
+            raise InvoiceError("Mapping: Eindeutiger Layoutanker fehlt.")
         mapping = {
             "version": 1,
             "selector": {
-                "issuer": {"page": issuer.page, "box": list(issuer.box), "text": seller.text},
-                "anchors": [{"page": anchor_row.page, "box": list(anchor_row.box),
-                             "text": literal}],
+                "issuer": issuer,
+                "anchors": [],
             },
             "fields": {}, "lines": [],
         }
     result = deepcopy(mapping)
-    if (result["selector"]["issuer"]["text"].casefold() != seller.text.casefold()
-            or not matches(rows, result)):
-        raise InvoiceError("Mapping: Aussteller oder Layoutanker passen nicht eindeutig.")
+    seller = draft.header.get("BT-27")
+    if (seller is not None and seller.status == Status.CONFIRMED
+            and result["selector"]["issuer"]["text"].casefold() != seller.text.casefold()):
+        raise InvoiceError("Mapping: Ausstelleranker muss dem bestätigten Verkäufernamen entsprechen.")
+    if not matches(rows, result):
+        raise InvoiceError("Mapping: Layoutanker passen nicht eindeutig.")
     crop = crops[0]
     spec = (HEADER if key in HEADER else LINE)[key]
     parser = spec.parser

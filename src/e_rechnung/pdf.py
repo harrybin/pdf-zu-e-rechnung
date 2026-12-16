@@ -17,8 +17,10 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 
 import pypdfium2 as pdfium
+import pdfplumber
 from facturx import generate_from_file
 from PIL import Image
+from pdfminer.pdfparser import PDFSyntaxError
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
@@ -410,16 +412,15 @@ def check_attachment(path: Path, expected: bytes) -> None:
 
 
 def _pages(path: Path) -> Iterator[tuple[str, tuple[int, int, str]]]:
-    with pdfium.PdfDocument(path) as document:
-        if not 1 <= len(document) <= MAX_PAGES:
+    with pdfplumber.open(path, strict_metadata=False) as text_document, pdfium.PdfDocument(path) as document:
+        if not 1 <= len(document) <= MAX_PAGES or len(text_document.pages) != len(document):
             raise InvoiceError("Hybrid: Unerwartete Seitenzahl.")
         for index in range(len(document)):
+            normalized = " ".join((text_document.pages[index].extract_text() or "").split())
             with closing(document[index]) as page:
                 width, height = page.get_size()
                 if width <= 0 or height <= 0 or width * height * 4 > MAX_RENDER_PIXELS:
                     raise InvoiceError("Hybrid: Seite zu groß für den 144-DPI-Vergleich.")
-                with closing(page.get_textpage()) as text:
-                    normalized = " ".join(text.get_text_bounded().split())
                 with closing(page.render(scale=2, rev_byteorder=True)) as bitmap:
                     image = bitmap.to_pil()
                     yield normalized, (*image.size, sha256(image.tobytes()).hexdigest())
@@ -436,7 +437,7 @@ def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tup
                 if old[0] != new[0]:
                     raise InvoiceError(f"Inhaltstreue fehlgeschlagen: Text unterscheidet sich auf Seite {count}.")
                 equal = equal and old[1] == new[1]
-    except (ValueError, pdfium.PdfiumError) as exc:
+    except (PDFSyntaxError, ValueError, pdfium.PdfiumError) as exc:
         if isinstance(exc, InvoiceError):
             raise
         raise InvoiceError("Inhaltstreue ungeprüft: Seitenzahl oder Darstellung weicht ab.") from exc

@@ -81,7 +81,6 @@ class PdfPreview(ttk.Frame):
             text="Blau: zugeordnet\nOrange gestrichelt: ohne Regel\n"
             "Rot: Text ohne Zuordnung\nDick: ausgewähltes Feld\n\n"
             "Feld auf Text ziehen oder Feld wählen und Bereich markieren. "
-            "Für manuelle Regeln zuerst BT-27 bestätigen. "
             "Doppelklick auf Markierung: Feld wählen.",
         )
         self.legend.place(relx=1, x=-4, y=4, anchor=tk.NE)

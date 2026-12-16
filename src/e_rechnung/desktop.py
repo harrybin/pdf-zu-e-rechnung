@@ -28,7 +28,7 @@ from .ai import (
 from .batch import Canceled, Document, State, check_canceled, chosen, inspect_batch, queue_documents
 from .cii import XmlValidator, manifest
 from .extract import (
-    Box, Candidate, FieldReview, Review, learn, learn_selected, map_region, matches,
+    Box, Candidate, FieldReview, Review, learn, learn_defaults, learn_selected, map_region, matches,
     merge_ai_suggestions, proposals,
 )
 from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, canonical
@@ -914,9 +914,6 @@ class Desktop:
         doc, index, key = self._selected_field()
         if doc.source is None:
             raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
-        seller = doc.draft.header.get("BT-27")
-        if seller is None or seller.status != Status.CONFIRMED:
-            raise InvoiceError("Vor dem Zuordnen den Verkäufernamen (BT-27) bestätigen.")
         self.preview.begin_pick(f"{index}:{key}")
 
     def _map_region(self, page: int, box: Box) -> None:
@@ -965,7 +962,7 @@ class Desktop:
             return EMPTY
         if index < 0:
             field = doc.review.header.get(key, EMPTY)
-            default = {"BT-5": "EUR", "BT-40": "DE", "BT-55": "DE"}.get(key)
+            default = {"BT-3": "380", "BT-5": "EUR", "BT-40": "DE", "BT-55": "DE"}.get(key)
             if field.state == Status.MISSING and default is not None:
                 return FieldReview(Status.SUGGESTED, (
                     Candidate(default, Origin("default"), 0, "Standardannahme, fachlich prüfen"),
@@ -1021,12 +1018,31 @@ class Desktop:
             self.entry.configure(state="normal")
             return
         if len(selection) > 1:
-            self.entry.configure(state="disabled", values=())
-            self.value.set("")
-            self.editor_label.set(
-                f"{len(selection)} Felder ausgewählt. Nur eindeutige Vorschläge "
-                "werden bestätigt; leere optionale Felder werden ausgelassen."
-            )
+            fields = [
+                (int(index), key, (HEADER if int(index) < 0 else LINE)[key])
+                for item in selection for index, key in [item.split(":")]
+            ]
+            if len({spec.parser for _, _, spec in fields}) == 1:
+                self.entry.configure(state="normal", values=())
+                existing = [
+                    (self._document().draft.header if index < 0
+                     else self._document().draft.lines[index]).get(key)
+                    for index, key, _ in fields
+                ]
+                self.value.set(existing[0].text if existing[0] is not None and all(
+                    value is not None and value.text == existing[0].text for value in existing
+                ) else "")
+                self.editor_label.set(
+                    f"{len(selection)} Felder ausgewählt. Gemeinsamen Wert eingeben und "
+                    "bestätigen; ohne Eingabe werden nur eindeutige Vorschläge bestätigt."
+                )
+            else:
+                self.entry.configure(state="disabled", values=())
+                self.value.set("")
+                self.editor_label.set(
+                    f"{len(selection)} Felder mit unterschiedlichen Feldtypen ausgewählt. "
+                    "Nur eindeutige Vorschläge werden bestätigt."
+                )
             self._show_preview(self._document())
             return
         self.entry.configure(state="normal")
@@ -1074,6 +1090,32 @@ class Desktop:
         selected = self.fields.selection()
         if len(selected) > 1:
             doc = self._document()
+            entered = self.value.get().strip()
+            if entered:
+                fields = [
+                    (int(index), key, (HEADER if int(index) < 0 else LINE)[key])
+                    for item in selected for index, key in [item.split(":")]
+                ]
+                parsers = {spec.parser for _, _, spec in fields}
+                if len(parsers) != 1:
+                    raise InvoiceError("Für eine gemeinsame Eingabe gleichartige Feldtypen auswählen.")
+                try:
+                    value = canonical(entered, next(iter(parsers)))
+                except ValueError as exc:
+                    raise InvoiceError("Eingabeformat für die ausgewählten Felder prüfen.") from exc
+                updates = []
+                for index, key, _ in fields:
+                    values = doc.draft.header if index < 0 else doc.draft.lines[index]
+                    updates.append((index, values, key, chosen(value, self._field(doc, index, key))))
+                for index, values, key, confirmed in updates:
+                    values[key] = confirmed
+                    if index < 0:
+                        doc.ignored.discard(key)
+                        doc.learned_ignored.discard(key)
+                        doc.empty_ignored.discard(key)
+                self._draft_changed(doc)
+                self.fields.selection_set(selected)
+                return
             updates = []
             omitted = set()
             for item in selected:
@@ -1337,14 +1379,30 @@ class Desktop:
             self.busy_status.set("Layoutregel lokal gemerkt.")
 
     def remember_field(self) -> None:
-        """Store only the selected, confirmed fields' validated layout rules."""
+        """Store selected layout rules and explicitly approved standard values."""
         doc = self._document()
         if doc.review is None:
             raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
         selected = [(int(index), key) for item in self.fields.selection()
                     for index, key in [item.split(":")]]
-        mapping = learn_selected(doc.rows, doc.review, doc.draft, doc.imported, selected,
-                                 self._learnable_omissions(doc))
+        default_selected = [item for item in selected if item[1] in {"BT-3", "BT-152"}]
+        layout_selected = [item for item in selected if item not in default_selected]
+        if default_selected:
+            defaults = learn_defaults(doc.rows, doc.draft, default_selected)
+            if layout_selected:
+                mapping = learn_selected(
+                    doc.rows, doc.review, doc.draft, doc.imported, layout_selected,
+                    self._learnable_omissions(doc),
+                )
+                if mapping["selector"]["issuer"] != defaults["selector"]["issuer"]:
+                    raise InvoiceError("Ausgewählte Regeln haben unterschiedliche Ausstelleranker.")
+                mapping["defaults"] = defaults["defaults"]
+                mapping = parse_mapping(mapping_bytes(mapping))
+            else:
+                mapping = defaults
+        else:
+            mapping = learn_selected(doc.rows, doc.review, doc.draft, doc.imported, selected,
+                                     self._learnable_omissions(doc))
         names = [
             f"{'Pos. ' + str(index + 1) + ': ' if index >= 0 else ''}"
             f"{key} {(HEADER if index < 0 else LINE)[key].label}"
@@ -1354,7 +1412,12 @@ class Desktop:
             "Ausgewählte Regeln lokal merken",
             f"Regeln für folgende Felder und den Ausstelleranker lokal speichern?\n\n"
             f"{chr(10).join(names)}\n\n"
-            "Rechnungswerte werden nicht gespeichert.",
+            + (
+                "Ausgewählte Standardwerte: " + ", ".join(
+                    f"{key} = {value}" for key, value in mapping.get("defaults", {}).items()
+                ) + ". Sie werden später nur als Vorschlag angezeigt."
+                if mapping.get("defaults") else "Rechnungswerte werden nicht gespeichert."
+            ),
             parent=self.root,
         ):
             self.store.remember(mapping)

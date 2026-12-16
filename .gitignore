@@ -15,3 +15,4 @@ PDF-zu-E-Rechnung.spec
 *.jar
 *.sqlite*
 !examples/*.json
+output/regeln.zip

@@ -7,15 +7,43 @@ from pathlib import Path
 
 import pytest
 from pypdf import PdfReader, PdfWriter
+from reportlab.pdfgen import canvas
 
 from e_rechnung.cii import XmlValidator, cii_bytes
 from e_rechnung.invoice import InvoiceError, reconcile
 from e_rechnung.extract import geometry
 from e_rechnung.pdf import (
-    PdfSource, PdfTools, check_attachment, export, pdfa_valid, preview_page, publish, recover_work,
+    PdfSource, PdfTools, _compare, check_attachment, export, pdfa_valid, preview_page, publish,
+    recover_work,
 )
 
 RUNTIME = Path(os.environ.get("ERECHNUNG_RESOURCES", ".runtime")).resolve()
+
+
+def test_fidelity_text_comparison_ignores_pdf_content_stream_order(tmp_path):
+    rows = (
+        (40, 740, "Left header"), (380, 740, "Right header"),
+        (40, 700, "First row"), (380, 700, "Amount 100.00"),
+        (40, 660, "Second row"), (380, 660, "Tax 19.00"),
+    )
+
+    def write_pdf(path, items):
+        pdf = canvas.Canvas(str(path), pagesize=(600, 800))
+        pdf.setFont("Helvetica", 12)
+        for x, y, text in items:
+            pdf.drawString(x, y, text)
+        pdf.save()
+
+    original, reordered, changed = (tmp_path / name for name in (
+        "original.pdf", "reordered.pdf", "changed.pdf",
+    ))
+    write_pdf(original, rows)
+    write_pdf(reordered, reversed(rows))
+    write_pdf(changed, (*rows[:-1], (380, 660, "Tax 20.00")))
+
+    assert _compare(original, reordered, lambda: None) == (True, 1)
+    with pytest.raises(InvoiceError, match="Text unterscheidet sich"):
+        _compare(original, changed, lambda: None)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
