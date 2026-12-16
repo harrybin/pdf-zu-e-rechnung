@@ -3,6 +3,8 @@ name: Build installers
 on:
   workflow_dispatch:
   push:
+    tags:
+      - 'v*'
     paths:
       - .github/workflows/installers.yml
 
@@ -72,3 +74,35 @@ jobs:
           name: macos-installer
           path: dist/*.dmg
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-installer
+          path: release/windows
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: macos-installer
+          path: release/macos
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          options=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" \
+            --verify-tag --draft --generate-notes --title "$RELEASE_TAG" \
+            --notes "Die Installer sind unsigniert; macOS unterstützt Apple Silicon. Für den Hybridexport sind externe Prüfwerkzeuge erforderlich." \
+            "${options[@]}" \
+            release/windows/PDF-zu-E-Rechnung-Setup.exe \
+            release/macos/PDF-zu-E-Rechnung-arm64.dmg
