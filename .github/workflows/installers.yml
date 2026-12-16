@@ -22,6 +22,7 @@ jobs:
         with:
           version: "0.9.3"
       - run: uv sync --locked --group build
+      - run: uv run --locked python scripts\check_tk.py
       - run: uv run --locked python scripts\install_validation.py
       - run: uv run --offline --locked --group build python scripts\package_app.py
       - name: Check packaged application

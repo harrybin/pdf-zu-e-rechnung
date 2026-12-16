@@ -23,8 +23,11 @@ Voraussetzungen: Python **3.13** mit Tkinter (z. B. python.org) und [uv](https:/
 
 ```powershell
 uv sync --locked --python 3.13
+uv run --locked python scripts\check_tk.py
 & '.\.venv\Scripts\python.exe' '.\scripts\install_validation.py'
 ```
+
+Der Tk-Test prüft die Tcl/Tk-Skripte, Themes und den tatsächlichen GUI-Start, bevor die App gestartet wird. Fehlen Dateien oder schlägt der Start fehl, im Python-Setup **Modify/Ändern** wählen und **Tcl/Tk and IDLE** aktivieren; danach den Tk-Test erneut ausführen.
 
 Der erste ausdrücklich gewählte Copilot-Aufruf lädt die zur SDK-Version passende Laufzeit automatisch herunter und prüft ihre SHA-256-Prüfsumme. Dafür ist eine Internetverbindung erforderlich; die anderen App-Funktionen brauchen sie nicht.
 Das Programmsymbol wird im Fenster und unter Windows in der Taskleiste angezeigt. Das dezente Relief liegt nur hinter der PDF-Vorschau und verändert weder das Original noch die Ausgabe.
