@@ -2,6 +2,7 @@
 
 import json
 import base64
+import asyncio
 import os
 import sys
 import types
@@ -171,6 +172,48 @@ def test_copilot_uses_toolless_sdk_and_validates_response(monkeypatch, mapping):
     tool_requests.append({"name": "unexpected"})
     with pytest.raises(InvoiceError, match="reinen Text-Regelvorschlag"):
         ai.suggest_mapping(ai.COPILOT_PROVIDER, "", "gpt-5.2", context)
+
+
+def test_visual_batch_cancellation_aborts_copilot_request():
+    cancel = Event()
+    aborted = []
+
+    class FakeSession:
+        async def send_and_wait(self, *_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        async def abort(self):
+            aborted.append(True)
+
+    async def run():
+        request = asyncio.create_task(
+            ai._send_and_wait_cancellable(FakeSession(), "prompt", cancel, timeout=120)
+        )
+        await asyncio.sleep(0)
+        cancel.set()
+        with pytest.raises(InvoiceError, match="KI-Mapping abgebrochen"):
+            await request
+
+    asyncio.run(run())
+    assert aborted == [True]
+
+
+def test_visual_batch_cancellation_reports_abort_failure():
+    cancel = Event()
+    cancel.set()
+
+    class FakeSession:
+        async def send_and_wait(self, *_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        async def abort(self):
+            raise RuntimeError("abort failed")
+
+    async def run():
+        with pytest.raises(ai.CopilotAbortError, match="nicht abgebrochen werden"):
+            await ai._send_and_wait_cancellable(FakeSession(), "prompt", cancel, timeout=120)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("image_limit", [1, 2])

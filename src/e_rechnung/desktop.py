@@ -20,6 +20,7 @@ from iso4217 import Currency
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from .ai import (
+    CopilotAbortError,
     CopilotDeviceCode,
     VisualInput,
     copilot_device_login,
@@ -242,7 +243,8 @@ class Desktop:
         more.configure(menu=menu)
         self.commands.append(more)
         add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
-        bar_buttons.append(ttk.Button(bar, text="Abbrechen", command=self.cancel.set))
+        self.cancel_button = ttk.Button(bar, text="Abbrechen", command=self.cancel.set)
+        bar_buttons.append(self.cancel_button)
         bar_buttons.append(more)
         _responsive_buttons(bar, bar_buttons, horizontal_padding=20)
         guide = ttk.Frame(left)
@@ -703,6 +705,7 @@ class Desktop:
 
     def _finished(self) -> None:
         self.worker = None
+        self.cancel_button.configure(text="Abbrechen", command=self.cancel.set)
         for button in self.commands:
             button.state(["!disabled"])
         self.busy_status.set("Abgebrochen." if self.cancel.is_set() else "Bereit.")
@@ -1690,6 +1693,9 @@ class Desktop:
         ):
             return
         self.busy_status.set("KI-Zuordnung für den Stapel läuft…")
+        self.cancel_button.configure(
+            text="KI-Aufruf abbrechen", command=self._cancel_ai_mapping,
+        )
         self.ai_progress_text.set("KI-Mapping wird gestartet…")
         self.ai_progress_frame.pack(fill=tk.X, padx=14, before=self.listing)
         self.ai_progress.start(12)
@@ -1701,7 +1707,7 @@ class Desktop:
                     lambda text: self.jobs.put(lambda: self.ai_progress_text.set(text)),
                 )
             except InvoiceError as exc:
-                if not self.cancel.is_set():
+                if not self.cancel.is_set() or isinstance(exc, CopilotAbortError):
                     self.jobs.put(lambda error=str(exc): self._ai_error(error))
                 return
             failures = []
@@ -1761,6 +1767,10 @@ class Desktop:
             finally:
                 self.jobs.put(self._finish_ai_progress)
         self._run(guarded_task)
+
+    def _cancel_ai_mapping(self) -> None:
+        self.cancel.set()
+        self.busy_status.set("KI-Aufruf wird abgebrochen…")
 
     def _finish_ai_progress(self) -> None:
         self.ai_progress.stop()

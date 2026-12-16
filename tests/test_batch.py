@@ -1018,6 +1018,7 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
             time.sleep(.025)
         assert app.ai_progress_frame.winfo_ismapped() or app.ai_progress_frame.winfo_manager() == "pack"
         assert app.ai_progress_text.get() == "Copilot erstellt das Mapping…"
+        assert app.cancel_button.cget("text") == "KI-Aufruf abbrechen"
         release.set()
         while app.worker is not None and time.monotonic() < deadline:
             root.update()
@@ -1034,6 +1035,7 @@ def test_copilot_mapping_flow_and_secondary_menu(sample, tmp_path, monkeypatch):
         assert app.fields.item("-1:BT-44", "values")[3] == "KI (prüfen)"
         assert app.store.list() == []
         assert not app.ai_progress_frame.winfo_manager()
+        assert app.cancel_button.cget("text") == "Abbrechen"
         assert not [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
 
         doc.draft.header["BT-1"] = confirmed

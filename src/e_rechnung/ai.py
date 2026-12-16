@@ -250,6 +250,31 @@ def _run_copilot(operation):
         ) from exc
 
 
+class CopilotAbortError(InvoiceError):
+    """The SDK could not stop a Copilot request after cancellation was requested."""
+
+
+async def _send_and_wait_cancellable(session, content: str, cancel: Event, **kwargs):
+    request = asyncio.create_task(session.send_and_wait(content, **kwargs))
+    while not request.done():
+        if cancel.is_set():
+            try:
+                await session.abort()
+            except Exception as exc:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+                raise CopilotAbortError(
+                    "Copilot-Aufruf konnte nicht abgebrochen werden."
+                ) from exc
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            raise InvoiceError("KI-Mapping abgebrochen.")
+        await asyncio.sleep(0.1)
+    if cancel.is_set():
+        raise InvoiceError("KI-Mapping abgebrochen.")
+    return request.result()
+
+
 def _copilot_models() -> list[str]:
     async def fetch() -> list[str]:
         async with _copilot_client() as client:
@@ -420,7 +445,9 @@ def suggest_visual_batch(
             ) as session:
                 on_progress("Copilot erstellt Werte und Regeln für den Stapel…"
                             if eligible else "Bildlimit: Copilot nutzt den Text aller geprüften PDFs…")
-                response = await session.send_and_wait(content, attachments=attachments, timeout=120)
+                response = await _send_and_wait_cancellable(
+                    session, content, cancel, attachments=attachments, timeout=120,
+                )
             text = getattr(response.data, "content", None) if response is not None else None
             if not isinstance(text, str) or not text.strip() or getattr(response.data, "tool_requests", None):
                 raise InvoiceError("GitHub Copilot lieferte keinen reinen Text-Regelvorschlag.")
