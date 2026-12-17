@@ -275,7 +275,8 @@ class Desktop:
                 "Regel: bestätigte Zuordnung, lokal für passende zukünftige Belege gespeichert. "
                 "Eine Bestätigung allein speichert noch keine Regel.\n"
                 "Unter »Zuordnungen & Regeln« einzeln als JSON oder zusammen als ZIP "
-                "austauschen. Importierte Regeln bleiben bis zur Prüfung vorgemerkt."
+                "austauschen. Importierte Regeln werden lokal gespeichert und bei passenden "
+                "PDFs automatisch als ungeprüfte Vorschau geladen."
             ),
         )
         self.guide_details.bind("<Configure>", lambda event: self.guide_details.configure(
@@ -296,12 +297,18 @@ class Desktop:
         listing.pack(fill=tk.X, padx=14, pady=(0, 8))
         listing_heading = ttk.Frame(listing, style="Surface.TFrame")
         listing_heading.pack(fill=tk.X, pady=(0, 5))
-        ttk.Label(listing_heading, text="Belegstapel - PDFs hierher ziehen", style="SectionTitle.TLabel").pack(
-            side=tk.LEFT
+        self.remove_pdf_button = ttk.Button(
+            listing_heading, text="PDF entfernen…", state="disabled",
+            command=lambda: self._action(self.remove_document),
         )
+        self.remove_pdf_button.pack(side=tk.RIGHT, padx=(8, 0))
+        self.commands.append(self.remove_pdf_button)
         ttk.Label(
             listing_heading, textvariable=self.batch_count, style="SectionMeta.TLabel",
         ).pack(side=tk.RIGHT)
+        ttk.Label(listing_heading, text="Belegstapel - PDFs hierher ziehen", style="SectionTitle.TLabel").pack(
+            side=tk.LEFT
+        )
         self.batch = self._tree(listing, (
             ("file", "PDF", 290), ("state", "Status", 125), ("xml", "CII", 110),
             ("pdfa", "PDF/A-3b", 100), ("fidelity", "Inhaltstreue", 120), ("msg", "Hinweis", 350),
@@ -741,24 +748,63 @@ class Desktop:
             raise InvoiceError("Ein Stapel läuft bereits.")
         documents = queue_documents(paths)
         learned = [mapping for _, mapping in self.store.list()]
+        imports = [mapping for _, mapping in self.store.pending()]
         self.documents = documents
-        self.batch.delete(*self.batch.get_children())
-        for index, document in enumerate(documents):
-            self.batch.insert("", tk.END, iid=str(index), values=(document.path.name, document.state))
-        self.batch.selection_set("0")
-        self._update_workflow()
+        self._render_batch(0)
         self._run(lambda: inspect_batch(
             documents, learned, self.cancel,
             lambda index, _doc: self.jobs.put(lambda i=index: self._update_row(i, "Einlesen")),
+            imports,
         ))
 
+    def remove_document(self) -> None:
+        """Remove the selected document from the batch without touching any files."""
+        if self.worker is not None:
+            raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
+        selection = self.batch.selection()
+        if not selection:
+            raise InvoiceError("Zuerst ein PDF im Belegstapel auswählen.")
+        documents = self.documents
+        index = int(selection[0])
+        if not messagebox.askyesno(
+            "PDF aus Belegstapel entfernen",
+            f"»{documents[index].path.name}« aus dem Belegstapel entfernen?\n\n"
+            "Der Prüfstand dieses Belegs geht verloren. Die Originaldatei bleibt unverändert.",
+            parent=self.root,
+        ):
+            return
+        if self.worker is not None or self.documents is not documents:
+            raise InvoiceError("Der Belegstapel wurde geändert. Bitte erneut auswählen.")
+        documents.pop(index)
+        self._render_batch(index)
+        if not documents:
+            self._show_document()
+
+    def _render_batch(self, selected: int) -> None:
+        self.batch.delete(*self.batch.get_children())
+        for index, document in enumerate(self.documents):
+            values, tags = self._batch_row(document)
+            self.batch.insert("", tk.END, iid=str(index), values=values, tags=tags)
+        if self.documents:
+            item = str(min(selected, len(self.documents) - 1))
+            self.batch.selection_set(item)
+            self.batch.focus(item)
+            self.batch.see(item)
+        self._update_workflow()
+
+    @staticmethod
+    def _batch_row(document: Document) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        values = (document.path.name, document.state, document.xml,
+                  document.pdfa, document.fidelity, document.message)
+        tags = (
+            ("ready",) if document.state in {State.APPROVABLE, State.EXPORTED} else
+            ("failed",) if document.state in {State.FAILED, State.CANCELED} else ()
+        )
+        return values, tags
+
     def _update_row(self, index: int, step: str = "") -> None:
-        document = self.documents[index]
-        self.batch.item(str(index), values=(document.path.name, document.state, document.xml,
-                                           document.pdfa, document.fidelity, document.message),
-                        tags=("ready",) if document.state in {State.APPROVABLE, State.EXPORTED}
-                        else ("failed",) if document.state in {State.FAILED, State.CANCELED}
-                        else ())
+        values, tags = self._batch_row(self.documents[index])
+        self.batch.item(str(index), values=values, tags=tags)
         self._update_workflow()
         if step:
             self.busy_status.set(f"{step}: Datei {index + 1} von {len(self.documents)}")
@@ -778,6 +824,10 @@ class Desktop:
         self.value.set("")
         self.editor_label.set("")
         selection = self.batch.selection()
+        self.remove_pdf_button.state(
+            ["!disabled" if selection and self.worker is None else "disabled"]
+        )
+        self.preview_mappings = []
         if not selection:
             self.info.set(EMPTY_GUIDANCE)
             self.info_summary.set(EMPTY_GUIDANCE)
@@ -965,16 +1015,6 @@ class Desktop:
         review = apply_line_defaults(review, doc.rows, (rule for _, rule in self.store.list()))
         if index < 0 and not review.header[key].candidates:
             raise InvoiceError("Mapping liefert keinen Wert; Bereich und Format prüfen.")
-        if not messagebox.askyesno(
-            "PDF-Bereich zuordnen",
-            f"{key} auf Seite {page} als Zuordnung für diesen Beleg übernehmen?\n"
-            "Der betroffene Wert bleibt unbestätigt. Bei Positionsfeldern werden alle "
-            "Positionen neu vorgeschlagen.\n"
-            "Dauerhaft als Regel speichern: Werte prüfen und "
-            "»Regeln aus bestätigten Feldern…« wählen.",
-            parent=self.root,
-        ):
-            return
         doc.imported = mapping
         doc.update_review(review)
         manual = deepcopy(mapping)
@@ -1416,13 +1456,14 @@ class Desktop:
             raise InvoiceError("Bitte eine JSON- oder ZIP-Datei auswählen.")
         count = self.store.stage(mappings)
         self.busy_status.set(
-            "Importe ungeprüft vorgemerkt. Unter Regeln verwalten mit einem PDF prüfen."
+            "Importe lokal gespeichert; passende PDFs erhalten sie künftig als ungeprüfte Vorschau."
         )
         messagebox.showinfo(
-            "Import vorgemerkt",
-            f"{count} neue Zuordnungen ungeprüft vorgemerkt. "
-            "Unter »Regeln verwalten« eine Vorschau für ein PDF laden und prüfen; "
-            "erst nach Bestätigung als Regel speichern.",
+            "Import gespeichert",
+            f"{count} neue Zuordnungen im Benutzerverzeichnis gespeichert. "
+            "Ab dem nächsten Einlesen werden sie bei passendem Aussteller automatisch als "
+            "ungeprüfte Vorschau geladen; Werte bleiben bis zur Bestätigung offen. "
+            "Unter »Regeln verwalten« lassen sie sich prüfen oder entfernen.",
             parent=self.root,
         )
 

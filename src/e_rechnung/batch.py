@@ -125,12 +125,26 @@ def queue_documents(paths: Iterable[Path]) -> list[Document]:
     return [Document(path) for path in selected]
 
 
+def _matching_import(rows: tuple[Row, ...], imports: Iterable[Mapping]) -> Mapping | None:
+    """Pick the most specific stored import whose issuer and layout anchors fit."""
+    return max(
+        (mapping for mapping in imports if matches(rows, mapping)),
+        key=lambda mapping: len(mapping["fields"])
+        + sum(len(table["columns"]) for table in mapping["lines"]),
+        default=None,
+    )
+
+
 def inspect_batch(
     documents: list[Document], learned: list[Mapping], cancel: Event,
-    notify: Callable[[int, Document], None],
+    notify: Callable[[int, Document], None], imports: Iterable[Mapping] = (),
 ) -> None:
-    """Read each document independently and report progress, even after a bad PDF."""
+    """Read each document independently and report progress, even after a bad PDF.
+
+    Stored imports only become an unconfirmed preview; they never confirm values.
+    """
     learned = tuple(learned)
+    imports = tuple(imports)
     for index, document in enumerate(documents):
         if cancel.is_set():
             document.state = State.CANCELED
@@ -138,7 +152,8 @@ def inspect_batch(
             try:
                 document.source, raw = PdfSource.open(document.path)
                 document.rows = geometry(raw)
-                document.apply_review(proposals(document.rows, learned))
+                document.imported = _matching_import(document.rows, imports)
+                document.apply_review(proposals(document.rows, learned, document.imported))
                 document.apply_omission_rules(learned)
             except InvoiceError as exc:
                 document.state, document.message = State.FAILED, str(exc)

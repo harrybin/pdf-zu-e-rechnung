@@ -18,7 +18,9 @@ from tkinterdnd2 import TkinterDnD
 from e_rechnung.ai import VisualSuggestion
 from e_rechnung.batch import Document, State, inspect_batch, queue_documents
 from e_rechnung.desktop import Desktop
-from e_rechnung.extract import Candidate, FieldReview, Review, learn_defaults, proposals
+from e_rechnung.extract import (
+    Candidate, FieldReview, Review, geometry, learn_defaults, map_region, proposals,
+)
 from e_rechnung.invoice import HEADER, Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import RuleStore, parse_mapping
 
@@ -39,6 +41,22 @@ def test_batch_50_and_51_are_handled_without_partial_intake(sample, tmp_path):
     inspect_batch(docs, [], Event(), lambda index, record: updates.append((index, record.state)))
     assert len(updates) == 50 and updates[15] == (15, State.FAILED)
     assert updates[-1] == (49, State.REVIEW) and docs[-1].review.header["BT-1"].candidates
+
+
+def test_stored_import_is_reloaded_as_unconfirmed_preview(sample, tmp_path):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({"BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)}, ())
+    row = next(row for row in rows if "Invoice Number:" in row.text)
+    mapping = map_region(rows, draft, None, "BT-1", row.page, row.box)
+    RuleStore(tmp_path / "rules.sqlite").stage([mapping])
+    restarted = RuleStore(tmp_path / "rules.sqlite")
+    [document] = queue_documents([sample])
+    inspect_batch([document], [], Event(), lambda *_: None,
+                  [stored for _, stored in restarted.pending()])
+    assert document.imported == mapping
+    assert document.review.header["BT-1"].state != Status.CONFIRMED
+    assert any(c.source.kind == "imported" for c in document.review.header["BT-1"].candidates)
+    assert "BT-1" not in document.draft.header and restarted.list() == []
 
 
 def test_blank_page_is_not_an_invoice(tmp_path):
@@ -837,7 +855,7 @@ def test_predefined_field_options_and_individual_confirmed_rule(sample, tmp_path
 
 
 @pytest.mark.ui
-def test_pdf_field_drop_rectangle_cancel_and_rule_persistence(sample, tmp_path, monkeypatch):
+def test_pdf_field_drop_and_rectangle_only_prompt_when_saving_rule(sample, tmp_path, monkeypatch):
     gc.collect()
     root = TkinterDnD.Tk()
     root.withdraw()
@@ -858,10 +876,11 @@ def test_pdf_field_drop_rectangle_cancel_and_rule_persistence(sample, tmp_path, 
         app.fields.selection_set("-1:BT-1")
         root.update()
         row = next(row for row in doc.rows if "Invoice Number:" in row.text)
-        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: False)
-        app._map_region(1, row.box)
-        assert doc.imported is None
-        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: True)
+        confirmations = []
+        monkeypatch.setattr(
+            "e_rechnung.desktop.messagebox.askyesno",
+            lambda title, _text, **_kw: confirmations.append(title) or True,
+        )
         app.preview.draw()
         left, top, width, height = app.preview.extent
         x = left + (row.box[0] + row.box[2]) / 2 * width
@@ -889,7 +908,9 @@ def test_pdf_field_drop_rectangle_cancel_and_rule_persistence(sample, tmp_path, 
                    for field, _, state in app.preview.overlays)
         assert app.store.list() == []
         app.confirm_field()
+        assert not confirmations
         app.remember()
+        assert len(confirmations) == 1
         assert len(app.store.list()) == 1
         assert sample.read_bytes() == original
         assert app.preview.point(-1, -1) is None
@@ -905,6 +926,7 @@ def test_pdf_field_drop_rectangle_cancel_and_rule_persistence(sample, tmp_path, 
         app.preview._press(SimpleNamespace(x=left + box[0] * width, y=top + box[1] * height))
         app.preview._release(SimpleNamespace(x=left + box[2] * width, y=top + box[3] * height))
         assert "BT-2" in doc.imported["fields"]
+        assert len(confirmations) == 1
         assert set(doc.manual_mappings["BT-2"]["fields"]) == {"BT-2"}
         assert "BT-2" not in doc.draft.header
         assert app.fields.item("-1:BT-2", "values")[2] == "2026-11-05"
@@ -938,7 +960,7 @@ def test_select_field_then_click_pdf_to_map(sample, tmp_path, monkeypatch):
         left, top, width, height = app.preview.extent
         x = left + (row.box[0] + row.box[2]) / 2 * width - app.preview.canvas.canvasx(0)
         y = top + (row.box[1] + row.box[3]) / 2 * height - app.preview.canvas.canvasy(0)
-        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: True)
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.askyesno", lambda *_a, **_kw: False)
         app.preview._press(SimpleNamespace(x=x, y=y))
         app.preview._release(SimpleNamespace(x=x, y=y))
         assert doc.imported and "BT-1" in doc.imported["fields"]
@@ -1033,6 +1055,68 @@ def test_drop_loads_multiple_pdfs_and_rejects_invalid_batches(sample, tmp_path, 
         assert app.worker is None
         assert [doc.path for doc in app.documents] == [first]
         assert app.documents[0].state == State.REVIEW
+    finally:
+        root.destroy()
+
+
+@pytest.mark.ui
+def test_remove_pdf_from_batch_keeps_other_reviews_and_source_files(sample, tmp_path, monkeypatch):
+    broken = tmp_path / "synthetic-invalid.pdf"
+    broken.write_bytes(b"synthetic invalid input")
+    remaining = tmp_path / "synthetic-remaining.pdf"
+    shutil.copyfile(sample, remaining)
+    paths = (sample, broken, remaining)
+    originals = {path: path.read_bytes() for path in paths}
+    decisions = iter((False, True, True, True))
+    monkeypatch.setattr(
+        "e_rechnung.desktop.messagebox.askyesno", lambda *_args, **_kwargs: next(decisions),
+    )
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        assert app.remove_pdf_button.instate(["disabled"])
+        app.load_paths(paths)
+        assert app.remove_pdf_button.instate(["disabled"])
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+
+        app.batch.selection_set("2")
+        root.update()
+        app.fields.selection_set("-1:BT-1")
+        root.update()
+        app.confirm_field()
+        last_doc = app.documents[2]
+        last_values = app.batch.item("2", "values")
+        app.batch.selection_set("1")
+        root.update()
+        app.remove_pdf_button.invoke()
+        assert tuple(doc.path for doc in app.documents) == paths
+        app.remove_pdf_button.invoke()
+        root.update()
+
+        assert [doc.path for doc in app.documents] == [sample, remaining]
+        assert app.batch.get_children() == ("0", "1")
+        assert app.batch.selection() == ("1",)
+        assert app.batch.item("1", "values") == last_values
+        assert app._document() is last_doc
+        assert app.preview.source == last_doc.source
+        assert "confirmed" in app.fields.item("-1:BT-1", "tags")
+        assert app.batch_count.get() == "2 / 50 PDFs"
+
+        app.remove_pdf_button.invoke()
+        root.update()
+        assert app.batch.selection() == ("0",)
+        app.remove_pdf_button.invoke()
+        root.update()
+        assert not app.documents and not app.batch.get_children()
+        assert app.batch_count.get() == "0 / 50 PDFs"
+        assert app.remove_pdf_button.instate(["disabled"])
+        assert app.preview.image is None and not app.fields.get_children()
+        assert all(path.read_bytes() == originals[path] for path in paths)
     finally:
         root.destroy()
 
