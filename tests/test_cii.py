@@ -8,7 +8,7 @@ import pytest
 from lxml import etree
 
 from e_rechnung.cii import XmlValidator, cii_bytes, xml_tree
-from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value, reconcile
+from e_rechnung.invoice import Draft, FieldValidationError, InvoiceError, Origin, Status, Value, reconcile
 
 RESOURCES = Path(os.environ.get("ERECHNUNG_RESOURCES", ".runtime"))
 
@@ -23,16 +23,25 @@ def test_missing_or_inconsistent_header(draft, key, changed):
         del head[key]
     else:
         head[key] = Value(changed, Origin("manual"), Status.CONFIRMED)
-    with pytest.raises(InvoiceError, match=key):
+    with pytest.raises(FieldValidationError, match=key) as error:
         reconcile(Draft(head, draft.lines))
+    assert error.value.fields[0] == (-1, key)
 
 
 @pytest.mark.parametrize("key", ["BT-129", "BT-130", "BT-131", "BT-153"])
 def test_unconfirmed_line_fails(draft, key):
     lines = draft.lines[0].copy(), draft.lines[1]
     lines[0][key] = Value(lines[0][key].text, Origin("imported"))
-    with pytest.raises(InvoiceError, match=key):
+    with pytest.raises(FieldValidationError, match=key) as error:
         reconcile(Draft(draft.header, lines))
+    assert error.value.fields == ((0, key),)
+
+
+def test_duplicate_position_numbers_identify_the_conflicting_rows(draft):
+    draft.lines[1]["BT-126"] = draft.lines[0]["BT-126"]
+    with pytest.raises(FieldValidationError, match="BT-126") as error:
+        reconcile(draft)
+    assert error.value.fields == ((0, "BT-126"), (1, "BT-126"))
 
 
 @pytest.mark.norm

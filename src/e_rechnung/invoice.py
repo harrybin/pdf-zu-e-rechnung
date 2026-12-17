@@ -1,6 +1,7 @@
 """Pilot invoice fields, provenance, normalization and business invariants."""
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -11,12 +12,21 @@ from iso4217 import Currency
 from stdnum import iban
 
 Parser = Literal["text", "date", "number", "country", "code", "currency", "iban"]
+FieldRef = tuple[int, str]
 CENT = Decimal("0.01")
 PROFILE_ID = "urn:cen.eu:en16931:2017"
 
 
 class InvoiceError(ValueError):
     """A safe, user-facing failure that identifies a stage without logging invoice values."""
+
+
+class FieldValidationError(InvoiceError):
+    """A validation failure with field IDs and zero-based line indices (-1 for the header)."""
+
+    def __init__(self, message: str, *fields: FieldRef) -> None:
+        super().__init__(message)
+        self.fields = fields
 
 
 class Status(StrEnum):
@@ -176,19 +186,22 @@ def canonical(text: str, parser: Parser) -> str:
     return text
 
 
-def _confirmed(values: dict[str, Value], matrix: dict[str, Field], prefix: str) -> dict[str, str]:
+def _confirmed(values: dict[str, Value], matrix: dict[str, Field], index: int = -1) -> dict[str, str]:
     result: dict[str, str] = {}
+    prefix = f"Position {index + 1}, " if index >= 0 else ""
     for key, spec in matrix.items():
         value = values.get(key)
         if value is None and not spec.required:
             continue
         if value is None or value.status != Status.CONFIRMED:
-            raise InvoiceError(f"{prefix}{key} ({spec.label}) bestätigen.")
+            raise FieldValidationError(f"{prefix}{key} ({spec.label}) bestätigen.", (index, key))
         try:
             result[key] = canonical(value.text, spec.parser)
         except ValueError as exc:
             guidance = "Datum prüfen (JJJJ-MM-TT)." if spec.parser == "date" else str(exc)
-            raise InvoiceError(f"{prefix}{key} ({spec.label}): {guidance}") from exc
+            raise FieldValidationError(
+                f"{prefix}{key} ({spec.label}): {guidance}", (index, key),
+            ) from exc
     return result
 
 
@@ -197,37 +210,56 @@ def _rounded(value: Decimal) -> Decimal:
 
 
 def _item(values: dict[str, str], index: int) -> Item:
-    prefix = f"Position {index}"
+    prefix = f"Position {index + 1}"
     rate = Decimal(values["BT-152"])
     category = values["BT-151"]
     if not ((category == "S" and 0 < rate <= 100) or (category == "Z" and rate == 0)):
-        raise InvoiceError(f"{prefix}: BT-151/152 – nur S mit positivem Satz oder Z mit 0.")
+        raise FieldValidationError(
+            f"{prefix}: BT-151/152 – nur S mit positivem Satz oder Z mit 0.",
+            (index, "BT-151"), (index, "BT-152"),
+        )
     quantity, price, net = (Decimal(values[key]) for key in ("BT-129", "BT-146", "BT-131"))
-    if quantity <= 0 or net != _rounded(quantity * price):
-        raise InvoiceError(f"{prefix}: BT-131 stimmt nicht mit Menge × Netto-Einzelpreis überein.")
+    if quantity <= 0:
+        raise FieldValidationError(f"{prefix}: BT-129 muss größer als null sein.", (index, "BT-129"))
+    if net != _rounded(quantity * price):
+        raise FieldValidationError(
+            f"{prefix}: BT-131 stimmt nicht mit Menge × Netto-Einzelpreis überein.", (index, "BT-131"),
+        )
     return Item(values["BT-126"], values["BT-153"], quantity, values["BT-130"],
                 price, net, category, rate)
 
 
 def reconcile(draft: Draft) -> Invoice:
     """Require confirmed evidence and reconcile the supported ordinary-invoice subset."""
-    head = _confirmed(draft.header, HEADER, "")
+    head = _confirmed(draft.header, HEADER)
     if head["BT-3"] != "380":
-        raise InvoiceError("BT-3: Nur gewöhnliche Rechnungen (380) werden unterstützt.")
+        raise FieldValidationError(
+            "BT-3: Nur gewöhnliche Rechnungen (380) werden unterstützt.", (-1, "BT-3"),
+        )
     if not 1 <= len(draft.lines) <= 500:
         raise InvoiceError("Zwischen 1 und 500 bestätigte Positionen sind erforderlich.")
     items = tuple(
-        _item(_confirmed(values, LINE, f"Position {index}, "), index)
-        for index, values in enumerate(draft.lines, 1)
+        _item(_confirmed(values, LINE, index), index)
+        for index, values in enumerate(draft.lines)
     )
-    if len({item.number for item in items}) != len(items):
-        raise InvoiceError("BT-126: Positionsnummern müssen eindeutig sein.")
+    counts = Counter(item.number for item in items)
+    duplicates = tuple((index, "BT-126") for index, item in enumerate(items) if counts[item.number] > 1)
+    if duplicates:
+        raise FieldValidationError("BT-126: Positionsnummern müssen eindeutig sein.", *duplicates)
     if any(item.tax_category == "S" for item in items) and not {"BT-31", "BT-32"} & head.keys():
-        raise InvoiceError("Für Kategorie S BT-31 (USt-IdNr.) oder BT-32 (Steuernummer) bestätigen.")
+        raise FieldValidationError(
+            "Für Kategorie S BT-31 (USt-IdNr.) oder BT-32 (Steuernummer) bestätigen.",
+            (-1, "BT-31"), (-1, "BT-32"),
+        )
     if head.get("BT-81", "") not in {"", "30", "58"}:
-        raise InvoiceError("BT-81: Im Pilot werden nur Überweisungen oder keine Angabe unterstützt.")
+        raise FieldValidationError(
+            "BT-81: Im Pilot werden nur Überweisungen oder keine Angabe unterstützt.", (-1, "BT-81"),
+        )
     if ("BT-81" in head) != ("BT-84" in head):
-        raise InvoiceError("BT-81 und BT-84 für Überweisung gemeinsam bestätigen.")
+        missing = "BT-84" if "BT-81" in head else "BT-81"
+        raise FieldValidationError(
+            "BT-81 und BT-84 für Überweisung gemeinsam bestätigen.", (-1, missing),
+        )
     groups: dict[tuple[str, Decimal], Decimal] = {}
     for item in items:
         key = item.tax_category, item.rate
@@ -243,7 +275,12 @@ def reconcile(draft: Draft) -> Invoice:
         "BT-106": net, "BT-109": net, "BT-110": tax, "BT-112": total, "BT-115": total
     }.items():
         if key in head and Decimal(head[key]) != expected:
-            raise InvoiceError(f"{key}: Belegsumme stimmt nicht; Sonderfälle nicht umdeuten.")
+            raise FieldValidationError(
+                f"{key}: Belegsumme stimmt nicht; Sonderfälle nicht umdeuten.", (-1, key),
+            )
     if total > 0 and not {"BT-9", "BT-20"} & head.keys():
-        raise InvoiceError("Bei offenem Zahlbetrag Fälligkeitsdatum (BT-9) oder Bedingungen (BT-20) bestätigen.")
+        raise FieldValidationError(
+            "Bei offenem Zahlbetrag Fälligkeitsdatum (BT-9) oder Bedingungen (BT-20) bestätigen.",
+            (-1, "BT-9"), (-1, "BT-20"),
+        )
     return Invoice(head, items, taxes, net, tax, total)

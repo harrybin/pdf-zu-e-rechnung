@@ -147,7 +147,7 @@ def _literal_match(text: str, literal: str) -> bool:
 
 
 def _after(text: str, literal: str) -> str:
-    boundary = "" if literal.endswith("#") else r"(?!\w)"
+    boundary = "" if literal.endswith(("#", ":")) else r"(?!\w)"
     match = re.match(re.escape(literal) + boundary, text, re.IGNORECASE)
     return text[match.end():].lstrip(" \t:–-") if match else ""
 
@@ -561,7 +561,7 @@ def proposals(
     if imported is not None:
         rules.append(("imported", imported))
     notes: list[str] = []
-    line_views = []
+    table_views: list[tuple[list[Table], list[dict[str, FieldReview]]]] = []
     header_defaults: dict[str, list[str]] = {}
     line_defaults: dict[str, list[str]] = {}
     for kind, mapping in rules:
@@ -612,8 +612,30 @@ def proposals(
                     break
                 mapped_lines.extend(view)
             else:
-                line_views.append(mapped_lines)
+                table_views.append((mapping["lines"], mapped_lines))
     heuristics = _heuristic_tables(rows)
+    line_views: list[list[dict[str, FieldReview]]] = []
+    layouts: list[list[dict]] = []
+    for tables, view in table_views:
+        layout = [{key: value for key, value in table.items() if key != "columns"} for table in tables]
+        mergeable = all("amount_rows" not in table for table in tables)
+        for index, previous in enumerate(line_views):
+            if not mergeable or layouts[index] != layout or len(previous) != len(view):
+                continue
+            if any(
+                left[key].candidates and right[key].candidates
+                and {c.text for c in left[key].candidates} != {c.text for c in right[key].candidates}
+                for left, right in zip(previous, view, strict=True) for key in LINE
+            ):
+                continue
+            line_views[index] = [
+                {key: _rank((*left[key].candidates, *right[key].candidates)) for key in LINE}
+                for left, right in zip(previous, view, strict=True)
+            ]
+            break
+        else:
+            layouts.append(layout)
+            line_views.append(view)
     lines = line_views[0] if line_views else heuristics
     def line_values(view: list[dict[str, FieldReview]]) -> list:
         return [[(key, tuple(c.text for c in field.candidates))
@@ -908,6 +930,8 @@ def learn_field(
         raise InvoiceError("Zuerst das ausgewählte Feld bestätigen.")
     if imported is not None and matches(rows, imported):
         subset = parse_mapping(mapping_bytes(imported))
+        subset.pop("defaults", None)
+        subset.pop("omitted", None)
         if index < 0:
             subset["fields"] = {key: subset["fields"][key]} if key in subset["fields"] else {}
             subset["lines"] = []
@@ -1077,6 +1101,29 @@ def learn_defaults(
     }))
 
 
+def _header_region(row: Row, crop: Row, box: Box, key: str, parser: str) -> Rule:
+    rule: Rule = {"page": row.page, "box": list(box), "parser": parser}
+    start = row.words.index(crop.words[0])
+    end = start + len(crop.words)
+    prefix = " ".join(word.text for word in row.words[:start])
+    text = " ".join(word.text for word in row.words[:end])
+    label = next((label for label in LABELS.get(key, ()) if _after(text, label)), None)
+    if label is None and (match := re.match(r"([^\W\d_](?:[^\W\d_]|[ .-]){2,63}:)", text)):
+        label = match[1]
+    if label is None:
+        return rule
+    expected = _possibilities(_after(crop.text, label) or crop.text, parser)
+    if not expected or _possibilities(_after(text, label), parser) != expected:
+        return rule
+    left = max(0, row.box[0] - .02)
+    right = (row.words[end].box[0] + row.words[end].box[2]) / 2 if end < len(row.words) else 1
+    if prefix and not _literal_match(prefix, label):
+        return rule
+    rule["anchor"] = label
+    rule["box"] = [left, max(0, row.box[1] - .02), right, min(1, row.box[3] + .02)]
+    return rule
+
+
 def map_region(
     rows: tuple[Row, ...], draft: Draft, mapping: Mapping | None,
     key: str, page: int, box: Box,
@@ -1087,7 +1134,7 @@ def map_region(
     if not (len(box) == 4 and all(0 <= n <= 1 for n in box)
             and box[0] < box[2] and box[1] < box[3]):
         raise InvoiceError("Mapping: Einen gültigen Bereich innerhalb der Seite wählen.")
-    crops = [crop for row in rows if row.page == page and (crop := _slice(row, box))]
+    crops = [(row, crop) for row in rows if row.page == page and (crop := _slice(row, box))]
     if len(crops) != 1:
         raise InvoiceError("Mapping: Genau eine Textzeile bzw. Tabellenzelle auswählen.")
     if mapping is None:
@@ -1109,19 +1156,15 @@ def map_region(
         raise InvoiceError("Mapping: Ausstelleranker muss dem bestätigten Verkäufernamen entsprechen.")
     if not matches(rows, result):
         raise InvoiceError("Mapping: Layoutanker passen nicht eindeutig.")
-    crop = crops[0]
+    row, crop = crops[0]
     spec = (HEADER if key in HEADER else LINE)[key]
     parser = spec.parser
-    raw = crop.text
-    label = next((label for label in LABELS.get(key, ()) if _after(raw, label)), None)
-    if label:
-        raw = _after(raw, label)
+    rule = _header_region(row, crop, box, key, parser) if key in HEADER else None
+    raw = (_after(crop.text, rule["anchor"]) or crop.text
+           if rule is not None and "anchor" in rule else crop.text)
     if not _possibilities(raw, parser):
         raise InvoiceError(f"{key}: Bereich enthält keinen passenden Wert; Auswahl prüfen.")
-    if key in HEADER:
-        rule: Rule = {"page": page, "box": list(box), "parser": parser}
-        if label:
-            rule["anchor"] = label
+    if rule is not None:
         if key in result.get("omitted", []):
             remaining = [item for item in result["omitted"] if item != key]
             if remaining:

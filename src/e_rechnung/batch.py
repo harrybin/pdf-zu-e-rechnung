@@ -8,7 +8,9 @@ from pathlib import Path
 from threading import Event
 
 from .extract import FieldReview, Review, Row, geometry, matches, proposals
-from .invoice import HEADER, Draft, InvoiceError, Origin, Status, Value, reconcile
+from .invoice import (
+    HEADER, Draft, FieldRef, FieldValidationError, InvoiceError, Origin, Status, Value, reconcile,
+)
 from .mappings import Mapping
 from .pdf import PdfSource
 
@@ -56,6 +58,7 @@ class Document:
     ignored: set[str] = field(default_factory=set)
     learned_ignored: set[str] = field(default_factory=set)
     empty_ignored: set[str] = field(default_factory=set)
+    invalid_fields: tuple[FieldRef, ...] = ()
 
     def apply_review(self, review: Review) -> None:
         """Seed a clean draft only from unambiguous already learned values."""
@@ -93,6 +96,7 @@ class Document:
 
     def refresh_readiness(self) -> None:
         """Flag remaining candidate decisions even for otherwise optional header fields."""
+        self.invalid_fields = ()
         try:
             reconcile(self.draft)
             if self.review is not None:
@@ -101,9 +105,14 @@ class Document:
                     if field.candidates and key not in self.draft.header and key not in self.ignored
                 ]
                 if unresolved:
-                    raise InvoiceError(f"Vorschlag für {unresolved[0]} bestätigen oder ausdrücklich auslassen.")
+                    key = unresolved[0]
+                    raise FieldValidationError(
+                        f"Vorschlag für {key} bestätigen oder ausdrücklich auslassen.", (-1, key),
+                    )
         except InvoiceError as exc:
             self.state, self.message = State.REVIEW, str(exc)
+            if isinstance(exc, FieldValidationError):
+                self.invalid_fields = exc.fields
         else:
             self.state, self.message = State.APPROVABLE, "Fachdaten vollständig; Normprüfung folgt beim Export."
 

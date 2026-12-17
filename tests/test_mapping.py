@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from reportlab.pdfgen import canvas
 
 from e_rechnung.batch import Document, chosen
 from e_rechnung.extract import (
@@ -451,7 +452,7 @@ def test_selected_rules_combine_only_confirmed_fields(sample):
         learn_selected(rows, review, draft, mapping, selected)
 
 
-def test_value_only_region_stays_unconfirmed_and_preserves_existing_rules(sample):
+def test_value_only_region_uses_label_and_preserves_existing_rules(sample):
     rows = geometry(sample.read_bytes())
     draft = Draft({"BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED)}, ())
     number = next(row for row in rows if "Invoice Number:" in row.text)
@@ -460,10 +461,38 @@ def test_value_only_region_stays_unconfirmed_and_preserves_existing_rules(sample
     mapping = map_region(rows, draft, original, "BT-2", 1, date_row.words[-1].box)
     assert "BT-2" not in original["fields"]
     assert mapping["fields"]["BT-1"] == original["fields"]["BT-1"]
-    assert "anchor" not in mapping["fields"]["BT-2"]
-    review = proposals(rows, [mapping])
-    assert review.header["BT-2"].state != Status.CONFIRMED
+    assert mapping["fields"]["BT-2"]["anchor"] == "invoice date"
+    review = proposals(rows, imported=mapping)
+    assert review.header["BT-2"].state == Status.SUGGESTED
     assert any(c.text == "2026-11-05" for c in review.header["BT-2"].candidates)
+
+
+def test_custom_label_replays_a_longer_value_only_for_the_matching_layout(tmp_path):
+    def invoice(name, seller, reference, y):
+        pdf = canvas.Canvas(str(tmp_path / name), pagesize=(600, 800))
+        pdf.drawString(40, 760, seller)
+        pdf.drawString(40, y, f"Document reference: {reference}")
+        pdf.save()
+        return geometry((tmp_path / name).read_bytes())
+
+    rows = invoice("first.pdf", "Test Seller", "SYN-1", 720)
+    draft = Draft({
+        "BT-27": Value("Test Seller", Origin("manual"), Status.CONFIRMED),
+        "BT-1": Value("SYN-1", Origin("manual"), Status.CONFIRMED),
+    }, ())
+    rule = learn_selected(rows, proposals(rows), draft, None, [(-1, "BT-1")])
+    assert rule["fields"]["BT-1"]["anchor"] == "Document reference:"
+    assert b"SYN-1" not in mapping_bytes(rule)
+    path = tmp_path / "learned.sqlite"
+    RuleStore(path).remember(rule)
+    learned = [mapping for _, mapping in RuleStore(path).list()]
+    value = "SYN-2026-000001234567890"
+    changed = invoice("changed.pdf", "Test Seller", value, 712)
+    field = proposals(changed, learned).header["BT-1"]
+    assert field.state == Status.CONFIRMED and field.candidates[0].text == value
+    other = invoice("other.pdf", "Other Seller", value, 712)
+    assert proposals(other, learned).header["BT-1"].state == Status.MISSING
+    assert proposals((*changed, changed[1]), learned).header["BT-1"].state != Status.CONFIRMED
 
 
 def test_region_does_not_require_confirmed_issuer_and_checks_single_row_and_parser(sample):
@@ -494,6 +523,22 @@ def test_region_on_table_cell_creates_a_column_rule_not_a_fixed_line_value(sampl
     review = proposals(rows, imported=mapping)
     assert [line["BT-153"].candidates[0].text for line in review.lines] == ["Montage", "Beratung"]
     assert all(line["BT-153"].state == Status.SUGGESTED for line in review.lines)
+
+
+def test_independently_learned_columns_replay_together(sample, draft):
+    rows = geometry(sample.read_bytes())
+    cell_row = next(row for row in rows if "Montage" in row.text)
+    rules = []
+    for key, text in (("BT-153", "Montage"), ("BT-146", "50")):
+        box = next(word.box for word in cell_row.words if word.text == text)
+        mapping = map_region(rows, draft, None, key, 1, box)
+        review = proposals(rows, imported=mapping)
+        rules.append(learn_selected(rows, review, draft, mapping, [(0, key)]))
+    lines = proposals(rows, rules).lines
+    assert len(lines) == 2
+    assert all(line[key].state == Status.CONFIRMED for line in lines for key in ("BT-153", "BT-146"))
+    assert lines[1]["BT-153"].candidates[0].text == "Beratung"
+    assert lines[1]["BT-146"].candidates[0].text == "20"
 
 
 @pytest.mark.parametrize("problem", [

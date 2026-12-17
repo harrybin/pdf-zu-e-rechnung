@@ -34,7 +34,9 @@ from .extract import (
     map_region, matches,
     merge_ai_suggestions, proposals, rule_gaps,
 )
-from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, canonical
+from .invoice import (
+    HEADER, LINE, Draft, FieldRef, FieldValidationError, InvoiceError, Origin, Status, canonical,
+)
 from .mappings import (
     Mapping, RuleStore, import_bundle, import_mapping, mapping_bundle, mapping_bytes, parse_mapping,
 )
@@ -169,7 +171,7 @@ class Desktop:
         left.pack_propagate(False)
         workspace.add(left, weight=1)
         self.preview = PdfPreview(
-            workspace, self._action, self._map_region, self._select_overlay,
+            workspace, self._action, self._map_region, self._select_field_row,
             lambda: self._show_preview(self._document()),
         )
         workspace.add(self.preview, weight=1)
@@ -273,7 +275,7 @@ class Desktop:
                 "Zuordnung (Mapping): Vorlage für Fundstellen im ausgewählten Beleg; "
                 "Vorschläge müssen geprüft werden.\n"
                 "Regel: bestätigte Zuordnung, lokal für passende zukünftige Belege gespeichert. "
-                "Eine Bestätigung allein speichert noch keine Regel.\n"
+                "Bestätigte manuelle PDF-Zuordnungen werden als lokale Regeln gespeichert, wenn sie eindeutig sind.\n"
                 "Unter »Zuordnungen & Regeln« einzeln als JSON oder zusammen als ZIP "
                 "austauschen. Importierte Regeln werden lokal gespeichert und bei passenden "
                 "PDFs automatisch als ungeprüfte Vorschau geladen."
@@ -350,6 +352,7 @@ class Desktop:
             ("text", "Wert / Vorschlag", 180), ("source", "Herkunft / Seite", 140),
             ("mapping", "Zuordnung", 115),
         ), 6)
+        self.fields.tag_configure("invalid", background="#fde9e8", foreground="#8f3535")
         self.field_column_labels = {
             column: self.fields.heading(column, "text") for column in self.fields["columns"]
         }
@@ -370,11 +373,13 @@ class Desktop:
         editor = ttk.Frame(fields, style="Surface.TFrame")
         self.entry = ttk.Combobox(editor, textvariable=self.value, width=48)
         self.entry.pack(fill=tk.X, expand=True)
+        self.entry.bind("<Return>", self._confirm_field_on_enter)
+        self.entry.bind("<KP_Enter>", self._confirm_field_on_enter)
         actions = ttk.Frame(fields, style="Surface.TFrame")
         field_buttons = []
         for label, fn in (
             ("Auswahl bestätigen", self.confirm_field), ("Wert auslassen", self.clear_field),
-            ("Offene prüfen…", self.confirm_unique),
+            ("Alles bestätigen…", self.confirm_unique),
             ("Position hinzufügen", self.add_line), ("Position entfernen…", self.remove_line),
             ("Feld im PDF zuordnen", self.start_region_selection),
             ("Regel für Auswahl…", self.remember_field),
@@ -534,6 +539,10 @@ class Desktop:
             "TCombobox", fieldbackground=colors["surface"], foreground=colors["ink"],
             padding=5,
         )
+        style.map("TCombobox", fieldbackground=[
+            ("invalid", "!disabled", colors["ambiguous_bg"]),
+            *style.map("TCombobox", "fieldbackground"),
+        ])
         style.configure(
             "Treeview", background=colors["surface"], fieldbackground=colors["surface"],
             foreground=colors["ink"], rowheight=23, borderwidth=0,
@@ -543,6 +552,7 @@ class Desktop:
             background=[("selected", colors["blue"])],
             foreground=[("selected", "#ffffff")],
         )
+        style.map("Invalid.Treeview", background=[("selected", colors["ambiguous_ink"])])
         style.configure(
             "Treeview.Heading", background="#e8eef7", foreground=colors["navy"],
             font=("Segoe UI", 9, "bold"), relief="flat", padding=(5, 6),
@@ -652,6 +662,11 @@ class Desktop:
         self.entry.icursor(tk.END)
         return "break"
 
+    def _confirm_field_on_enter(self, _event: tk.Event) -> str:
+        if self.worker is None and not self.entry.instate(["disabled"]):
+            self._action(self.confirm_field)
+        return "break"
+
     def _apply_field_sort(self) -> None:
         if self.field_sort_column is None:
             return
@@ -670,6 +685,8 @@ class Desktop:
             return True
         except InvoiceError as exc:
             messagebox.showwarning("Lokale Prüfung", str(exc), parent=self.root)
+            if isinstance(exc, FieldValidationError):
+                self._focus_validation_field(exc.fields)
         except OSError:
             messagebox.showerror("Lokaler Zugriff", "Datei oder Ordner nicht zugänglich.", parent=self.root)
         return False
@@ -866,6 +883,7 @@ class Desktop:
                               [rule for _, rule in self.store.list()])
             if matches(doc.rows, rule)
         ]
+        invalid_fields = set(doc.invalid_fields)
         for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
             for key, spec in (HEADER if index == -1 else LINE).items():
                 field = self._field(doc, index, key)
@@ -887,20 +905,30 @@ class Desktop:
                     "missing" if spec.required and field.state == Status.MISSING else ""
                 )
                 mapped = self._has_mapping(index, key)
-                self.fields.insert("", tk.END, iid=f"{index}:{key}",
-                    tags=(tag,) if tag else ("unmapped",) if not mapped else (),
-                    values=(
-                    name, ("automatisch (gelernt)" if confirmed.source.kind == "learned" else "bestätigt")
-                    if confirmed else ("ausgelassen (Regel)" if key in doc.learned_ignored
-                                       else "ausgelassen") if (
-                        index < 0 and key in doc.ignored
-                    ) else {
+                invalid = (index, key) in invalid_fields
+                tags = (tag,) if tag else ("unmapped",) if not mapped else ()
+                if invalid and tag != "missing":
+                    status = "prüfen"
+                elif confirmed:
+                    status = "automatisch (gelernt)" if confirmed.source.kind == "learned" else "bestätigt"
+                elif index < 0 and key in doc.ignored:
+                    status = "ausgelassen (Regel)" if key in doc.learned_ignored else "ausgelassen"
+                else:
+                    status = {
                         Status.MISSING: "fehlt" if spec.required else "optional",
                         Status.AMBIGUOUS: "mehrdeutig", Status.SUGGESTED: "Vorschlag",
                         Status.CONFIRMED: "Vorschlag",
-                    }[field.state], confirmed.text if confirmed else candidate.text if candidate else "",
-                    location, "zugeordnet" if mapped else "nicht zugeordnet",
-                ))
+                    }[field.state]
+                if invalid:
+                    tags = ("invalid", "missing") if tag == "missing" else ("invalid",)
+                self.fields.insert(
+                    "", tk.END, iid=f"{index}:{key}",
+                    tags=tags,
+                    values=(
+                        name, status, confirmed.text if confirmed else candidate.text if candidate else "",
+                        location, "zugeordnet" if mapped else "nicht zugeordnet",
+                    ),
+                )
         self._apply_field_sort()
         if selected is not None and self.fields.exists(selected):
             self.fields.selection_set(selected)
@@ -957,10 +985,25 @@ class Desktop:
         selected = self.fields.selection()
         self.preview.show(doc.source, doc.rows, overlays, selected[0] if selected else "")
 
-    def _select_overlay(self, field: str) -> None:
+    def _select_field_row(self, field: str) -> None:
         if self.fields.exists(field):
             self.fields.selection_set(field)
             self.fields.see(field)
+
+    def _focus_validation_field(self, fields: tuple[FieldRef, ...]) -> None:
+        def select_editor_text(item: str) -> None:
+            if self.fields.selection() == (item,):
+                self.entry.focus_set()
+                self.entry.selection_range(0, tk.END)
+
+        for index, key in fields:
+            item = f"{index}:{key}"
+            if self.fields.exists(item):
+                self._select_field_row(item)
+                self.fields.focus(item)
+                # The selection event loads the value before the editor text is selected.
+                self.root.after_idle(select_editor_text, item)
+                return
 
     def _drag_start(self, event: tk.Event) -> None:
         self.drag_field = self.fields.identify_row(event.y)
@@ -1090,6 +1133,9 @@ class Desktop:
 
     def _show_field(self) -> None:
         selection = self.fields.selection()
+        invalid = len(selection) == 1 and self.fields.tag_has("invalid", selection[0])
+        self.fields.configure(style="Invalid.Treeview" if invalid else "Treeview")
+        self.entry.state(["invalid" if invalid else "!invalid"])
         if self.preview.pick_field and selection != (self.preview.pick_field,):
             self.preview.cancel_pick()
         if not selection:
@@ -1193,6 +1239,7 @@ class Desktop:
                         doc.empty_ignored.discard(key)
                 self._draft_changed(doc)
                 self.fields.selection_set(selected)
+                self._learn_confirmed_edits(doc, [(index, key) for index, _, key, _ in updates])
                 return
             updates = []
             omitted = set()
@@ -1224,6 +1271,7 @@ class Desktop:
             if updates or new_omissions:
                 self._draft_changed(doc)
                 self.fields.selection_set(selected)
+                self._learn_confirmed_edits(doc, [(index, key) for index, _, key, _ in updates])
             else:
                 self.busy_status.set("Keine offenen Felder zum Bestätigen oder Auslassen.")
             return
@@ -1248,6 +1296,37 @@ class Desktop:
             doc.learned_ignored.discard(key)
             doc.empty_ignored.discard(key)
         self._draft_changed(doc, f"{index}:{key}")
+        self._learn_confirmed_edits(doc, [(index, key)])
+
+    def _learn_confirmed_edits(self, doc: Document, updated: list[tuple[int, str]]) -> None:
+        if doc.review is None or doc.source is None:
+            return
+        eligible: dict[str, tuple[int, Mapping | None]] = {}
+        for index, key in updated:
+            values = doc.draft.header if index < 0 else doc.draft.lines[index]
+            value = values[key]
+            manual = doc.manual_mappings.get(key)
+            if manual is not None or value.source.kind == "manual":
+                eligible.setdefault(key, (index, manual))
+        if not eligible:
+            return
+        doc.source.unchanged()
+        messages = []
+        saved = []
+        pending = []
+        for key, (index, manual) in sorted(eligible.items()):
+            try:
+                rule = learn_selected(doc.rows, doc.review, doc.draft, manual, [(index, key)])
+            except InvoiceError:
+                pending.append(key)
+                continue
+            self.store.remember(rule)
+            saved.append(key)
+        if saved:
+            messages.append("Lokal als Regel gespeichert: " + ", ".join(saved) + ".")
+        if pending:
+            messages.append("Nur für diesen Beleg bestätigt, keine eindeutige Regel: " + ", ".join(pending) + ".")
+        self.busy_status.set(" ".join(messages))
 
     def clear_field(self) -> None:
         """Clear a field without confirming or learning the displayed proposal."""
@@ -1287,6 +1366,7 @@ class Desktop:
             for _, values, key, value in updates:
                 values[key] = value
             self._draft_changed(doc)
+            self._learn_confirmed_edits(doc, [(index, key) for index, _, key, _ in updates])
 
     def _confirm_suggestions(self, suggestions: list[tuple[int, str, str]]) -> bool:
         window = tk.Toplevel(self.root)
@@ -1985,10 +2065,10 @@ class Desktop:
             if selected and selected.review is not None and not selected.draft.lines:
                 detail += ("\nKeine Position vorhanden: »Position hinzufügen« wählen und "
                            "alle Pflichtangaben der Position mit dem PDF abgleichen und bestätigen.")
-            raise InvoiceError(
-                "Keine freigabefähigen Belege. Andere Belege müssen nicht fertig sein."
-                + detail
-            )
+            message = "Keine freigabefähigen Belege. Andere Belege müssen nicht fertig sein." + detail
+            if selected and selected.invalid_fields:
+                raise FieldValidationError(message, *selected.invalid_fields)
+            raise InvoiceError(message)
         tools = None if xml_only else PdfTools.discover(self.runtime)
         mode = "CII-XML (kein ZUGFeRD, keine XRechnung)" if xml_only else "Hybrid-PDF"
         chosen_documents = self._approve_batch(ready, mode)

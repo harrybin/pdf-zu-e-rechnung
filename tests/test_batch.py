@@ -141,6 +141,7 @@ def test_confirm_unique_does_not_replace_confirmed_or_omitted_payment_method():
         _field=Desktop._field,
         _confirm_suggestions=lambda _suggestions: True,
         _draft_changed=lambda _doc: None,
+        _learn_confirmed_edits=lambda _doc, _updated: None,
     )
     confirmed = Value("30", Origin("manual"), Status.CONFIRMED)
     doc.draft.header["BT-81"] = confirmed
@@ -234,6 +235,61 @@ def test_export_explains_selected_document_missing_positions(draft):
     assert "Positionen" in str(error.value)
 
 
+@pytest.mark.ui
+@pytest.mark.parametrize(("index", "key", "changed", "corrected"), [
+    (-1, "BT-106", "119", "120"),
+    (1, "BT-131", "21", "20"),
+])
+def test_blocked_export_selects_and_scrolls_to_invalid_field(
+    draft, tmp_path, monkeypatch, index, key, changed, corrected,
+):
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        values = draft.header if index < 0 else draft.lines[index]
+        values[key] = Value(changed, Origin("manual"), Status.CONFIRMED)
+        doc = Document(Path("synthetic.pdf"), draft=draft, review=Review({}, (), ()))
+        doc.refresh_readiness()
+        app.documents = [doc]
+        app._render_batch(0)
+        root.deiconify()
+        root.update()
+        app.fields.selection_set("-1:BT-1")
+        app.fields.focus_force()
+        root.update()
+        target = f"{index}:{key}"
+        assert not app.fields.bbox(target)
+
+        warnings = []
+        monkeypatch.setattr("e_rechnung.desktop.messagebox.showwarning",
+                            lambda title, message, **_: warnings.append((title, message)))
+        release = next(b for b in app.commands if b.cget("text") == "Hybrid-PDF freigeben…")
+        release.invoke()
+        root.update()
+
+        assert warnings[0][0] == "Lokale Prüfung" and key in warnings[0][1]
+        assert app.fields.selection() == (target,)
+        assert app.fields.focus() == target and app.fields.bbox(target)
+        assert app.fields.set(target, "state") == "prüfen"
+        assert ttk.Style(root).lookup(app.fields.cget("style"), "background", ("selected",)) == "#8f3535"
+        assert root.focus_get() == app.entry
+        assert app.entry.instate(["invalid"])
+        assert app.entry.selection_present()
+        assert app.entry.index(tk.SEL_FIRST) == 0 and app.entry.index(tk.SEL_LAST) == len(changed)
+        assert values[key].text == changed and values[key].status == Status.CONFIRMED
+
+        app.value.set(corrected)
+        app.confirm_field()
+        root.update()
+        assert doc.state == State.APPROVABLE
+        assert app.fields.set(target, "state") == "bestätigt"
+        assert "invalid" not in app.fields.item(target, "tags")
+        assert app.entry.instate(["!invalid"])
+    finally:
+        root.destroy()
+
+
 def test_confirm_selected_fields_applies_one_validated_value_to_each():
     doc = Document(Path("synthetic.pdf"))
     doc.draft = Draft({}, ({}, {}))
@@ -258,6 +314,7 @@ def test_confirm_selected_fields_applies_one_validated_value_to_each():
         _document=lambda: doc,
         _field=Desktop._field,
         _draft_changed=lambda _doc: None,
+        _learn_confirmed_edits=lambda _doc, _updated: None,
     )
     Desktop.confirm_field(app)
     assert [line["BT-152"] for line in doc.draft.lines] == [
@@ -349,7 +406,7 @@ def test_native_desktop_loads_a_synthetic_pdf(sample, tmp_path, monkeypatch):
         assert not app.guide_details.winfo_manager()
         app.guide_toggle.invoke()
         assert app.guide_details.winfo_manager() == "pack"
-        assert "Bestätigung allein speichert noch keine Regel" in app.guide_details.cget("text")
+        assert "Bestätigte manuelle PDF-Zuordnungen" in app.guide_details.cget("text")
         app.guide_toggle.invoke()
         assert not app.guide_details.winfo_manager()
         menu_button = next(button for button in app.commands
@@ -604,6 +661,9 @@ def test_selected_fields_confirm_only_unambiguous_values(sample, tmp_path):
     root.withdraw()
     try:
         app = Desktop(root, tmp_path, tmp_path)
+        root.geometry("1400x900")
+        root.deiconify()
+        root.update()
         app.load_paths((sample,))
         deadline = time.monotonic() + 10
         while app.worker is not None and time.monotonic() < deadline:
@@ -646,7 +706,10 @@ def test_selected_fields_confirm_only_unambiguous_values(sample, tmp_path):
         root.update()
         assert str(app.entry.cget("state")) != "disabled"
         app.value.set("19")
-        app.confirm_field()
+        app.entry.focus_force()
+        root.update()
+        assert root.focus_get() == app.entry
+        app.entry.event_generate("<Return>")
         assert all(line["BT-152"].text == "19" for line in doc.draft.lines)
         app.clear_field()
         assert all("BT-152" not in line for line in doc.draft.lines)
@@ -684,7 +747,7 @@ def test_selected_empty_optional_field_can_be_learned_as_omitted(sample, tmp_pat
 
 
 @pytest.mark.ui
-def test_confirm_unique_lists_field_names_and_respects_cancel(sample, tmp_path):
+def test_confirm_all_button_lists_field_names_and_respects_cancel(sample, tmp_path):
     root = TkinterDnD.Tk()
     root.withdraw()
     try:
@@ -694,6 +757,11 @@ def test_confirm_unique_lists_field_names_and_respects_cancel(sample, tmp_path):
         while app.worker is not None and time.monotonic() < deadline:
             root.update()
             time.sleep(.025)
+        assert app.worker is None
+        doc = app.documents[0]
+        app.fields.selection_set("-1:BT-1")
+        root.update()
+        confirm_all = next(b for b in app.commands if b.cget("text") == "Alles bestätigen…")
         seen = []
 
         def respond(button_text):
@@ -707,14 +775,17 @@ def test_confirm_unique_lists_field_names_and_respects_cancel(sample, tmp_path):
             button.invoke()
 
         root.after(100, lambda: respond("Abbrechen"))
-        app.confirm_unique()
-        assert not app.documents[0].draft.header
+        confirm_all.invoke()
+        assert not doc.draft.header
         assert any(row[0] == f"BT-1 {HEADER['BT-1'].label}" and row[1] == "SYN-001"
                    for row in seen[-1])
 
         root.after(100, lambda: respond("Vorschläge bestätigen"))
-        app.confirm_unique()
-        assert app.documents[0].draft.header["BT-1"].text == "SYN-001"
+        confirm_all.invoke()
+        assert doc.draft.header["BT-1"].text == "SYN-001"
+        assert doc.draft.header["BT-3"].text == "380"
+        assert doc.draft.lines[0]["BT-153"].text == "Montage"
+        assert "BT-35" not in doc.draft.header
         assert seen[0] == seen[1]
     finally:
         root.destroy()
@@ -855,7 +926,7 @@ def test_predefined_field_options_and_individual_confirmed_rule(sample, tmp_path
 
 
 @pytest.mark.ui
-def test_pdf_field_drop_and_rectangle_only_prompt_when_saving_rule(sample, tmp_path, monkeypatch):
+def test_pdf_field_drop_and_rectangle_learn_on_confirmation(sample, tmp_path, monkeypatch):
     gc.collect()
     root = TkinterDnD.Tk()
     root.withdraw()
@@ -909,6 +980,8 @@ def test_pdf_field_drop_and_rectangle_only_prompt_when_saving_rule(sample, tmp_p
         assert app.store.list() == []
         app.confirm_field()
         assert not confirmations
+        assert len(app.store.list()) == 1
+        assert "BT-1" in app.busy_status.get()
         app.remember()
         assert len(confirmations) == 1
         assert len(app.store.list()) == 1
@@ -917,7 +990,7 @@ def test_pdf_field_drop_and_rectangle_only_prompt_when_saving_rule(sample, tmp_p
         with pytest.raises(InvoiceError, match="innerhalb"):
             app.preview.drop(-1, -1)
 
-        # A value-only rectangle creates a separate, still unconfirmed header rule.
+        # A value-only rectangle uses the neighboring label but still needs confirmation.
         app.fields.selection_set("-1:BT-2")
         root.update()
         date_row = next(row for row in doc.rows if "Invoice Date:" in row.text)
@@ -931,6 +1004,10 @@ def test_pdf_field_drop_and_rectangle_only_prompt_when_saving_rule(sample, tmp_p
         assert "BT-2" not in doc.draft.header
         assert app.fields.item("-1:BT-2", "values")[2] == "2026-11-05"
         assert doc.draft.header["BT-1"].text == "SYN-001"
+        root.update()
+        app.confirm_field()
+        assert len(confirmations) == 1
+        assert len(app.store.list()) == 2
     finally:
         root.destroy()
 
