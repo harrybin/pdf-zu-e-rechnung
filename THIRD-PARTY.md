@@ -11,6 +11,7 @@ The application source license does not apply to third-party packages, validator
 | pypdf / pypdfium2 / Pillow | PDF object checks and rendering | BSD-3-Clause / Apache-2.0 or BSD-3-Clause for the binding (PDFium and dependencies have separate notices) / HPND; inspect installed wheel notices |
 | jsonschema, iso4217, python-stdnum | Mapping structure and codes | MIT, Public Domain (per wheel metadata), LGPL respectively; pinned in `uv.lock` |
 | Microsoft Copilot SDK | Optional GitHub Copilot integration | MIT; [GitHub Copilot SDK](https://github.com/github/copilot-sdk); bundled runtime has separate notices |
+| PySide6 Essentials / Shiboken6 / Qt | Qt desktop interface | LGPL-3.0-only or GPL-2.0-only or GPL-3.0-only for the Python bindings; Qt modules and bundled components carry their own licenses. See [Qt licensing](https://doc.qt.io/qt-6.10/licensing.html), [Qt LGPLv3](https://doc.qt.io/qtforpython-6.10/overviews/qtdoc-lgpl.html) and [Qt for Python third-party notices](https://doc.qt.io/qtforpython-6.10/licenses.html). |
 | tkinterdnd2 / tkdnd | Native file drag-and-drop | MIT; [tkinterdnd2](https://github.com/Eliav2/tkinterdnd2); bundled tkdnd has separate notices |
 | FeRD / FNFE-MPE technical files | Profile XSD, XSLT and CodeDB | [FeRD rights and Apache-2.0 technical artifacts](https://www.ferd-net.de/en/ueber-uns/ressourcen-1/veroeffentlichungen/disclaimer-and-rights-of-use-zugferd); no specification prose included |
 | CEN/TC 434 CII validation 1.3.17 | Independent XML checks | [EUPL-1.2 release](https://github.com/ConnectingEurope/eInvoicing-EN16931/releases/tag/validation-1.3.17) |
@@ -18,3 +19,12 @@ The application source license does not apply to third-party packages, validator
 | Ghostscript and sRGB profile | Standalone PDF/A conversion | [Artifex AGPL or commercial licensing](https://www.ghostscript.com/licensing/); ICC separately supplied under applicable profile terms |
 
 [Resource manifest](src/e_rechnung/resources.json): exact Windows tool archive / observed file hashes, XML input rules, provenance and local paths. `uv.lock` enumerates direct and transitive Python dependencies and their distribution hashes. License compatibility and notices must be resolved separately before redistribution.
+
+## Qt distribution status
+
+The current native bundles are **not cleared for redistribution**. Before distributing them:
+
+- Include the applicable LGPLv3 and GPLv3 license texts and prominent notices with each copy.
+- Inventory the exact shipped Qt modules, plugins and other bundled dependencies and include their applicable copyright and third-party notices. Some Qt modules are GPL-only.
+- Provide the corresponding source and installation information where required, and verify that recipients can replace the LGPL libraries with compatible modified versions. A PyInstaller folder layout alone is not proof of compliance.
+- Review the applicable licenses and distribution method for each platform. These notes are not a legal determination.

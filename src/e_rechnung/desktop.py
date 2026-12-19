@@ -1,7 +1,6 @@
 """Tk desktop for local per-invoice confirmation and approved batch export."""
 
 import logging
-import os
 import re
 import sys
 import tkinter as tk
@@ -42,6 +41,8 @@ from .mappings import (
 )
 from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, publish, recover_work
 from .preview import PdfPreview
+from .runtime import runtime as _runtime
+from .runtime import set_windows_app_id as _set_windows_app_id
 
 logger = logging.getLogger(__name__)
 EMPTY = FieldReview(Status.MISSING)
@@ -55,22 +56,6 @@ FIELD_OPTIONS = {
     "BT-81": ("30", "58"),
     "BT-151": ("S", "Z"),
 }
-
-
-def _set_windows_app_id() -> None:
-    """Keep the Windows taskbar from grouping the app under the Python launcher."""
-    if sys.platform != "win32":
-        return
-    import ctypes
-
-    try:
-        set_app_id = ctypes.WinDLL("shell32").SetCurrentProcessExplicitAppUserModelID
-        set_app_id.argtypes = [ctypes.c_wchar_p]
-        set_app_id.restype = ctypes.c_long
-        if set_app_id("harrybin.pdf_zu_e_rechnung.desktop") < 0:
-            logger.warning("Windows-Anwendungskennung konnte nicht gesetzt werden.")
-    except OSError:
-        logger.warning("Windows-Anwendungskennung konnte nicht gesetzt werden.")
 
 
 def _sort_key(value: str) -> tuple:
@@ -183,7 +168,7 @@ class Desktop:
 
         split_binding = workspace.bind("<Configure>", initial_split)
 
-        header = ttk.Frame(left, style="Hero.TFrame", padding=(18, 12))
+        header = ttk.Frame(left, style="Hero.TFrame", padding=(18, 8))
         header.pack(fill=tk.X)
         self._header_icon = self._window_icon.subsample(6, 6)
         ttk.Label(header, image=self._header_icon, style="Hero.TLabel").pack(
@@ -201,7 +186,7 @@ class Desktop:
             style="HeroBadge.TLabel", padding=(10, 7),
         ).pack(side=tk.RIGHT, anchor=tk.CENTER)
 
-        workflow = ttk.Frame(left, style="Surface.TFrame", padding=(10, 8))
+        workflow = ttk.Frame(left, style="Surface.TFrame", padding=(10, 4))
         workflow.pack(fill=tk.X, padx=14, pady=(10, 8))
         for column in range(3):
             workflow.columnconfigure(column, weight=1, uniform="workflow")
@@ -296,7 +281,7 @@ class Desktop:
             self.ai_progress_frame, mode="indeterminate", length=160,
         )
         self.ai_progress.pack(side=tk.LEFT)
-        listing = ttk.Frame(left, style="Surface.TFrame", padding=(10, 8))
+        listing = ttk.Frame(left, style="Surface.TFrame", padding=(10, 4))
         self.listing = listing
         listing.pack(fill=tk.X, padx=14, pady=(0, 8))
         listing_heading = ttk.Frame(listing, style="Surface.TFrame")
@@ -453,7 +438,7 @@ class Desktop:
         style = ttk.Style(self.root)
         if "clam" in style.theme_names():
             style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 9), foreground=colors["ink"])
+        style.configure(".", font=("Segoe UI", 10), foreground=colors["ink"])
         style.configure("TFrame", background=colors["canvas"])
         style.configure(
             "Surface.TFrame", background=colors["surface"], relief="solid",
@@ -557,7 +542,7 @@ class Desktop:
         ])
         style.configure(
             "Treeview", background=colors["surface"], fieldbackground=colors["surface"],
-            foreground=colors["ink"], rowheight=23, borderwidth=0,
+            foreground=colors["ink"], rowheight=26, borderwidth=0,
         )
         style.map(
             "Treeview",
@@ -581,7 +566,7 @@ class Desktop:
                                 font=("Segoe UI", 9, "bold"))
         title_label.grid(row=0, column=1, sticky=tk.W)
         detail_label = ttk.Label(frame, text=detail, style="Step.TLabel",
-                                 font=("Segoe UI", 8))
+                                 font=("Segoe UI", 9))
         detail_label.grid(row=1, column=1, sticky=tk.W, pady=(1, 0))
         self.workflow_steps.append((frame, number_label, title_label, detail_label))
 
@@ -634,10 +619,11 @@ class Desktop:
         tree = ttk.Treeview(parent, columns=[key for key, _, _ in columns], show="headings",
                             selectmode="browse", height=height)
         scroll = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
+        horizontal = ttk.Scrollbar(parent, orient=tk.HORIZONTAL, command=tree.xview)
+        tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
         for key, label, width in columns:
             tree.heading(key, text=label)
-            tree.column(key, width=width)
+            tree.column(key, width=width, minwidth=width, stretch=False)
         tree.tag_configure("confirmed", background="#e4f5ef", foreground="#17644f")
         tree.tag_configure("suggested", background="#fff3d8", foreground="#76500b")
         tree.tag_configure("ambiguous", background="#fde9e8", foreground="#8f3535")
@@ -645,6 +631,7 @@ class Desktop:
         tree.tag_configure("unmapped", background="#fff3d8", foreground="#76500b")
         tree.tag_configure("ready", foreground="#17644f")
         tree.tag_configure("failed", foreground="#8f3535")
+        horizontal.pack(side=tk.BOTTOM, fill=tk.X)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         return tree
@@ -2155,9 +2142,6 @@ class Desktop:
             ("field", "Angabe", 330), ("value", "Erkannter Wert", 300),
             ("state", "Herkunft / Status", 250),
         ), 18)
-        horizontal = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=table.xview)
-        table.configure(xscrollcommand=horizontal.set)
-        horizontal.pack(fill=tk.X)
         for row in rows:
             table.insert("", tk.END, values=row)
         accepted = False
@@ -2456,18 +2440,6 @@ class Desktop:
         window.protocol("WM_DELETE_WINDOW", lambda: close(False))
         show(0)
         poll()
-
-
-def _runtime() -> Path:
-    """Locate validation resources independently of the current working directory."""
-    if configured := os.environ.get("ERECHNUNG_RESOURCES"):
-        return Path(configured).resolve()
-    candidates = (
-        *((Path(sys._MEIPASS) / ".runtime",) if getattr(sys, "frozen", False) else ()),
-        Path.cwd() / ".runtime",
-        Path(__file__).resolve().parents[2] / ".runtime",
-    )
-    return next((path.resolve() for path in candidates if path.is_dir()), candidates[0].resolve())
 
 
 def main() -> None:

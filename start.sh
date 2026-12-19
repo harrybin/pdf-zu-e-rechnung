@@ -7,4 +7,4 @@ if ! command -v uv >/dev/null 2>&1; then
     exit 1
 fi
 
-exec uv run --locked --python 3.13 -m e_rechnung.desktop
+exec uv run --locked --python 3.13 -m e_rechnung.qt_desktop

@@ -24,7 +24,7 @@ class PdfPreview(ttk.Frame):
         mapped: Callable[[int, Box], None], selected: Callable[[str], None],
         changed: Callable[[], None],
     ):
-        super().__init__(parent, padding=6)
+        super().__init__(parent, padding=2)
         self.action, self.mapped, self.selected = action, mapped, selected
         self.changed = changed
         self.source: PdfSource | None = None
@@ -41,22 +41,36 @@ class PdfPreview(ttk.Frame):
         self.zoom_label = tk.StringVar(value="100 %")
         self.render_limit = 0
         self.caption = tk.StringVar(value="Keine PDF-Vorschau")
-        controls = ttk.Frame(self)
-        controls.pack(fill=tk.X)
-        ttk.Button(controls, text="◀", width=3,
+        toolbar = tk.Canvas(self, highlightthickness=0, borderwidth=0, height=1)
+        toolbar.pack(fill=tk.X)
+        toolbar_scroll = ttk.Scrollbar(self, orient=tk.HORIZONTAL, command=toolbar.xview)
+        toolbar_scroll.pack(fill=tk.X)
+        toolbar.configure(xscrollcommand=toolbar_scroll.set)
+        controls = ttk.Frame(toolbar)
+        toolbar.create_window(0, 0, anchor=tk.NW, window=controls)
+        controls.bind("<Configure>", lambda event: toolbar.configure(
+            height=event.height, scrollregion=(0, 0, event.width, event.height),
+        ))
+        ttk.Button(controls, text="Vorherige Seite",
                    command=lambda: action(lambda: self.turn(-1))).pack(side=tk.LEFT)
         ttk.Label(controls, textvariable=self.caption).pack(side=tk.LEFT, padx=4)
-        ttk.Button(controls, text="▶", width=3,
+        ttk.Button(controls, text="Nächste Seite",
                    command=lambda: action(lambda: self.turn(1))).pack(side=tk.LEFT)
-        ttk.Button(controls, text="−", width=3,
-                   command=lambda: self._change_zoom(-1)).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(controls, text="Verkleinern",
+                   command=lambda: self._change_zoom(-1)).pack(side=tk.LEFT, padx=(4, 0))
         ttk.Label(controls, textvariable=self.zoom_label, width=6, anchor=tk.CENTER).pack(side=tk.LEFT)
-        ttk.Button(controls, text="+", width=3,
+        ttk.Button(controls, text="Vergrößern",
                    command=lambda: self._change_zoom(1)).pack(side=tk.LEFT)
         ttk.Button(controls, text="Einpassen", command=self._fit).pack(side=tk.LEFT, padx=4)
         self.legend_visible = True
-        self.legend_button = ttk.Button(controls, text="Legende ausblenden", command=self._toggle_legend)
-        self.legend_button.pack(side=tk.RIGHT)
+        self.legend_button = ttk.Button(
+            controls, text="Legende ausblenden", command=self._toggle_legend,
+        )
+        self.legend_button.pack(side=tk.LEFT)
+        for button in (widget for widget in controls.winfo_children() if isinstance(widget, ttk.Button)):
+            button.bind("<FocusIn>", lambda _event, widget=button: toolbar.xview_moveto(
+                widget.winfo_x() / max(1, controls.winfo_width()),
+            ), add="+")
         viewport = ttk.Frame(self)
         viewport.pack(fill=tk.BOTH, expand=True)
         viewport.rowconfigure(0, weight=1)
@@ -75,15 +89,16 @@ class PdfPreview(ttk.Frame):
         horizontal = ttk.Scrollbar(viewport, orient=tk.HORIZONTAL, command=self.canvas.xview)
         horizontal.grid(row=1, column=0, sticky=tk.EW)
         self.canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.viewport = viewport
         self.legend = tk.Label(
-            self.canvas, justify=tk.LEFT, anchor=tk.NW, background="#ffffed",
+            viewport, justify=tk.LEFT, anchor=tk.NW, background="#ffffed",
             relief=tk.SOLID, borderwidth=1, padx=6, pady=4, wraplength=190,
-            text="Blau: zugeordnet\nOrange gestrichelt: ohne Regel\n"
-            "Rot: Text ohne Zuordnung\nDick: ausgewähltes Feld\n\n"
+            text="Blau durchgezogen: zugeordnet\nOrange gestrichelt: ohne Regel\n"
+            "Rot gepunktet: Text ohne Zuordnung\nDick: ausgewähltes Feld\n\n"
             "Feld auf Text ziehen oder Feld wählen und Bereich markieren. "
             "Doppelklick auf Markierung: Feld wählen.",
         )
-        self.legend.place(relx=1, x=-4, y=4, anchor=tk.NE)
+        self.legend.place(relx=1, x=-20, y=4, anchor=tk.NE)
         self.pick_hint = tk.Label(
             self.canvas, justify=tk.LEFT, background="#e8f1ff", relief=tk.SOLID,
             borderwidth=1, padx=6, pady=4, wraplength=230,
@@ -139,7 +154,7 @@ class PdfPreview(ttk.Frame):
     def _toggle_legend(self) -> None:
         self.legend_visible = not self.legend_visible
         if self.legend_visible:
-            self.legend.place(relx=1, x=-4, y=4, anchor=tk.NE)
+            self.legend.place(relx=1, x=-20, y=4, anchor=tk.NE)
         else:
             self.legend.place_forget()
         self.legend_button.configure(
@@ -226,7 +241,7 @@ class PdfPreview(ttk.Frame):
                 left + x0 * size[0], top + y0 * size[1],
                 left + x1 * size[0], top + y1 * size[1], outline=color,
                 width=3 if field and field == self.focused else 1,
-                dash=(4, 2) if state != "mapped" else (),
+                dash={"mapped": (), "unmapped": (4, 2), "unknown": (1, 3)}[state],
                 tags=("overlay", field),
             )
             if field:

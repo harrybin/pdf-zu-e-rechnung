@@ -1,0 +1,78 @@
+"""Synthetic regression coverage for Qt export orchestration."""
+
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+from e_rechnung.batch import Document, State
+from e_rechnung.invoice import InvoiceError
+from e_rechnung.pdf import PdfSource
+from e_rechnung.qt_export import export_documents
+
+
+def test_export_tracks_gates_and_preserves_visual_review(sample, draft, tmp_path, monkeypatch):
+    source, _ = PdfSource.open(sample)
+    document = Document(sample, source=source, draft=draft)
+    notifications = []
+    def review(_before, _after, _pages):
+        return False
+
+    def fake_export(*args, **kwargs):
+        assert args[0] is source
+        assert kwargs["review"] is review
+        assert not kwargs["xml_only"]
+        kwargs["check_cancel"]()
+        kwargs["progress"]("CII geprüft")
+        kwargs["progress"]("PDF/A-3b: bestanden")
+        kwargs["progress"]("Inhaltstreue: bestanden")
+        return SimpleNamespace(
+            path=Path("result.pdf"),
+            xml=SimpleNamespace(profile_warnings=(), cen_warnings=()),
+        )
+
+    monkeypatch.setattr("e_rechnung.qt_export.export", fake_export)
+    summary = export_documents(
+        [(0, document)], tmp_path, None, None, False, tmp_path, Event(),
+        notifications.append, review,
+    )
+    assert (summary.succeeded, summary.failed, summary.canceled) == (1, 0, 0)
+    assert document.state == State.EXPORTED
+    assert (document.xml, document.pdfa, document.fidelity) == ("bestanden",) * 3
+    assert notifications == [0, 0, 0, 0]
+
+
+def test_export_reports_missing_source_and_cancellation(sample, draft, tmp_path, monkeypatch):
+    source, _ = PdfSource.open(sample)
+    missing = Document(sample, draft=draft)
+    canceled = Document(sample, source=source, draft=draft)
+    cancel = Event()
+    cancel.set()
+
+    def fake_export(*_args, **kwargs):
+        kwargs["check_cancel"]()
+
+    monkeypatch.setattr("e_rechnung.qt_export.export", fake_export)
+    summary = export_documents(
+        [(0, missing), (1, canceled)], tmp_path, None, None, False, tmp_path,
+        cancel, lambda _index: None, lambda _before, _after, _pages: False,
+    )
+    assert (summary.succeeded, summary.failed, summary.canceled) == (0, 1, 1)
+    assert missing.state == State.FAILED
+    assert canceled.state == State.CANCELED
+
+
+def test_visual_review_rejection_does_not_report_success(sample, draft, tmp_path, monkeypatch):
+    source, _ = PdfSource.open(sample)
+    document = Document(sample, source=source, draft=draft)
+
+    def fake_export(*_args, **kwargs):
+        if not kwargs["review"](sample, sample, 1):
+            raise InvoiceError("Inhaltstreue nicht freigegeben.")
+
+    monkeypatch.setattr("e_rechnung.qt_export.export", fake_export)
+    summary = export_documents(
+        [(0, document)], tmp_path, None, None, False, tmp_path, Event(),
+        lambda _index: None, lambda _before, _after, _pages: False,
+    )
+    assert (summary.succeeded, summary.failed) == (0, 1)
+    assert document.state == State.FAILED

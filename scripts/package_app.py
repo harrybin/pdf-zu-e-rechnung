@@ -20,10 +20,12 @@ def main() -> None:
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
         "--console" if args.console else "--windowed",
         "--name", "PDF-zu-E-Rechnung",
-        "--collect-all", "e_rechnung",
+        "--collect-data", "e_rechnung",
         "--collect-all", "pypdfium2_raw",
         "--collect-data", "iso4217",
         "--recursive-copy-metadata", "pdf-zu-e-rechnung",
+        "--copy-metadata", "pyside6-essentials",
+        "--copy-metadata", "shiboken6",
         "--add-data", f"{root / 'THIRD-PARTY.md'}{os.pathsep}.",
     ]
     icon = root / "src" / "e_rechnung" / "app-icon.ico"

@@ -1,0 +1,686 @@
+"""Qt invoice review widget, independent of the desktop window and PDF viewer."""
+
+import json
+from copy import deepcopy
+from pathlib import Path
+
+from iso4217 import Currency
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QKeySequence
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .batch import Document, chosen
+from .extract import (
+    Box,
+    Candidate,
+    FieldReview,
+    Review,
+    apply_line_defaults,
+    improves_rule,
+    learn,
+    learn_defaults,
+    learn_selected,
+    map_region as extract_map_region,
+    matches,
+    proposals,
+)
+from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, Value, canonical
+from .mappings import Mapping, RuleStore, import_mapping, mapping_bytes, parse_mapping
+
+EMPTY = FieldReview(Status.MISSING)
+FIELD_MIME_TYPE = "application/x-e-rechnung-field"
+OPTIONS = {
+    "BT-3": ("380",),
+    "BT-5": tuple(sorted(currency.name for currency in Currency if currency.exponent == 2)),
+    "BT-81": ("30", "58"),
+    "BT-151": ("S", "Z"),
+}
+ORIGINS = {
+    "learned": "gelernte Regel",
+    "imported": "importierte Regel",
+    "label": "PDF-Fundstelle",
+    "manual": "manuell",
+    "ai": "KI-Vorschlag",
+    "default": "Standardannahme",
+    "generated": "Zeilenreihenfolge, nicht im PDF",
+}
+
+
+def _field(doc: Document, index: int, key: str) -> FieldReview:
+    if doc.review is None:
+        return EMPTY
+    if index < 0:
+        field = doc.review.header.get(key, EMPTY)
+        default = {
+            "BT-3": "380", "BT-5": "EUR", "BT-40": "DE", "BT-55": "DE",
+            "BT-81": "58", "BT-115": "0",
+        }.get(key)
+        if field.state == Status.MISSING and default is not None:
+            return FieldReview(Status.SUGGESTED, (
+                Candidate(default, Origin("default"), 0, "Standardannahme, fachlich prüfen"),
+            ))
+        return field
+    line = doc.review.lines[index] if index < len(doc.review.lines) else {}
+    field = line.get(key, EMPTY)
+    if key == "BT-126" and field.state == Status.MISSING:
+        if index < len(doc.draft.lines) and key in doc.draft.lines[index]:
+            return field
+        number = str(index + 1)
+        for other, values in enumerate(doc.draft.lines):
+            if other == index:
+                continue
+            known = values.get(key)
+            other_review = doc.review.lines[other] if other < len(doc.review.lines) else {}
+            if ((known is not None and known.text == number) or
+                    any(candidate.text == number
+                        for candidate in other_review.get(key, EMPTY).candidates)):
+                return field
+        return FieldReview(Status.SUGGESTED, (
+            Candidate(number, Origin("generated"), 0, "Reihenfolge; nicht im PDF belegt"),
+        ))
+    if field.state == Status.MISSING and key in {"BT-130", "BT-151"}:
+        rate = doc.draft.lines[index].get("BT-152") if index < len(doc.draft.lines) else None
+        rate_field = line.get("BT-152", EMPTY)
+        if key == "BT-151" and (
+            rate is not None and rate.text == "0"
+            or rate is None and any(item.text == "0" for item in rate_field.candidates)
+        ):
+            return field
+        return FieldReview(Status.SUGGESTED, (
+            Candidate("HUR" if key == "BT-130" else "S", Origin("default"), 0,
+                      "Standardannahme, fachlich prüfen"),
+        ))
+    return field
+
+
+def save_preview(doc: Document) -> tuple[list[tuple[str, str, str]], list[tuple[int, str, Value]]]:
+    """Return display rows and potential confirmations without modifying the document."""
+    rows, updates = [], []
+    for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+        for key, spec in (HEADER if index < 0 else LINE).items():
+            label = f"{'Pos. ' + str(index + 1) + ': ' if index >= 0 else ''}{key} {spec.label}"
+            field = _field(doc, index, key)
+            if key in values:
+                value = values[key]
+                rows.append((label, value.text, f"bestätigt · {ORIGINS[value.source.kind]}"))
+            elif index < 0 and key in doc.ignored:
+                rows.append((label, "—", "ausgelassen"))
+            elif field.state == Status.SUGGESTED and len(field.candidates) == 1:
+                candidate = field.candidates[0]
+                updates.append((index, key, chosen(candidate.text, field)))
+                rows.append((label, candidate.text, f"prüfen · {ORIGINS[candidate.source.kind]}"))
+            elif field.state == Status.AMBIGUOUS or field.candidates:
+                rows.append((label, " / ".join(c.text for c in field.candidates),
+                             "mehrdeutig · einzeln klären"))
+            elif spec.required:
+                rows.append((label, "—", "fehlt · einzeln ergänzen"))
+    if not doc.draft.lines:
+        rows.append(("Positionen", "—", "fehlt · Position hinzufügen"))
+    return rows, updates
+
+
+class _FieldTable(QTableWidget):
+    editRequested = Signal(str)
+    confirmRequested = Signal()
+
+    def startDrag(self, supported_actions: Qt.DropAction) -> None:
+        selected = self.selectionModel().selectedRows()
+        if len(selected) != 1 or not supported_actions & Qt.DropAction.CopyAction:
+            return
+        index, key = self.item(selected[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+        mime = QMimeData()
+        payload = json.dumps({"index": index, "key": key}, separators=(",", ":"))
+        mime.setData(FIELD_MIME_TYPE, payload.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction)
+
+    def keyPressEvent(self, event) -> None:
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.selectAll()
+            return
+        if self.selectionModel().selectedRows():
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.confirmRequested.emit()
+                return
+            modifiers = (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier |
+                         Qt.KeyboardModifier.MetaModifier)
+            if (len(self.selectionModel().selectedRows()) == 1 and not event.modifiers() & modifiers
+                    and event.text() and event.text().isprintable()):
+                self.editRequested.emit(event.text())
+                return
+        super().keyPressEvent(event)
+
+
+class InvoiceEditor(QWidget):
+    """Review one document; the host owns document selection and the PDF viewer."""
+
+    changed = Signal()
+    selectionChanged = Signal(int, str)
+    pickRequested = Signal(int, str)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.document: Document | None = None
+        self.documents: list[Document] = []
+        self.store: RuleStore | None = None
+        self._refreshing = False
+        self._editing = False
+        self._last_selection: list[tuple[int, str]] = []
+        layout = QVBoxLayout(self)
+        self.summary = QLabel()
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.fields = _FieldTable(0, 5)
+        self.fields.setHorizontalHeaderLabels(("Feld", "Status", "Wert", "Herkunft", "Zuordnung"))
+        self.fields.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.fields.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.fields.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.fields.setDragEnabled(True)
+        self.fields.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.fields.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.fields.setAccessibleName("Rechnungsfelder")
+        self.fields.horizontalHeader().setStretchLastSection(True)
+        self.fields.setSortingEnabled(True)
+        self.fields.itemSelectionChanged.connect(self._selection_changed)
+        self.fields.editRequested.connect(self._type_into_field)
+        self.fields.confirmRequested.connect(lambda: self._action(self.confirm_field))
+        layout.addWidget(self.fields)
+        self.details = QLabel("Feld auswählen.")
+        self.details.setTextFormat(Qt.TextFormat.PlainText)
+        self.details.setWordWrap(True)
+        layout.addWidget(self.details)
+        self.value = QComboBox()
+        self.value.setEditable(True)
+        self.value.setAccessibleName("Wert für ausgewählte Felder")
+        self.value.lineEdit().textEdited.connect(self._mark_editing)
+        self.value.activated.connect(self._mark_editing)
+        self.value.lineEdit().returnPressed.connect(lambda: self._action(self.confirm_field))
+        layout.addWidget(self.value)
+        row = QHBoxLayout()
+        button = QPushButton("Bestätigen")
+        button.clicked.connect(lambda: self._action(self.confirm_field))
+        row.addWidget(button)
+        self.pick_button = QPushButton("Feld im PDF zuordnen")
+        self.pick_button.clicked.connect(lambda: self._action(self._request_pick))
+        row.addWidget(self.pick_button)
+        self.add_line_button = QPushButton("Position hinzufügen")
+        self.add_line_button.clicked.connect(lambda: self._action(self.add_line))
+        row.addWidget(self.add_line_button)
+        self.more_button = QPushButton("Weitere Aktionen")
+        menu = QMenu(self.more_button)
+        for label, action in (
+            ("Weglassen / löschen", self.clear_field),
+            ("Eindeutige Vorschläge prüfen", self.confirm_unique),
+            ("Position entfernen", self.remove_line),
+            ("Mapping laden", self.load_mapping),
+            ("Ausgewählte Regeln merken", self.remember_field),
+            ("Alle Regeln merken", self.remember),
+        ):
+            item = menu.addAction(label)
+            item.triggered.connect(lambda _checked=False, fn=action: self._action(fn))
+        self.more_button.setMenu(menu)
+        row.addWidget(self.more_button)
+        layout.addLayout(row)
+        self.refresh()
+
+    def _action(self, action):
+        try:
+            if (action not in (self.confirm_field, self.clear_field)
+                    and not self.discard_pending_edit()):
+                return
+            action()
+        except (InvoiceError, OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Belegeditor", str(exc))
+
+    def _document(self) -> Document:
+        if self.document is None or self.document.review is None:
+            raise InvoiceError("Zuerst einen Beleg mit lesbarem Text auswählen.")
+        return self.document
+
+    def _mark_editing(self) -> None:
+        self._editing = True
+
+    def _type_into_field(self, text: str) -> None:
+        if not self.value.isEnabled():
+            return
+        self.value.setEditText(text)
+        self.value.setFocus()
+        self.value.lineEdit().setCursorPosition(len(text))
+        self._mark_editing()
+
+    def _discard_edit(self) -> bool:
+        if self._editing and not self._confirm(
+            "Unbestätigte Eingabe", "Unbestätigte Eingabe verwerfen?"
+        ):
+            return False
+        self._editing = False
+        return True
+
+    def discard_pending_edit(self) -> bool:
+        """Discard unconfirmed input with consent; return False without changes on refusal."""
+        pending = self._editing
+        if not self._discard_edit():
+            return False
+        if pending:
+            self._selection_changed()
+        return True
+
+    def _request_pick(self) -> None:
+        self._document()
+        selected = self._selection()
+        if len(selected) != 1:
+            raise InvoiceError("Für die Zuordnung genau ein Feld auswählen.")
+        self.pickRequested.emit(*selected[0])
+
+    def set_document(self, document: Document | None, documents: list[Document],
+                     store: RuleStore) -> bool:
+        if not self._discard_edit():
+            return False
+        self.document, self.documents, self.store = document, documents, store
+        self._last_selection = []
+        self.refresh()
+        return True
+
+    def _selection(self) -> list[tuple[int, str]]:
+        return [tuple(self.fields.item(row.row(), 0).data(Qt.ItemDataRole.UserRole))
+                for row in self.fields.selectionModel().selectedRows()]
+
+    def select_fields(self, fields: list[tuple[int, str]]) -> None:
+        """Select field references; useful to hosts navigating validation errors."""
+        with QSignalBlocker(self.fields):
+            self.fields.clearSelection()
+            model = self.fields.selectionModel()
+            for row in range(self.fields.rowCount()):
+                if tuple(self.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) in fields:
+                    model.select(self.fields.model().index(row, 0),
+                                 QItemSelectionModel.SelectionFlag.Select |
+                                 QItemSelectionModel.SelectionFlag.Rows)
+        self._selection_changed()
+
+    def refresh(self, selected: list[tuple[int, str]] | None = None) -> None:
+        doc = self.document
+        if selected is None:
+            selected = self._selection()
+        self._refreshing = True
+        self.fields.setSortingEnabled(False)
+        self.fields.setRowCount(0)
+        self.value.clear()
+        self.summary.setText(doc.message if doc else "Kein Beleg ausgewählt.")
+        if doc and doc.review:
+            if not doc.draft.lines:
+                self.summary.setText(self.summary.text() + " Keine Position vorhanden.")
+            rules = ([doc.imported] if doc.imported is not None else
+                     [rule for _, rule in self.store.list()])
+            rules = [rule for rule in rules if matches(doc.rows, rule)]
+            for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+                for key, spec in (HEADER if index < 0 else LINE).items():
+                    field = _field(doc, index, key)
+                    value = values.get(key)
+                    candidate = field.candidates[0] if field.candidates else None
+                    origin = value.source if value else candidate.source if candidate else None
+                    mapped = any(key in rule["fields"] if index < 0 else
+                                 any(key in table["columns"] for table in rule["lines"])
+                                 for rule in rules)
+                    if (index, key) in doc.invalid_fields:
+                        status = "prüfen"
+                    elif value:
+                        status = "automatisch (gelernt)" if value.source.kind == "learned" else "bestätigt"
+                    elif index < 0 and key in doc.ignored:
+                        status = "ausgelassen (Regel)" if key in doc.learned_ignored else "ausgelassen"
+                    else:
+                        status = {Status.MISSING: "fehlt" if spec.required else "optional",
+                                  Status.AMBIGUOUS: "mehrdeutig",
+                                  Status.SUGGESTED: "Vorschlag",
+                                  Status.CONFIRMED: "Vorschlag"}[field.state]
+                    name = f"{key} {spec.label}" if index < 0 else f"Pos. {index + 1}: {key} {spec.label}"
+                    location = ORIGINS[origin.kind] if origin else ""
+                    if origin and origin.page:
+                        location += f", S. {origin.page}"
+                    row = self.fields.rowCount()
+                    self.fields.insertRow(row)
+                    for column, text in enumerate((name, status, value.text if value else
+                                                   candidate.text if candidate else "", location,
+                                                   "zugeordnet" if mapped else "nicht zugeordnet")):
+                        item = QTableWidgetItem(text)
+                        if column == 1 and status in {"fehlt", "prüfen", "mehrdeutig"}:
+                            item.setForeground(QColor("#a52c32"))
+                        if column == 0:
+                            item.setData(Qt.ItemDataRole.UserRole, (index, key))
+                        self.fields.setItem(row, column, item)
+        self.fields.setSortingEnabled(True)
+        self._refreshing = False
+        self.select_fields(selected)
+        self._selection_changed()
+
+    def _selection_changed(self) -> None:
+        if self._refreshing:
+            return
+        selected = self._selection()
+        if self._editing:
+            if selected == self._last_selection:
+                return
+            if not self._discard_edit():
+                self.select_fields(self._last_selection)
+                return
+        self._last_selection = selected
+        self.pick_button.setEnabled(
+            self.document is not None and self.document.review is not None and len(selected) == 1
+        )
+        self.value.clear()
+        if not selected or self.document is None:
+            self.details.setText("Feld auswählen.")
+            self.value.setEnabled(False)
+            return
+        doc = self.document
+        parsers = {(HEADER if index < 0 else LINE)[key].parser for index, key in selected}
+        self.value.setEnabled(len(parsers) == 1)
+        index, key = selected[0]
+        self.selectionChanged.emit(index, key)
+        if len(selected) > 1:
+            values = [(doc.draft.header if i < 0 else doc.draft.lines[i]).get(k)
+                      for i, k in selected]
+            if all(value is not None and value.text == values[0].text for value in values):
+                self.value.setEditText(values[0].text)
+            self.details.setText("Gemeinsamen Wert eingeben oder eindeutige Vorschläge bestätigen.")
+            return
+        field = _field(doc, index, key)
+        self.value.addItems(list(dict.fromkeys([*(c.text for c in field.candidates),
+                                               *OPTIONS.get(key, ())])))
+        value = (doc.draft.header if index < 0 else doc.draft.lines[index]).get(key)
+        self.value.setEditText(value.text if value else field.candidates[0].text
+                               if field.state == Status.SUGGESTED and field.candidates else "")
+        self.details.setText(" | ".join(
+            f"{c.text} / {ORIGINS[c.source.kind]}"
+            f"{', S. ' + str(c.source.page) if c.source.page else ''}"
+            f" {c.source.box or ''} / {c.score}: {c.reason}"
+            for c in field.candidates[:4]
+        ) or "Manuell prüfen. Datum JJJJ-MM-TT, Zahlen mit Dezimalpunkt.")
+
+    def _changed(self, selected=None) -> None:
+        doc = self._document()
+        self._editing = False
+        doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"
+        doc.refresh_readiness()
+        self.refresh(selected)
+        self.changed.emit()
+
+    def _confirm(self, title: str, message: str) -> bool:
+        return QMessageBox.question(self, title, message, QMessageBox.StandardButton.Yes |
+                                    QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+    def confirm_field(self) -> None:
+        doc = self._document()
+        selected = self._selection()
+        if not selected:
+            raise InvoiceError("Zuerst ein Feld auswählen.")
+        entered = self.value.currentText().strip()
+        updates, omitted = [], set()
+        if len(selected) > 1 and entered:
+            parsers = {(HEADER if i < 0 else LINE)[k].parser for i, k in selected}
+            if len(parsers) != 1:
+                raise InvoiceError("Für gemeinsame Eingabe gleichartige Feldtypen auswählen.")
+        for index, key in selected:
+            values = doc.draft.header if index < 0 else doc.draft.lines[index]
+            field = _field(doc, index, key)
+            if not entered and len(selected) > 1 and key in values:
+                continue
+            if not entered and index < 0 and not HEADER[key].required and not field.candidates:
+                if key not in values:
+                    omitted.add(key)
+                    continue
+            if not entered and len(selected) > 1:
+                if field.state != Status.SUGGESTED or len(field.candidates) != 1:
+                    raise InvoiceError(f"{key}: Nur eindeutige Vorschläge gemeinsam bestätigen.")
+                text = field.candidates[0].text
+            else:
+                try:
+                    text = canonical(entered, (HEADER if index < 0 else LINE)[key].parser)
+                except ValueError as exc:
+                    raise InvoiceError(f"{key}: Eingabeformat prüfen.") from exc
+            updates.append((index, key, chosen(text, field)))
+        for index, key, value in updates:
+            (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
+            if index < 0:
+                doc.ignored.discard(key)
+                doc.learned_ignored.discard(key)
+                doc.empty_ignored.discard(key)
+        doc.ignored.update(omitted)
+        doc.empty_ignored.update(omitted)
+        if updates or omitted:
+            self._changed(selected)
+            self._learn_confirmed_edits(doc, [(i, k) for i, k, _ in updates])
+
+    def _learn_confirmed_edits(self, doc: Document, updated: list[tuple[int, str]]) -> None:
+        if doc.review is None or doc.source is None:
+            return
+        eligible = {}
+        for index, key in updated:
+            value = (doc.draft.header if index < 0 else doc.draft.lines[index])[key]
+            manual = doc.manual_mappings.get(key)
+            if manual is not None or value.source.kind == "manual":
+                eligible.setdefault(key, (index, manual))
+        if not eligible:
+            return
+        doc.source.unchanged()
+        saved, pending = [], []
+        for key, (index, manual) in sorted(eligible.items()):
+            try:
+                rule = learn_selected(doc.rows, doc.review, doc.draft, manual, [(index, key)])
+            except InvoiceError:
+                pending.append(key)
+                continue
+            self.store.remember(rule)
+            saved.append(key)
+        messages = []
+        if saved:
+            messages.append("Lokal als Regel gespeichert: " + ", ".join(saved) + ".")
+        if pending:
+            messages.append("Nur für diesen Beleg bestätigt, keine eindeutige Regel: "
+                            + ", ".join(pending) + ".")
+        if messages:
+            self.summary.setText(" ".join(messages))
+
+    def clear_field(self) -> None:
+        doc, selected = self._document(), self._selection()
+        if not selected:
+            raise InvoiceError("Zuerst ein Feld auswählen.")
+        for index, key in selected:
+            (doc.draft.header if index < 0 else doc.draft.lines[index]).pop(key, None)
+            if index < 0:
+                doc.ignored.add(key)
+                doc.learned_ignored.discard(key)
+                doc.empty_ignored.discard(key)
+        self._changed(selected)
+
+    def confirm_unique(self) -> None:
+        doc = self._document()
+        updates = []
+        for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+            for key in HEADER if index < 0 else LINE:
+                field = _field(doc, index, key)
+                if (key not in values and field.state == Status.SUGGESTED
+                        and len(field.candidates) == 1 and not (index < 0 and key in doc.ignored)):
+                    updates.append((index, key, chosen(field.candidates[0].text, field)))
+        if not updates:
+            self.summary.setText("Keine offenen eindeutigen Vorschläge vorhanden.")
+            return
+        lines = [f"{'Pos. ' + str(i + 1) + ': ' if i >= 0 else ''}{k}: {v.text}"
+                 for i, k, v in updates]
+        if not self._confirm("Eindeutige Vorschläge prüfen",
+                             "Folgende Vorschläge bestätigen?\n\n" + "\n".join(lines)):
+            return
+        for index, key, value in updates:
+            (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
+        self._changed()
+        self._learn_confirmed_edits(doc, [(i, k) for i, k, _ in updates])
+
+    def add_line(self) -> None:
+        doc = self._document()
+        if len(doc.draft.lines) >= 500:
+            raise InvoiceError("Höchstens 500 Positionen im Pilot.")
+        rules = [rule for _, rule in self.store.list()]
+        if doc.imported is not None:
+            rules.append(doc.imported)
+        review = Review(doc.review.header, (*doc.review.lines, *(
+            {} for _ in range(len(doc.draft.lines) + 1 - len(doc.review.lines)))),
+            doc.review.notes)
+        doc.update_review(apply_line_defaults(review, doc.rows, rules))
+        doc.draft = Draft(doc.draft.header, (*doc.draft.lines, {}))
+        self._changed([(len(doc.draft.lines) - 1, "BT-126")])
+
+    def remove_line(self) -> None:
+        doc, selected = self._document(), self._selection()
+        if not selected or any(i < 0 or i >= len(doc.draft.lines) for i, _ in selected):
+            raise InvoiceError("Nur Felder vorhandener Positionen auswählen.")
+        positions = {i for i, _ in selected}
+        if not self._confirm("Position entfernen", "Positionen " +
+                             ", ".join(str(i + 1) for i in sorted(positions)) + " entfernen?"):
+            return
+        doc.draft = Draft(doc.draft.header, tuple(line for i, line in enumerate(doc.draft.lines)
+                                                  if i not in positions))
+        doc.review = Review(doc.review.header, tuple(line for i, line in enumerate(doc.review.lines)
+                                                     if i not in positions), doc.review.notes)
+        self._changed([])
+
+    def map_region(self, page: int, box: Box) -> None:
+        doc, selected = self._document(), self._selection()
+        if len(selected) != 1:
+            raise InvoiceError("Für die Zuordnung genau ein Feld auswählen.")
+        index, key = selected[0]
+        if doc.source is None:
+            raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
+        doc.source.unchanged()
+        rules = [rule for _, rule in self.store.list()]
+        base = doc.imported or next((rule for rule in rules if matches(doc.rows, rule)), None)
+        mapping = extract_map_region(doc.rows, doc.draft, base, key, page, box)
+        review = apply_line_defaults(proposals(doc.rows, imported=mapping), doc.rows, rules)
+        if index < 0 and not review.header[key].candidates:
+            raise InvoiceError("Mapping liefert keinen Wert; Bereich und Format prüfen.")
+        manual = deepcopy(mapping)
+        manual["fields"] = {key: mapping["fields"][key]} if index < 0 and key in mapping["fields"] else {}
+        manual["lines"] = [
+            {**table, "columns": {key: table["columns"][key]}}
+            for table in mapping["lines"] if index >= 0 and key in table["columns"]
+        ]
+        manual = parse_mapping(mapping_bytes(manual))
+        if ((index < 0 and key in doc.draft.header) or
+                (index >= 0 and (any(doc.draft.lines) or
+                                 len(doc.draft.lines) != len(review.lines)))):
+            if not self._confirm("Zuordnung ersetzt Angaben",
+                                 "Bisherige bestätigte Angaben für die Zuordnung verwerfen?"):
+                return
+        if not self._discard_edit():
+            return
+        doc.imported = mapping
+        doc.update_review(review)
+        doc.manual_mappings[key] = manual
+        if index < 0:
+            doc.draft.header.pop(key, None)
+            doc.ignored.discard(key)
+            doc.learned_ignored.discard(key)
+            doc.empty_ignored.discard(key)
+        else:
+            doc.draft = Draft(doc.draft.header, tuple({} for _ in review.lines))
+        self._changed([(index, key)])
+
+    def load_mapping(self) -> None:
+        self._document()
+        path, _ = QFileDialog.getOpenFileName(self, "Mapping laden", "", "JSON (*.json)")
+        if path:
+            self.apply_imported_mapping(import_mapping(Path(path)))
+
+    def apply_imported_mapping(self, mapping: Mapping) -> None:
+        """Apply an imported mapping after explicit approval of any replaced entries."""
+        if not self._discard_edit():
+            return
+        self.apply_mapping(mapping)
+
+    def apply_mapping(self, mapping: Mapping) -> None:
+        doc = self._document()
+        if (doc.draft.header or doc.draft.lines or doc.ignored) and not self._confirm(
+            "Vorschau ersetzt Angaben", "Neue Vorschau laden und bisherige Eingaben verwerfen?"
+        ):
+            return
+        learned = [rule for _, rule in self.store.list()]
+        review = proposals(doc.rows, learned, mapping)
+        doc.imported = mapping
+        doc.apply_review(review)
+        doc.apply_omission_rules(learned)
+        self._changed([])
+
+    @staticmethod
+    def _learnable_omissions(doc: Document) -> set[str]:
+        if doc.review is None:
+            return set()
+        return {key for key in doc.ignored if key in HEADER and not HEADER[key].required
+                and key not in doc.draft.header
+                and not doc.review.header.get(key, EMPTY).candidates}
+
+    def remember(self, replace: str | None = None) -> None:
+        doc = self._document()
+        mapping = learn(doc.rows, doc.review, doc.draft, doc.imported, confirmed_only=True,
+                        omitted=self._learnable_omissions(doc))
+        improvement = False
+        if replace is None and doc.imported is not None:
+            existing = self.store.list()
+            same = [(key, previous) for key, previous in existing
+                    if previous["selector"] == mapping["selector"]]
+            if len(same) == 1 and all(previous != mapping for _, previous in existing):
+                key, previous = same[0]
+                if improves_rule(previous, mapping, (item.rows for item in self.documents if item.review)):
+                    replace, improvement = key, True
+        action = ("Geprüfte Verbesserung als neue Version speichern?" if improvement else
+                  "Gewählte Regel ersetzen?" if replace else
+                  "Bestätigte Layoutregeln und Ausstelleranker lokal speichern?")
+        if self._confirm("Zuordnung lokal merken", action + f"\n{len(mapping['fields'])} Kopffelder, "
+                         f"{sum(len(t['columns']) for t in mapping['lines'])} Positionsspalten, "
+                         f"{len(mapping.get('omitted', []))} Auslassungen. "
+                         "Rechnungswerte und Entwürfe werden nicht gespeichert."):
+            self.store.remember(mapping, replace=replace)
+            self.summary.setText("Layoutregel lokal gemerkt.")
+
+    def remember_field(self) -> None:
+        doc, selected = self._document(), self._selection()
+        if not selected:
+            raise InvoiceError("Zuerst Felder auswählen.")
+        defaults = [item for item in selected if item[1] in {"BT-3", "BT-152"}]
+        layout = [item for item in selected if item not in defaults]
+        if defaults:
+            default_mapping = learn_defaults(doc.rows, doc.draft, defaults)
+            if layout:
+                mapping = learn_selected(doc.rows, doc.review, doc.draft, doc.imported, layout,
+                                         self._learnable_omissions(doc))
+                if mapping["selector"]["issuer"] != default_mapping["selector"]["issuer"]:
+                    raise InvoiceError("Ausgewählte Regeln haben unterschiedliche Ausstelleranker.")
+                mapping["defaults"] = default_mapping["defaults"]
+                mapping = parse_mapping(mapping_bytes(mapping))
+            else:
+                mapping = default_mapping
+        else:
+            mapping = learn_selected(doc.rows, doc.review, doc.draft, doc.imported, selected,
+                                     self._learnable_omissions(doc))
+        names = [f"{'Pos. ' + str(i + 1) + ': ' if i >= 0 else ''}{k} "
+                 f"{(HEADER if i < 0 else LINE)[k].label}" for i, k in selected]
+        notice = ("Standardwerte nur als Vorschlag: " + str(mapping["defaults"])
+                  if mapping.get("defaults") else "Rechnungswerte werden nicht gespeichert.")
+        if self._confirm("Ausgewählte Regeln lokal merken",
+                         "Regeln und Ausstelleranker lokal speichern?\n\n" +
+                         "\n".join(names) + "\n\n" + notice):
+            self.store.remember(mapping)
+            self.summary.setText(f"Regel für {len(selected)} ausgewählte Felder lokal gemerkt.")

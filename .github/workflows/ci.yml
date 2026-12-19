@@ -1,0 +1,72 @@
+name: PR CI
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: "0.9.3"
+      - name: Install locked dependencies
+        run: uv sync --locked --group build
+      - name: Lint
+        run: uv run --offline --locked ruff check src tests scripts
+      - name: Run non-UI tests
+        run: uv run --offline --locked pytest -q -m "not ui and not norm"
+      - name: Install pinned public XML validation assets
+        run: uv run --offline --locked python scripts/install_validation.py
+      - name: Run XML normative gates
+        run: uv run --offline --locked pytest -q tests/test_cii.py::test_independent_norm_gates
+      - name: Build native application
+        run: uv run --offline --locked --group build python scripts/package_app.py
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath '.\dist\PDF-zu-E-Rechnung\PDF-zu-E-Rechnung.exe' -ArgumentList '--packaging-smoke-test' -PassThru
+          if (-not $process.WaitForExit(60000)) { Stop-Process -Id $process.Id; throw "App self-test timed out" }
+          if ($process.ExitCode -ne 0) { throw "App self-test failed: $($process.ExitCode)" }
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: dist/PDF-zu-E-Rechnung.app/Contents/MacOS/PDF-zu-E-Rechnung --packaging-smoke-test
+
+  windows-ui:
+    name: Windows UI tests
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: "0.9.3"
+      - run: uv sync --locked
+      - name: Run UI tests in isolated processes
+        shell: pwsh
+        run: |
+          $tests = @(uv run --offline --locked pytest --collect-only -q -m "ui and not norm" |
+            Where-Object { $_ -match '^tests[\\/].+::' })
+          if ($LASTEXITCODE -ne 0 -or $tests.Count -eq 0) { throw "UI test collection failed or found no tests" }
+          foreach ($test in $tests) {
+            uv run --offline --locked pytest -q $test
+            if ($LASTEXITCODE -ne 0) { throw "UI test failed: $test" }
+          }
