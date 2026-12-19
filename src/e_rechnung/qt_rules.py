@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from .ai import mapping_diff
-from .invoice import InvoiceError
+from .invoice import HEADER, LINE, InvoiceError
 from .mappings import (
     Mapping,
     RuleStore,
@@ -126,6 +127,34 @@ def show_version_diff(parent: QWidget | None, before: int, after: int, diff: str
     dialog.exec()
 
 
+def _mapping_description(mapping: Mapping) -> tuple[str, str]:
+    headers = [field.label for key, field in HEADER.items() if key in mapping["fields"]]
+    columns = {key for table in mapping["lines"] for key in table["columns"]}
+    positions = [field.label for key, field in LINE.items() if key in columns]
+    defaults = [field.label for key, field in (*HEADER.items(), *LINE.items())
+                if key in mapping.get("defaults", {})]
+    omitted = [field.label for key, field in HEADER.items() if key in mapping.get("omitted", [])]
+    categories = (
+        ("Felder", headers),
+        ("Positionsfelder", positions),
+        ("Standardwerte", defaults),
+        ("Ausgelassene optionale Felder", omitted),
+    )
+    names = list(dict.fromkeys(name for _, values in categories for name in values))
+    short = ", ".join(names[:2])
+    if len(names) > 2:
+        short += f" (+{len(names) - 2})"
+    details = "\n".join(f"{label}: {', '.join(values)}" for label, values in categories if values)
+    return short, details
+
+
+def _description_label(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    return label
+
+
 class RuleManagerDialog(QDialog):
     """Manage pending imports and retained revisions without touching invoices."""
 
@@ -143,9 +172,14 @@ class RuleManagerDialog(QDialog):
         self.work = work
         self._preview_import = preview_import
         self._replace_rule = replace_rule
-        self.setWindowTitle("Gespeicherte Regeln")
+        self.setWindowTitle("Layoutregeln und Versionen")
         self.resize(1100, 700)
         layout = QVBoxLayout(self)
+        layout.addWidget(_description_label(
+            "Layoutregeln ordnen Rechnungsfelder ihren Stellen im PDF zu. "
+            "Hier können Sie Regeln importieren, exportieren, vergleichen, "
+            "wiederherstellen und entfernen. Importe bleiben zunächst ungeprüft."
+        ))
         actions = QHBoxLayout()
         import_button = QPushButton("Regeln oder ZIP importieren…")
         import_button.clicked.connect(self._import)
@@ -160,7 +194,10 @@ class RuleManagerDialog(QDialog):
         layout.addWidget(self.scroll)
         close_button = QPushButton("Schließen")
         close_button.clicked.connect(self.accept)
-        layout.addWidget(close_button)
+        footer = QHBoxLayout()
+        footer.addStretch()
+        footer.addWidget(close_button)
+        layout.addLayout(footer)
         self.refresh()
 
     def _run(self, action: Callable[[], None]) -> None:
@@ -195,7 +232,13 @@ class RuleManagerDialog(QDialog):
             pending_layout = QVBoxLayout(pending)
             for key, mapping in imports:
                 row = QHBoxLayout()
-                row.addWidget(QLabel(f"{mapping['selector']['issuer']['text']} · {key[:12]}"))
+                short, details = _mapping_description(mapping)
+                labels = QVBoxLayout()
+                labels.addWidget(_description_label(
+                    f"{mapping['selector']['issuer']['text']} · {short}"
+                ))
+                labels.addWidget(_description_label(details))
+                row.addLayout(labels, 1)
                 preview = QPushButton("Im PDF prüfen…")
                 preview.setEnabled(self._preview_import is not None)
                 preview.clicked.connect(lambda _checked=False, k=key: self.preview_pending(k))
@@ -207,17 +250,14 @@ class RuleManagerDialog(QDialog):
             layout.addWidget(pending)
         for key, mapping in rules:
             versions = self.store.versions(key)
+            short, details = _mapping_description(mapping)
             group = QGroupBox(
-                f"{mapping['selector']['issuer']['text']} · {key[:12]} "
+                f"{mapping['selector']['issuer']['text']} · {short} "
                 f"· {len(versions)} Version(en)"
             )
             group_layout = QVBoxLayout(group)
+            group_layout.addWidget(_description_label(details))
             row = QHBoxLayout()
-            export = QPushButton("JSON exportieren…")
-            export.clicked.connect(
-                lambda _checked=False, m=mapping: export_mapping(self, m, self.work)
-            )
-            row.addWidget(export)
             row.addWidget(QLabel("Vergleichen:"))
             first = QComboBox()
             second = QComboBox()
@@ -237,6 +277,9 @@ class RuleManagerDialog(QDialog):
                     self.compare_versions(k, a.currentData(), b.currentData())
             )
             row.addWidget(compare)
+            row.addStretch()
+            group_layout.addLayout(row)
+            row = QHBoxLayout()
             row.addWidget(QLabel("Wiederherstellen:"))
             row.addWidget(restore)
             restore_button = QPushButton("Als neue Version wiederherstellen…")
@@ -244,8 +287,14 @@ class RuleManagerDialog(QDialog):
                 lambda _checked=False, k=key, r=restore: self.restore_version(k, r.currentData())
             )
             row.addWidget(restore_button)
+            row.addStretch()
             group_layout.addLayout(row)
             row = QHBoxLayout()
+            export = QPushButton("JSON exportieren…")
+            export.clicked.connect(
+                lambda _checked=False, m=mapping: export_mapping(self, m, self.work)
+            )
+            row.addWidget(export)
             remove = QPushButton("Alle Versionen entfernen…")
             remove.clicked.connect(lambda _checked=False, k=key: self.remove_rule(k))
             row.addWidget(remove)

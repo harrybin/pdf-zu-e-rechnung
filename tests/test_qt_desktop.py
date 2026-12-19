@@ -2,22 +2,25 @@
 
 import os
 from copy import deepcopy
+from pathlib import Path
 from threading import Event
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtCore import QMimeData, QPointF, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDropEvent, QPalette
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMessageBox, QScrollArea,
+)
 
 from e_rechnung.batch import Document, State, inspect_batch
 from e_rechnung.extract import Candidate, FieldReview, Review
 from e_rechnung.invoice import Origin, Status
 from e_rechnung.pdf import PdfSource, PdfTools
-from e_rechnung.qt_desktop import STYLE, DesktopWindow
-from e_rechnung.qt_review import SavePreviewDialog
+from e_rechnung.qt_desktop import STYLE, DesktopWindow, configure_appearance
+from e_rechnung.qt_review import SavePreviewDialog, approve_batch
 
 
 @pytest.fixture(scope="session")
@@ -87,6 +90,91 @@ def test_preview_toolbar_text_contrast_for_enabled_and_disabled_controls(window,
     finally:
         app.setStyleSheet(previous_style)
         app.setPalette(previous_palette)
+
+
+def test_batch_approval_stays_unselected_and_readable_with_dark_palette(
+    window, app, draft, tmp_path, monkeypatch
+):
+    previous_palette, previous_style = app.palette(), app.styleSheet()
+    try:
+        dark_palette = QPalette(previous_palette)
+        dark_palette.setColor(QPalette.ColorRole.Window, QColor("#1a1b24"))
+        dark_palette.setColor(QPalette.ColorRole.WindowText, QColor("#ffffff"))
+        app.setPalette(dark_palette)
+        configure_appearance(app)
+        document = Document(tmp_path / "synthetic.pdf", draft=draft)
+        observed = []
+
+        def inspect_dialog(dialog):
+            content = dialog.findChild(QScrollArea).widget()
+            check = content.findChild(QCheckBox)
+            content.ensurePolished()
+            check.ensurePolished()
+            assert not check.isChecked()
+            assert content.palette().color(QPalette.ColorRole.Window).lightness() > 200
+            assert check.palette().color(QPalette.ColorRole.WindowText).lightness() < 60
+            observed.append(True)
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(QDialog, "exec", inspect_dialog)
+        assert approve_batch(window, [(0, document)], "Test") == []
+        assert observed
+    finally:
+        app.setStyleSheet(previous_style)
+        app.setPalette(previous_palette)
+
+
+@pytest.mark.parametrize("kind", ["open", "multiple", "save", "directory", "cancel"])
+def test_qt_file_dialog_selection_and_cancellation(app, tmp_path, kind):
+    previous = QApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True)
+    source = tmp_path / "synthetic.json"
+    source.write_text("{}", encoding="utf-8")
+    destination = tmp_path / "new.json"
+    pdfs = [tmp_path / "one.pdf", tmp_path / "two.pdf"]
+    for pdf in pdfs:
+        pdf.write_bytes(b"synthetic")
+    seen = []
+
+    def choose():
+        dialog = app.activeModalWidget()
+        if not isinstance(dialog, QFileDialog):
+            return
+        seen.append(dialog.selectedNameFilter())
+        if kind == "cancel":
+            dialog.reject()
+        else:
+            if kind == "multiple":
+                dialog.findChild(QLineEdit, "fileNameEdit").setText('"one.pdf" "two.pdf"')
+            else:
+                selected = source if kind == "open" else tmp_path if kind == "directory" else destination
+                dialog.selectFile(str(selected))
+            dialog.accept()
+            QTimer.singleShot(
+                1000, lambda: dialog.reject() if app.activeModalWidget() is dialog else None
+            )
+
+    try:
+        QTimer.singleShot(0, choose)
+        if kind in ("open", "cancel"):
+            result, _ = QFileDialog.getOpenFileName(None, "Open", str(tmp_path), "JSON (*.json)")
+            assert (Path(result) == source) if kind == "open" else result == ""
+        elif kind == "multiple":
+            results, _ = QFileDialog.getOpenFileNames(None, "Open", str(tmp_path), "PDF (*.pdf)")
+            assert {Path(result) for result in results} == set(pdfs)
+        elif kind == "save":
+            result, _ = QFileDialog.getSaveFileName(None, "Save", str(tmp_path), "JSON (*.json)")
+            assert Path(result) == destination
+        else:
+            result = QFileDialog.getExistingDirectory(None, "Directory", str(tmp_path))
+            assert Path(result) == tmp_path
+        assert len(seen) == 1
+        if kind == "multiple":
+            assert seen == ["PDF (*.pdf)"]
+        elif kind != "directory":
+            assert seen == ["JSON (*.json)"]
+    finally:
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, previous)
 
 
 def test_dropped_pdf_uses_batch_inspection_path(window, sample, monkeypatch):

@@ -1,5 +1,6 @@
 """Synthetic tests for the Qt rule manager and exchange dialogs."""
 
+import json
 import os
 from copy import deepcopy
 from pathlib import Path
@@ -8,10 +9,12 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtGui import QColor, QPalette  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QGroupBox, QLabel, QMessageBox, QPushButton  # noqa: E402
 
 from e_rechnung.invoice import InvoiceError  # noqa: E402
 from e_rechnung.mappings import RuleStore, mapping_bundle, mapping_bytes, parse_mapping  # noqa: E402
+from e_rechnung.qt_desktop import configure_appearance  # noqa: E402
 from e_rechnung.qt_rules import (  # noqa: E402
     RuleManagerDialog, choose_mapping, export_mapping, export_rules, import_rules, show_rule_manager,
 )
@@ -25,6 +28,33 @@ def app():
 @pytest.fixture
 def mapping():
     return parse_mapping(Path("examples/synthetic.mapping.json").read_bytes())
+
+
+@pytest.fixture
+def dialog_mapping():
+    return parse_mapping(json.dumps({
+        "version": 1,
+        "selector": {
+            "issuer": {"page": 1, "box": [0.05, 0.02, 0.45, 0.08], "text": "Test"},
+            "anchors": [],
+        },
+        "fields": {
+            "BT-1": {
+                "page": 1, "box": [0.05, 0.08, 0.5, 0.11],
+                "anchor": "Number", "parser": "text",
+            },
+        },
+        "lines": [{
+            "page_start": 1, "page_end": 1, "box": [0.05, 0.2, 0.95, 0.8],
+            "header": "Items",
+            "columns": {
+                "BT-129": {"x": [0.05, 0.45], "parser": "number", "anchor": "Quantity"},
+                "BT-153": {"x": [0.45, 0.95], "parser": "text", "anchor": "Name"},
+            },
+        }],
+        "defaults": {"BT-3": "380"},
+        "omitted": ["BT-9"],
+    }).encode())
 
 
 @pytest.fixture
@@ -135,6 +165,81 @@ def test_cancelled_deletions_preserve_confirmed_history_and_pending(
     dialog.remove_rule(key)
     assert store.pending() == [] and store.list() == []
     dialog.close()
+
+
+def test_rule_manager_is_readable_with_dark_system_palette(app, dialog_mapping, tmp_path, work):
+    def luminance(color):
+        channels = (color.redF(), color.greenF(), color.blueF())
+        linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+                  for value in channels]
+        return sum(weight * value for weight, value in zip((0.2126, 0.7152, 0.0722), linear))
+
+    def assert_contrast(foreground, background):
+        light, dark = sorted((luminance(foreground), luminance(background)), reverse=True)
+        assert (light + 0.05) / (dark + 0.05) >= 4.5
+
+    previous_palette, previous_style = app.palette(), app.styleSheet()
+    dialog = None
+    try:
+        dark_palette = QPalette(previous_palette)
+        dark_palette.setColor(QPalette.ColorRole.Window, QColor("#1a1b24"))
+        dark_palette.setColor(QPalette.ColorRole.Base, QColor("#1a1b24"))
+        dark_palette.setColor(QPalette.ColorRole.WindowText, QColor("#ffffff"))
+        dark_palette.setColor(QPalette.ColorRole.Text, QColor("#ffffff"))
+        app.setPalette(dark_palette)
+        configure_appearance(app)
+        store = RuleStore(tmp_path / "store.sqlite")
+        store.remember(dialog_mapping)
+        store.stage([dialog_mapping])
+        dialog = RuleManagerDialog(None, store, work)
+        for _ in range(2):
+            dialog.refresh()
+            content = dialog.scroll.widget()
+            content.ensurePolished()
+            assert_contrast(
+                content.palette().color(QPalette.ColorRole.WindowText),
+                content.palette().color(QPalette.ColorRole.Window),
+            )
+            groups = content.findChildren(QGroupBox)
+            assert len(groups) == 2
+            for group in groups:
+                group.ensurePolished()
+                assert_contrast(
+                    group.palette().color(QPalette.ColorRole.WindowText),
+                    group.palette().color(QPalette.ColorRole.Window),
+                )
+                for label in group.findChildren(QLabel):
+                    label.ensurePolished()
+                    assert_contrast(
+                        label.palette().color(QPalette.ColorRole.WindowText),
+                        group.palette().color(QPalette.ColorRole.Window),
+                    )
+    finally:
+        if dialog is not None:
+            dialog.close()
+        app.setStyleSheet(previous_style)
+        app.setPalette(previous_palette)
+
+
+def test_rule_names_explain_fields_for_saved_and_unchecked_imports(
+    app, dialog_mapping, tmp_path, work
+):
+    store = RuleStore(tmp_path / "store.sqlite")
+    store.remember(dialog_mapping)
+    store.stage([dialog_mapping])
+    dialog = RuleManagerDialog(None, store, work)
+    try:
+        pending, saved = dialog.scroll.widget().findChildren(QGroupBox)
+        assert "Rechnungsnummer" in saved.title()
+        for group in (pending, saved):
+            labels = [label.text() for label in group.findChildren(QLabel)]
+            assert any("Felder: Rechnungsnummer" in text for text in labels)
+            assert any("Positionsfelder: Menge, Bezeichnung" in text for text in labels)
+            assert any("Standardwerte: Belegtyp" in text for text in labels)
+            assert any("Ausgelassene optionale Felder: Fälligkeitsdatum" in text for text in labels)
+        assert any("Rechnungsnummer" in label.text() for label in pending.findChildren(QLabel))
+    finally:
+        dialog.close()
 
 
 def test_compare_restore_and_retention_use_current_rule_key(app, mapping, tmp_path, work, monkeypatch):

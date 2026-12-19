@@ -9,7 +9,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QPixmap
+from PySide6.QtGui import QColor, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -42,6 +42,7 @@ STYLE = """
 QMainWindow, QDialog { background: #f1f3f6; color: #1a1b24; }
 QWidget { color: #1a1b24; font-size: 13px; }
 QLabel#appTitle { color: #1a1b24; font-size: 23px; font-weight: 700; }
+QLabel#sectionTitle { color: #1a1b24; font-size: 16px; font-weight: 600; }
 QMenuBar { background: #1a1b24; color: #ffffff; padding: 4px; }
 QMenu { background: #ffffff; color: #1a1b24; padding: 4px; }
 QMenuBar::item, QMenu::item { padding: 7px 12px; border-radius: 5px; }
@@ -66,10 +67,19 @@ QToolButton:pressed { background: #c8eaf6; }
 QToolButton:checked { background: #dff3fa; color: #163545; border-color: #81b9cd; }
 QToolButton:focus { border: 2px solid #087a9f; }
 QToolButton:disabled { background: #e6e9ed; color: #4d5966; border-color: #cbd2d9; }
+QScrollArea { background: #f1f3f6; border: none; }
+QGroupBox {
+    background: #ffffff; color: #1a1b24; border: 1px solid #c7d1dc;
+    border-radius: 8px; margin-top: 16px; padding: 14px 10px 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin; left: 12px; padding: 0 4px; color: #1a1b24;
+}
 QListWidget, QTreeView, QTableView, QTextEdit, QPlainTextEdit, QLineEdit, QComboBox, QSpinBox {
     background: #ffffff; color: #1a1b24; border: 1px solid #c7d1dc; border-radius: 7px;
     selection-background-color: #d5edf7; selection-color: #10131d;
 }
+QComboBox, QSpinBox { min-height: 24px; padding: 3px 6px; }
 QListWidget::item, QTreeView::item, QTableView::item { padding: 6px; }
 QHeaderView::section {
     background: #e9eef3; color: #1a1b24; border: none; border-bottom: 1px solid #c7d1dc;
@@ -85,6 +95,31 @@ QSplitter::handle { background: transparent; width: 9px; }
 QStatusBar { background: #f1f3f6; color: #384b5c; }
 QToolTip { background: #1a1b24; color: #ffffff; border: 1px solid #27bbed; padding: 4px; }
 """
+
+
+def configure_appearance(application: QApplication) -> None:
+    application.setStyle("Fusion")
+    palette = application.style().standardPalette()
+    for role, color in (
+        (QPalette.ColorRole.Window, "#f1f3f6"),
+        (QPalette.ColorRole.WindowText, "#1a1b24"),
+        (QPalette.ColorRole.Base, "#ffffff"),
+        (QPalette.ColorRole.AlternateBase, "#e9eef3"),
+        (QPalette.ColorRole.Text, "#1a1b24"),
+        (QPalette.ColorRole.Button, "#ffffff"),
+        (QPalette.ColorRole.ButtonText, "#1a1b24"),
+        (QPalette.ColorRole.ToolTipBase, "#1a1b24"),
+        (QPalette.ColorRole.ToolTipText, "#ffffff"),
+        (QPalette.ColorRole.Highlight, "#d5edf7"),
+        (QPalette.ColorRole.HighlightedText, "#10131d"),
+        (QPalette.ColorRole.Link, "#006d91"),
+        (QPalette.ColorRole.PlaceholderText, "#586879"),
+    ):
+        palette.setColor(role, QColor(color))
+    for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#4d5966"))
+    application.setPalette(palette)
+    application.setStyleSheet(STYLE)
 
 
 class DesktopWindow(QMainWindow):
@@ -197,7 +232,7 @@ class DesktopWindow(QMainWindow):
         self.rules_menu.addAction("KI-Zuordnung vorschlagen…", self.ai_mapping)
         self.rules_menu.addAction("GitHub Copilot anmelden…", self.copilot_setup)
         self.rules_menu.addSeparator()
-        self.rules_menu.addAction("Regeln verwalten…", self.manage_rules)
+        self.rules_menu.addAction("Layoutregeln und Versionen verwalten…", self.manage_rules)
         self.rules_menu.addAction("Regeln importieren…", self.import_rules)
         self.rules_menu.addAction("Regeln exportieren…", self.export_rules)
         self.rules_menu.addAction("Aktuelle Zuordnung exportieren…", self.export_mapping)
@@ -648,9 +683,9 @@ class DesktopWindow(QMainWindow):
 
 def main() -> None:
     set_windows_app_id()
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     application = QApplication.instance() or QApplication(sys.argv)
-    application.setStyle("Fusion")
-    application.setStyleSheet(STYLE)
+    configure_appearance(application)
     icon = QPixmap()
     if icon.loadFromData(files("e_rechnung").joinpath("app-icon.png").read_bytes()):
         application.setWindowIcon(QIcon(icon))

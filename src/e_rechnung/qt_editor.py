@@ -181,6 +181,14 @@ class InvoiceEditor(QWidget):
         self._editing = False
         self._last_selection: list[tuple[int, str]] = []
         layout = QVBoxLayout(self)
+        title = QLabel("Rechnungsfelder prüfen und bearbeiten")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+        guidance = QLabel(
+            "Werte bestätigen oder ändern, Positionen verwalten und Felder im PDF zuordnen."
+        )
+        guidance.setWordWrap(True)
+        layout.addWidget(guidance)
         self.summary = QLabel()
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
         self.summary.setWordWrap(True)
