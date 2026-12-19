@@ -293,8 +293,9 @@ class QtPdfPreview(QWidget):
         required = (self.navigation_toolbar.minimumSizeHint().width()
                     + self.zoom_toolbar.minimumSizeHint().width()
                     + self.toolbar_layout.horizontalSpacing())
-        self.toolbar_layout.addWidget(self.zoom_toolbar, 0 if available >= required else 1,
-                                      1 if available >= required else 0)
+        single_row = available >= max(required, 360)
+        self.toolbar_layout.addWidget(self.zoom_toolbar, 0 if single_row else 1,
+                                      1 if single_row else 0)
 
     def _action(self, callback: Callable[[], None]) -> None:
         try:
