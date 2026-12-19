@@ -154,6 +154,159 @@ def test_confirm_unique_does_not_replace_confirmed_or_omitted_payment_method():
     assert "BT-81" not in doc.draft.header
 
 
+def test_save_preview_distinguishes_confirmed_suggested_ambiguous_and_omitted():
+    doc = Document(Path("synthetic.pdf"))
+    confirmed = Value("SYN-001", Origin("learned", 1), Status.CONFIRMED)
+    doc.draft = Draft({"BT-1": confirmed}, ({},))
+    doc.ignored.add("BT-10")
+    doc.review = Review({
+        "BT-2": FieldReview(Status.SUGGESTED, (
+            Candidate("2026-11-05", Origin("imported", 1), 1, "PDF"),
+        )),
+        "BT-27": FieldReview(Status.AMBIGUOUS, (
+            Candidate("A", Origin("label", 1), 1, "PDF"),
+            Candidate("B", Origin("label", 1), 1, "PDF"),
+        )),
+    }, ({},), ())
+    app = SimpleNamespace(_field=Desktop._field)
+    rows, updates = Desktop._save_preview(app, doc)
+    by_id = {row[0].split()[0]: row for row in rows if not row[0].startswith("Pos.")}
+    assert by_id["BT-1"][1:] == ("SYN-001", "bestätigt · gelernte Regel")
+    assert by_id["BT-2"][1:] == ("2026-11-05", "prüfen · importierte Regel")
+    assert by_id["BT-10"][2] == "ausgelassen"
+    assert by_id["BT-27"][1:] == ("A / B", "mehrdeutig · einzeln klären")
+    assert all(key not in {"BT-1", "BT-10", "BT-27"} for _, key, _ in updates)
+    assert not doc.draft.lines[0] and doc.draft.header == {"BT-1": confirmed}
+
+
+def test_save_selected_cancel_and_incomplete_document_never_export(monkeypatch, tmp_path):
+    doc = Document(Path("synthetic.pdf"), review=Review({}, (), ()))
+    changes = []
+    approved = [False]
+    app = SimpleNamespace(
+        _document=lambda: doc, worker=None, documents=[doc], root=None, runtime=tmp_path,
+        _field=Desktop._field, _save_preview=lambda current: Desktop._save_preview(app, current),
+        _confirm_save_preview=lambda *_: approved[0],
+        _draft_changed=lambda current: (changes.append(True), current.refresh_readiness()),
+    )
+    monkeypatch.setattr("e_rechnung.desktop.PdfTools.discover",
+                        lambda *_: pytest.fail("tools must not be discovered"))
+    Desktop.save_selected(app)
+    assert not doc.draft.header and not changes
+    approved[0] = True
+    with pytest.raises(InvoiceError, match="Noch nicht speicherbar"):
+        Desktop.save_selected(app)
+    assert doc.draft.header["BT-3"].status == Status.CONFIRMED
+    assert doc.state == State.REVIEW
+
+
+def test_save_selected_approves_only_selected_document(draft, tmp_path, monkeypatch):
+    number = draft.header.pop("BT-1")
+    candidate = Candidate(number.text, Origin("imported", 1), 1, "PDF")
+    doc = Document(Path("synthetic.pdf"), draft=draft, review=Review({
+        "BT-1": FieldReview(Status.SUGGESTED, (candidate,)),
+    }, (), ()))
+    doc.refresh_readiness()
+    other = Document(Path("other.pdf"))
+    exported = []
+    app = SimpleNamespace(
+        _document=lambda: doc, worker=None, documents=[other, doc], root=None, runtime=tmp_path,
+        _field=Desktop._field, _save_preview=lambda current: Desktop._save_preview(app, current),
+        _confirm_save_preview=lambda *_: True,
+        _draft_changed=lambda current: current.refresh_readiness(),
+        _run=lambda task: task(),
+        _export_all=lambda *args: exported.append(args),
+    )
+    tools = object()
+    monkeypatch.setattr("e_rechnung.desktop.PdfTools.discover", lambda *_: tools)
+    monkeypatch.setattr("e_rechnung.desktop.filedialog.askdirectory", lambda **_: str(tmp_path))
+    monkeypatch.setattr("e_rechnung.desktop.local_directory", lambda path: path)
+    Desktop.save_selected(app)
+    assert exported == [([(1, doc)], tmp_path, tools, False)]
+    assert doc.draft.header["BT-1"] == Value(number.text, candidate.source, Status.CONFIRMED)
+    assert other.state == State.PENDING
+
+
+@pytest.mark.ui
+def test_save_preview_shows_pdf_and_values_and_can_be_canceled(sample, tmp_path):
+    gc.collect()
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        doc = app.documents[0]
+        rows, _ = app._save_preview(doc)
+        observed = []
+
+        def cancel():
+            window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            workspace = next(w for w in window.winfo_children() if isinstance(w, ttk.Panedwindow))
+            frame, preview = workspace.winfo_children()
+            table_frame = next(w for w in frame.winfo_children() if isinstance(w, ttk.Frame))
+            table = next(w for w in table_frame.winfo_children() if isinstance(w, ttk.Treeview))
+            observed.extend(table.item(item, "values") for item in table.get_children())
+            observed.append(("PDF", str(preview.image is not None)))
+            actions = [w for w in window.winfo_children() if isinstance(w, ttk.Frame)][-1]
+            next(w for w in actions.winfo_children() if isinstance(w, ttk.Button)
+                 and w.cget("text") == "Zurück zur Bearbeitung").invoke()
+
+        root.after(100, cancel)
+        assert not app._confirm_save_preview(doc, rows)
+        assert ("PDF", "True") in observed
+        assert any(row[0].startswith("BT-1 ") and row[1] == "SYN-001" for row in observed)
+        assert not doc.draft.header
+    finally:
+        root.destroy()
+        del app
+        gc.collect()
+
+
+@pytest.mark.ui
+def test_save_button_confirms_preview_before_export(sample, draft, tmp_path, monkeypatch):
+    gc.collect()
+    root = TkinterDnD.Tk()
+    root.withdraw()
+    try:
+        app = Desktop(root, tmp_path, tmp_path)
+        assert app.preview.canvas.dnd_bind("<<Drop>>")
+        app.load_paths((sample,))
+        deadline = time.monotonic() + 10
+        while app.worker is not None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.025)
+        assert app.worker is None
+        doc = app.documents[0]
+        doc.draft, doc.review = draft, Review({}, (), ())
+        doc.refresh_readiness()
+        calls = []
+        monkeypatch.setattr("e_rechnung.desktop.PdfTools.discover", lambda *_: None)
+        monkeypatch.setattr("e_rechnung.desktop.filedialog.askdirectory",
+                            lambda **_: calls.append("directory") or str(tmp_path))
+        monkeypatch.setattr("e_rechnung.desktop.local_directory", lambda path: path)
+        monkeypatch.setattr(app, "_run", lambda task: task())
+        monkeypatch.setattr(app, "_export_all", lambda *args: calls.append(args))
+
+        def accept():
+            window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            actions = [w for w in window.winfo_children() if isinstance(w, ttk.Frame)][-1]
+            calls.append("preview")
+            next(w for w in actions.winfo_children() if isinstance(w, ttk.Button)
+                 and w.cget("text") == "Geprüft – weiter zum Speichern").invoke()
+
+        root.after(100, accept)
+        next(button for button in app.commands
+             if button.cget("text") == "E-Rechnung speichern…").invoke()
+        assert calls == ["preview", "directory", ([(0, doc)], tmp_path, None, False)]
+    finally:
+        root.destroy()
+
+
 @pytest.mark.ui
 def test_missing_required_fields_and_absent_positions_are_visible(tmp_path):
     root = TkinterDnD.Tk()
@@ -264,7 +417,8 @@ def test_blocked_export_selects_and_scrolls_to_invalid_field(
         warnings = []
         monkeypatch.setattr("e_rechnung.desktop.messagebox.showwarning",
                             lambda title, message, **_: warnings.append((title, message)))
-        release = next(b for b in app.commands if b.cget("text") == "Hybrid-PDF freigeben…")
+        monkeypatch.setattr(app, "_confirm_save_preview", lambda *_args: True)
+        release = next(b for b in app.commands if b.cget("text") == "E-Rechnung speichern…")
         release.invoke()
         root.update()
 
@@ -531,12 +685,22 @@ def test_button_rows_reflow_and_fill_available_width(tmp_path):
         toolbar = next(button.master for button in app.commands
                        if button.cget("text") == "KI-Zuordnung vorschlagen")
         actions = next(button.master for button in app.commands
-                       if button.cget("text") == "Regel für Auswahl…")
+                       if button.cget("text") == "Weitere Aktionen")
         groups = [
             [widget for widget in frame.winfo_children()
              if isinstance(widget, (ttk.Button, ttk.Menubutton))]
             for frame in (toolbar, actions)
         ]
+        assert [button.cget("text") for button in groups[1]] == [
+            "Auswahl bestätigen", "Wert auslassen", "Position hinzufügen",
+            "Feld im PDF zuordnen", "Weitere Aktionen",
+        ]
+        more = groups[1][-1]
+        menu = root.nametowidget(more.cget("menu"))
+        assert [menu.entrycget(index, "label") for index in range(menu.index("end") + 1)] == [
+            "Alles bestätigen…", "Position entfernen…", "Regel für Auswahl…", "Steuerkategorien…",
+        ]
+        assert more in app.commands
         wide_rows = [len({button.grid_info()["row"] for button in group}) for group in groups]
         assert wide_rows == [1, 1]
         assert max(groups[0], key=lambda button: button.grid_info()["column"]).cget("text") == (
@@ -761,7 +925,8 @@ def test_confirm_all_button_lists_field_names_and_respects_cancel(sample, tmp_pa
         doc = app.documents[0]
         app.fields.selection_set("-1:BT-1")
         root.update()
-        confirm_all = next(b for b in app.commands if b.cget("text") == "Alles bestätigen…")
+        more = next(b for b in app.commands if b.cget("text") == "Weitere Aktionen")
+        menu = root.nametowidget(more.cget("menu"))
         seen = []
 
         def respond(button_text):
@@ -775,13 +940,13 @@ def test_confirm_all_button_lists_field_names_and_respects_cancel(sample, tmp_pa
             button.invoke()
 
         root.after(100, lambda: respond("Abbrechen"))
-        confirm_all.invoke()
+        menu.invoke("Alles bestätigen…")
         assert not doc.draft.header
         assert any(row[0] == f"BT-1 {HEADER['BT-1'].label}" and row[1] == "SYN-001"
                    for row in seen[-1])
 
         root.after(100, lambda: respond("Vorschläge bestätigen"))
-        confirm_all.invoke()
+        menu.invoke("Alles bestätigen…")
         assert doc.draft.header["BT-1"].text == "SYN-001"
         assert doc.draft.header["BT-3"].text == "380"
         assert doc.draft.lines[0]["BT-153"].text == "Montage"
@@ -905,8 +1070,9 @@ def test_predefined_field_options_and_individual_confirmed_rule(sample, tmp_path
         app.confirm_field()
         app.fields.selection_set(("-1:BT-1", "-1:BT-2"))
         root.update()
-        next(button for button in app.commands
-             if button.cget("text") == "Regel für Auswahl…").invoke()
+        more = next(button for button in app.commands
+                    if button.cget("text") == "Weitere Aktionen")
+        root.nametowidget(more.cget("menu")).invoke("Regel für Auswahl…")
         assert any(set(rule["fields"]) == {"BT-1", "BT-2"} for _, rule in app.store.list())
 
         doc.imported = None
@@ -1091,6 +1257,7 @@ def test_preview_page_navigation_selection_and_failed_document_clear(sample, tmp
 
 @pytest.mark.ui
 def test_drop_loads_multiple_pdfs_and_rejects_invalid_batches(sample, tmp_path, monkeypatch):
+    gc.collect()
     root = TkinterDnD.Tk()
     root.withdraw()
     try:

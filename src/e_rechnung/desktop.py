@@ -35,7 +35,7 @@ from .extract import (
     merge_ai_suggestions, proposals, rule_gaps,
 )
 from .invoice import (
-    HEADER, LINE, Draft, FieldRef, FieldValidationError, InvoiceError, Origin, Status, canonical,
+    HEADER, LINE, Draft, FieldRef, FieldValidationError, InvoiceError, Origin, Status, Value, canonical,
 )
 from .mappings import (
     Mapping, RuleStore, import_bundle, import_mapping, mapping_bundle, mapping_bytes, parse_mapping,
@@ -46,8 +46,8 @@ from .preview import PdfPreview
 logger = logging.getLogger(__name__)
 EMPTY = FieldReview(Status.MISSING)
 EMPTY_GUIDANCE = (
-    "Wählen Sie bis zu 50 textbasierte PDFs. Prüfen Sie Vorschläge und Fundstellen, "
-    "bevor Sie den Export einzeln freigeben."
+    "Ziehen Sie textbasierte PDFs hierher oder wählen Sie sie aus. "
+    "Prüfen Sie die erkannten Werte vor dem Speichern."
 )
 FIELD_OPTIONS = {
     "BT-3": ("380",),
@@ -208,7 +208,7 @@ class Desktop:
         for column, (number, title, detail) in enumerate((
             ("1", "PDFs auswählen", "Bis zu 50 PDFs pro Stapel"),
             ("2", "Angaben prüfen", "Vorschläge bleiben unbestätigt"),
-            ("3", "Export freigeben", "Jeden Beleg einzeln auswählen"),
+            ("3", "Vorschau & Speichern", "Werte gemeinsam bestätigen"),
         )):
             self._workflow_step(workflow, column, number, title, detail)
 
@@ -227,7 +227,6 @@ class Desktop:
 
         add_action("PDFs wählen…", self.open_batch, "Primary.TButton")
         add_action("KI-Zuordnung vorschlagen", self.ai_mapping, "Primary.TButton")
-        add_action("Regeln aus bestätigten Feldern…", self.remember)
         more = ttk.Menubutton(bar, text="Zuordnungen & Regeln")
         menu = tk.Menu(more, tearoff=False)
         for label, action in (
@@ -236,6 +235,7 @@ class Desktop:
             ("Regeln oder ZIP importieren…", self.import_rules),
             ("Zuordnung und Regeln als ZIP exportieren…", self.export_rules),
             ("Regeln verwalten", self.manage),
+            ("Regeln aus bestätigten Feldern…", self.remember),
         ):
             menu.add_command(label=label, command=lambda fn=action: self._action(fn))
         menu.add_separator()
@@ -244,7 +244,9 @@ class Desktop:
                          command=lambda: self._action(self.copilot_setup))
         more.configure(menu=menu)
         self.commands.append(more)
-        add_action("Hybrid-PDF freigeben…", lambda: self.start_export(False), "Primary.TButton")
+        menu.add_command(label="Mehrere Hybrid-PDFs freigeben…",
+                         command=lambda: self._action(lambda: self.start_export(False)))
+        add_action("E-Rechnung speichern…", self.save_selected, "Primary.TButton")
         self.cancel_button = ttk.Button(bar, text="Abbrechen", command=self.cancel.set)
         bar_buttons.append(self.cancel_button)
         bar_buttons.append(more)
@@ -315,7 +317,8 @@ class Desktop:
             ("file", "PDF", 290), ("state", "Status", 125), ("xml", "CII", 110),
             ("pdfa", "PDF/A-3b", 100), ("fidelity", "Inhaltstreue", 120), ("msg", "Hinweis", 350),
         ), 3)
-        for target in (listing, listing_heading, *listing_heading.winfo_children(), self.batch):
+        for target in (listing, listing_heading, *listing_heading.winfo_children(), self.batch,
+                       self.preview.canvas):
             target.drop_target_register(DND_FILES)
             target.dnd_bind("<<Drop>>", self._drop_pdfs)
         self.batch.bind("<<TreeviewSelect>>", lambda _: self._show_document())
@@ -376,14 +379,11 @@ class Desktop:
         self.entry.bind("<Return>", self._confirm_field_on_enter)
         self.entry.bind("<KP_Enter>", self._confirm_field_on_enter)
         actions = ttk.Frame(fields, style="Surface.TFrame")
-        field_buttons = []
+        field_buttons: list[ttk.Button | ttk.Menubutton] = []
         for label, fn in (
             ("Auswahl bestätigen", self.confirm_field), ("Wert auslassen", self.clear_field),
-            ("Alles bestätigen…", self.confirm_unique),
-            ("Position hinzufügen", self.add_line), ("Position entfernen…", self.remove_line),
+            ("Position hinzufügen", self.add_line),
             ("Feld im PDF zuordnen", self.start_region_selection),
-            ("Regel für Auswahl…", self.remember_field),
-            ("Steuerkategorien…", self.show_tax_categories),
         ):
             style = "Primary.TButton" if label == "Auswahl bestätigen" else "TButton"
             button = ttk.Button(
@@ -392,6 +392,18 @@ class Desktop:
             )
             field_buttons.append(button)
             self.commands.append(button)
+        field_more = ttk.Menubutton(actions, text="Weitere Aktionen")
+        field_menu = tk.Menu(field_more, tearoff=False)
+        for label, fn in (
+            ("Alles bestätigen…", self.confirm_unique),
+            ("Position entfernen…", self.remove_line),
+            ("Regel für Auswahl…", self.remember_field),
+            ("Steuerkategorien…", self.show_tax_categories),
+        ):
+            field_menu.add_command(label=label, command=lambda action=fn: self._action(action))
+        field_more.configure(menu=field_menu)
+        field_buttons.append(field_more)
+        self.commands.append(field_more)
         _responsive_buttons(actions, field_buttons)
         actions.pack(side=tk.BOTTOM, fill=tk.X)
         editor.pack(side=tk.BOTTOM, fill=tk.X)
@@ -2048,6 +2060,126 @@ class Desktop:
 
     def _ai_error(self, message: str) -> None:
         messagebox.showwarning("KI-Regelvorschlag", message, parent=self.root)
+
+    def save_selected(self) -> None:
+        """Review and release the selected document in one explicit confirmation."""
+        doc = self._document()
+        if self.worker is not None:
+            raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
+        if doc.state == State.EXPORTED:
+            raise InvoiceError("Dieser Beleg wurde bereits exportiert. Für einen neuen Export erneut laden.")
+        rows, updates = self._save_preview(doc)
+        if not self._confirm_save_preview(doc, rows):
+            return
+        for index, key, value in updates:
+            values = doc.draft.header if index < 0 else doc.draft.lines[index]
+            values[key] = value
+        self._draft_changed(doc)
+        if doc.state != State.APPROVABLE:
+            message = "Noch nicht speicherbar: " + doc.message
+            if not doc.draft.lines:
+                message += " Bitte eine Position hinzufügen und prüfen."
+            if doc.invalid_fields:
+                raise FieldValidationError(message, *doc.invalid_fields)
+            raise InvoiceError(message)
+        tools = PdfTools.discover(self.runtime)
+        result = filedialog.askdirectory(parent=self.root)
+        if not result:
+            return
+        destination = local_directory(Path(result))
+        index = self.documents.index(doc)
+        self._run(lambda: self._export_all([(index, doc)], destination, tools, False))
+
+    def _save_preview(
+        self, doc: Document,
+    ) -> tuple[list[tuple[str, str, str]], list[tuple[int, str, Value]]]:
+        """Collect the exact values to display and the unconfirmed unique proposals."""
+        rows = []
+        updates = []
+        origins = {
+            "learned": "gelernte Regel", "imported": "importierte Regel",
+            "label": "PDF-Fundstelle", "manual": "manuell", "ai": "KI-Vorschlag",
+            "default": "Standardannahme", "generated": "Zeilenreihenfolge, nicht im PDF",
+        }
+        for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+            for key, spec in (HEADER if index < 0 else LINE).items():
+                label = f"{'Pos. ' + str(index + 1) + ': ' if index >= 0 else ''}{key} {spec.label}"
+                field = self._field(doc, index, key)
+                if key in values:
+                    value = values[key]
+                    rows.append((label, value.text, f"bestätigt · {origins[value.source.kind]}"))
+                elif index < 0 and key in doc.ignored:
+                    rows.append((label, "—", "ausgelassen"))
+                elif field.state == Status.SUGGESTED and len(field.candidates) == 1:
+                    candidate = field.candidates[0]
+                    updates.append((index, key, chosen(candidate.text, field)))
+                    rows.append((label, candidate.text, f"prüfen · {origins[candidate.source.kind]}"))
+                elif field.state == Status.AMBIGUOUS or field.candidates:
+                    rows.append((label, " / ".join(candidate.text for candidate in field.candidates),
+                                 "mehrdeutig · einzeln klären"))
+                elif spec.required:
+                    rows.append((label, "—", "fehlt · einzeln ergänzen"))
+        if not doc.draft.lines:
+            rows.append(("Positionen", "—", "fehlt · Position hinzufügen"))
+        return rows, updates
+
+    def _confirm_save_preview(self, doc: Document, rows: list[tuple[str, str, str]]) -> bool:
+        window = tk.Toplevel(self.root)
+        window.title("E-Rechnung prüfen und speichern")
+        window.geometry("1200x700")
+        window.transient(self.root)
+        window.grab_set()
+        ttk.Label(
+            window, padding=10, wraplength=900,
+            text=(f"{doc.path.name}\nVergleichen Sie alle Werte und Positionen mit dem Original. "
+                  "Die Bestätigung übernimmt eindeutige Vorschläge einschließlich Standardannahmen. "
+                  "Fehlende oder mehrdeutige Angaben müssen einzeln geklärt werden."),
+        ).pack(fill=tk.X)
+        workspace = ttk.Panedwindow(window, orient=tk.HORIZONTAL)
+        workspace.pack(fill=tk.BOTH, expand=True)
+        frame = ttk.Frame(workspace, padding=8)
+        workspace.add(frame, weight=1)
+        preview = PdfPreview(
+            workspace, self._action, lambda _page, _box: None, lambda _field: None,
+            lambda: preview.show(doc.source, doc.rows, []),
+        )
+        workspace.add(preview, weight=1)
+        preview._toggle_legend()
+        preview.show(doc.source, doc.rows, [])
+        if preview.image is None:
+            window.destroy()
+            raise InvoiceError("PDF-Vorschau konnte nicht angezeigt werden; keine Freigabe.")
+        table_frame = ttk.Frame(frame)
+        table_frame.pack(fill=tk.BOTH, expand=True)
+        table = self._tree(table_frame, (
+            ("field", "Angabe", 330), ("value", "Erkannter Wert", 300),
+            ("state", "Herkunft / Status", 250),
+        ), 18)
+        horizontal = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=table.xview)
+        table.configure(xscrollcommand=horizontal.set)
+        horizontal.pack(fill=tk.X)
+        for row in rows:
+            table.insert("", tk.END, values=row)
+        accepted = False
+
+        def accept() -> None:
+            nonlocal accepted
+            if preview.image is None:
+                messagebox.showwarning("PDF-Vorschau", "PDF-Seite konnte nicht angezeigt werden.",
+                                       parent=window)
+                return
+            accepted = True
+            window.destroy()
+
+        actions = ttk.Frame(window, padding=8)
+        actions.pack(fill=tk.X)
+        ttk.Button(actions, text="Geprüft – weiter zum Speichern", command=accept,
+                   style="Primary.TButton").pack(side=tk.LEFT)
+        ttk.Button(actions, text="Zurück zur Bearbeitung", command=window.destroy).pack(
+            side=tk.LEFT, padx=4,
+        )
+        self.root.wait_window(window)
+        return accepted
 
     def start_export(self, xml_only: bool) -> None:
         """Confirm each eligible document individually and choose a local destination."""
