@@ -7,7 +7,7 @@ The application source license does not apply to third-party packages, validator
 | pdfplumber / pdfminer.six | PDF words and positions | MIT; [pdfplumber](https://github.com/jsvine/pdfplumber) |
 | factur-x | CII serialization, XMP and hybrid attachment | BSD-3-Clause; [Akretion](https://github.com/akretion/factur-x) |
 | lxml | XML parsing and XSD | BSD-3-Clause (native libraries retain their own licenses); [lxml](https://github.com/lxml/lxml) |
-| SaxonC-HE | Local Schematron XSLT execution | MPL-2.0 for Saxon-HE; [Saxonica](https://www.saxonica.com/saxon-c/index.xml) |
+| SaxonC-HE | Local Schematron XSLT execution | MPL-2.0; [Saxonica licensing and source information](https://www.saxonica.com/html/saxon-c/index.html). Its source is generally marked incompatible with secondary licenses; assess the actual bundled components separately |
 | pypdf / pypdfium2 / Pillow | PDF object checks and rendering | BSD-3-Clause / Apache-2.0 or BSD-3-Clause for the binding (PDFium and dependencies have separate notices) / HPND; inspect installed wheel notices |
 | jsonschema, iso4217, python-stdnum | Mapping structure and codes | MIT, Public Domain (per wheel metadata), LGPL respectively; pinned in `uv.lock` |
 | Microsoft Copilot SDK | Optional GitHub Copilot integration | MIT; [GitHub Copilot SDK](https://github.com/github/copilot-sdk); bundled runtime has separate notices |
@@ -25,7 +25,21 @@ The application source license does not apply to third-party packages, validator
 The current native bundles are **not cleared for redistribution**. Before distributing them:
 
 - Include the applicable LGPLv3 and GPLv3 license texts and prominent notices with each copy.
+  Packaging includes the unmodified GNU license texts in `licenses/`, but the complete
+  set of component-specific notices still needs verification.
 - Inventory the exact shipped Qt modules, plugins and other bundled dependencies and include their applicable copyright and third-party notices. Some Qt modules are GPL-only.
 - Provide the corresponding source and installation information where required, and verify that recipients can replace the LGPL libraries with compatible modified versions. A PyInstaller folder layout alone is not proof of compliance.
 - Review the applicable licenses and distribution method for each platform. These notes are not a legal determination.
 - Review veraPDF and the JAR's embedded third-party notices and provide applicable notices and source availability required by the chosen licenses.
+
+The Windows bundle inspected before adding `licenses/` includes the veraPDF JAR's embedded
+notices and dependency metadata, but its PySide6 and Shiboken metadata contained only the
+commercial-license reference. Their source availability, third-party notices and replacement
+with compatible modified libraries remain unverified. Rebuilt Windows and macOS bundles require
+a separate inventory and replacement test.
+
+The inspected Windows bundle contained Qt Core, Gui, Network, Svg and Widgets libraries,
+PySide6 and Shiboken bindings, Microsoft runtime libraries and `opengl32sw.dll`. Its Qt plugins
+included platform, image-format, icon-engine, TLS, network-information, style and input plugins.
+This inventory identifies components to review; it does not establish their complete notices
+or the licenses of their embedded dependencies.
