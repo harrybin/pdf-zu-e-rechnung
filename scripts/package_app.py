@@ -26,6 +26,8 @@ def main() -> None:
         "--recursive-copy-metadata", "pdf-zu-e-rechnung",
         "--copy-metadata", "pyside6-essentials",
         "--copy-metadata", "shiboken6",
+        "--add-data", f"{root / 'LICENSE'}{os.pathsep}.",
+        "--add-data", f"{root / 'licenses'}{os.pathsep}licenses",
         "--add-data", f"{root / 'THIRD-PARTY.md'}{os.pathsep}.",
     ]
     icon = root / "src" / "e_rechnung" / "app-icon.ico"

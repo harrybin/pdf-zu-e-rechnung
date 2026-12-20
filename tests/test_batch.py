@@ -677,10 +677,11 @@ def test_button_rows_reflow_and_fill_available_width(tmp_path):
     root.withdraw()
     try:
         app = Desktop(root, tmp_path, tmp_path)
-        root.geometry("2400x900")
+        root.geometry("1000x700")
+        root.attributes("-alpha", 0.0)
         root.deiconify()
         root.update()
-        app.preview.master.sashpos(0, min(1250, root.winfo_width() - 450))
+        app.preview.master.sashpos(0, 500)
         root.update()
         toolbar = next(button.master for button in app.commands
                        if button.cget("text") == "KI-Zuordnung vorschlagen")
@@ -691,6 +692,10 @@ def test_button_rows_reflow_and_fill_available_width(tmp_path):
              if isinstance(widget, (ttk.Button, ttk.Menubutton))]
             for frame in (toolbar, actions)
         ]
+        for child in toolbar.master.winfo_children():
+            if child not in (toolbar, actions.master) and child.winfo_manager() == "pack":
+                child.pack_forget()
+        root.update()
         assert [button.cget("text") for button in groups[1]] == [
             "Auswahl bestätigen", "Wert auslassen", "Position hinzufügen",
             "Feld im PDF zuordnen", "Weitere Aktionen",
@@ -701,6 +706,22 @@ def test_button_rows_reflow_and_fill_available_width(tmp_path):
             "Alles bestätigen…", "Position entfernen…", "Regel für Auswahl…", "Steuerkategorien…",
         ]
         assert more in app.commands
+        assert all(len({button.grid_info()["row"] for button in group}) > 1 for group in groups), (
+            root.winfo_width(), toolbar.winfo_width(), actions.winfo_width(),
+            [[button.grid_info()["row"] for button in group] for group in groups],
+        )
+        for group in groups:
+            assert all(button.winfo_ismapped() and button.winfo_width() >= button.winfo_reqwidth()
+                       for button in group)
+            assert all(button.winfo_rootx() + button.winfo_width() <= app.preview.winfo_rootx()
+                       for button in group)
+
+        # Give the real button frames a wide layout area independent of screen resolution.
+        for frame, group, padding in zip((toolbar, actions), groups, (20, 0)):
+            width = sum(button.winfo_reqwidth() + 6 for button in group) + padding + 30
+            frame.pack_forget()
+            frame.place(x=0, y=0, width=width, height=120)
+        root.update()
         wide_rows = [len({button.grid_info()["row"] for button in group}) for group in groups]
         assert wide_rows == [1, 1]
         assert max(groups[0], key=lambda button: button.grid_info()["column"]).cget("text") == (
@@ -711,20 +732,6 @@ def test_button_rows_reflow_and_fill_available_width(tmp_path):
                        for button in group)
             rightmost = max(group, key=lambda button: button.winfo_x() + button.winfo_width())
             assert rightmost.winfo_x() + rightmost.winfo_width() >= rightmost.master.winfo_width() - 15
-
-        root.geometry("1000x700")
-        root.update()
-        app.preview.master.sashpos(0, 500)
-        root.update()
-        assert all(len({button.grid_info()["row"] for button in group}) > 1 for group in groups), (
-            root.winfo_width(), toolbar.winfo_width(), actions.winfo_width(),
-            [[button.grid_info()["row"] for button in group] for group in groups],
-        )
-        for group in groups:
-            assert all(button.winfo_ismapped() and button.winfo_width() >= button.winfo_reqwidth()
-                       for button in group)
-            assert all(button.winfo_rootx() + button.winfo_width() <= app.preview.winfo_rootx()
-                       for button in group)
     finally:
         root.destroy()
 

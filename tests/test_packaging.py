@@ -56,4 +56,6 @@ def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path,
         assert not commands
         return
     runpy.run_path(str(path), run_name="__main__")
+    assert f"{path.parents[1] / 'LICENSE'}{os.pathsep}." in commands[0]
+    assert f"{path.parents[1] / 'licenses'}{os.pathsep}licenses" in commands[0]
     assert f"{jar.resolve()}{os.pathsep}{Path('.runtime') / 'verapdf' / 'bin'}" in commands[0]
