@@ -16,7 +16,8 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
     check = runpy.run_path(str(path))["check_license_texts"]
     for relative in (
         Path("LICENSE"), Path("THIRD-PARTY.md"), Path("licenses") / "GPL-3.0.txt",
-        Path("licenses") / "LGPL-3.0.txt", Path("licenses") / "MPL-2.0.txt",
+        Path("licenses") / "LGPL-3.0.txt", Path("licenses") / "Apache-2.0.txt",
+        Path("licenses") / "MPL-2.0.txt",
         Path("licenses") / "EUPL-1.2.txt", Path("licenses") / "copilot-sdk-MIT.txt",
     ):
         target = tmp_path / relative

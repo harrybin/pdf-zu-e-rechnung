@@ -43,7 +43,8 @@ CI records a hash inventory and extracts available license evidence from each bu
 as a temporary artifact. That evidence is for inspection; it is not a complete license notice package,
 does not identify every component inside a binary, and does not establish redistribution compliance.
 
-The `licenses/` directory also contains unmodified license texts from the versioned upstream
+The `licenses/` directory also contains the [Apache-2.0 license text](https://www.apache.org/licenses/LICENSE-2.0.txt)
+and unmodified license texts from the versioned upstream
 [veraPDF applications release](https://github.com/veraPDF/veraPDF-apps/blob/v1.30.4/LICENSE.MPL),
 [CEN validation release](https://github.com/ConnectingEurope/eInvoicing-EN16931/blob/validation-1.3.17/LICENSE.txt)
 and [Copilot SDK release](https://github.com/github/copilot-sdk/blob/v2.0.12/LICENSE).

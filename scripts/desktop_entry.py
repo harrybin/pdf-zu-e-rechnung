@@ -14,6 +14,7 @@ def check_license_texts(bundle: Path) -> None:
         Path("LICENSE"), Path("THIRD-PARTY.md"),
         Path("licenses") / "GPL-3.0.txt",
         Path("licenses") / "LGPL-3.0.txt",
+        Path("licenses") / "Apache-2.0.txt",
         Path("licenses") / "MPL-2.0.txt",
         Path("licenses") / "EUPL-1.2.txt",
         Path("licenses") / "copilot-sdk-MIT.txt",
