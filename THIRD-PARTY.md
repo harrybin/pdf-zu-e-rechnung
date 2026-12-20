@@ -8,7 +8,7 @@ The application source license does not apply to third-party packages, validator
 | factur-x | CII serialization, XMP and hybrid attachment | BSD-3-Clause; [Akretion](https://github.com/akretion/factur-x) |
 | lxml | XML parsing and XSD | BSD-3-Clause (native libraries retain their own licenses); [lxml](https://github.com/lxml/lxml) |
 | SaxonC-HE | Local Schematron XSLT execution | MPL-2.0; [Saxonica licensing and source information](https://www.saxonica.com/html/saxon-c/index.html). Its source is generally marked incompatible with secondary licenses; assess the actual bundled components separately |
-| pypdf / pypdfium2 / Pillow | PDF object checks and rendering | BSD-3-Clause / Apache-2.0 or BSD-3-Clause for the binding (PDFium and dependencies have separate notices) / HPND; inspect installed wheel notices |
+| pypdf / pypdfium2 / Pillow | PDF object checks and rendering | BSD-3-Clause / Apache-2.0 or BSD-3-Clause for the binding (PDFium and dependencies have separate notices) / MIT-CMU for Pillow 13.0.0; inspect installed wheel notices and native dependencies |
 | jsonschema, iso4217, python-stdnum | Mapping structure and codes | MIT, Public Domain (per wheel metadata), LGPL respectively; pinned in `uv.lock` |
 | Microsoft Copilot SDK | Optional GitHub Copilot integration | MIT; [GitHub Copilot SDK](https://github.com/github/copilot-sdk); bundled runtime has separate notices |
 | PySide6 Essentials / Shiboken6 / Qt | Qt desktop interface | LGPL-3.0-only or GPL-2.0-only or GPL-3.0-only for the Python bindings; Qt modules and bundled components carry their own licenses. See [Qt licensing](https://doc.qt.io/qt-6.10/licensing.html), [Qt LGPLv3](https://doc.qt.io/qtforpython-6.10/overviews/qtdoc-lgpl.html) and [Qt for Python third-party notices](https://doc.qt.io/qtforpython-6.10/licenses.html). |
@@ -31,6 +31,17 @@ The current native bundles are **not cleared for redistribution**. Before distri
 - Provide the corresponding source and installation information where required, and verify that recipients can replace the LGPL libraries with compatible modified versions. A PyInstaller folder layout alone is not proof of compliance.
 - Review the applicable licenses and distribution method for each platform. These notes are not a legal determination.
 - Review veraPDF and the JAR's embedded third-party notices and provide applicable notices and source availability required by the chosen licenses.
+
+Versioned upstream source starting points are [Qt 6.10.1](https://download.qt.io/archive/qt/6.10/6.10.1/single/),
+[PySide6 and Shiboken 6.10.1](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.10.1-src/),
+[veraPDF applications 1.30.4](https://github.com/veraPDF/veraPDF-apps/tree/v1.30.4), and
+[veraPDF library 1.30.4](https://github.com/veraPDF/veraPDF-library/tree/v1.30.4).
+These links are starting points, not proof that all corresponding sources for the shipped binaries
+and their dependencies have been identified or made available under the applicable terms.
+
+CI records a hash inventory and extracts available license evidence from each built platform bundle
+as a temporary artifact. That evidence is for inspection; it is not a complete license notice package,
+does not identify every component inside a binary, and does not establish redistribution compliance.
 
 The Windows bundle inspected before adding `licenses/` includes the veraPDF JAR's embedded
 notices and dependency metadata, but its PySide6 and Shiboken metadata contained only the

@@ -1,0 +1,45 @@
+"""Synthetic tests for native bundle license evidence collection."""
+
+import json
+import runpy
+from hashlib import sha256
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+inventory = runpy.run_path(
+    str(Path(__file__).resolve().parents[1] / "scripts" / "inventory_bundle.py")
+)["inventory"]
+
+
+def test_inventory_collects_file_hashes_and_embedded_notices(tmp_path):
+    bundle = tmp_path / "bundle"
+    metadata = bundle / "component.dist-info" / "METADATA"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_bytes(b"synthetic metadata")
+    jar = bundle / "cli-1.30.4.jar"
+    with ZipFile(jar, "w") as archive:
+        archive.writestr("META-INF/LICENSE", b"synthetic notice")
+    output = tmp_path / "inventory.zip"
+    inventory(bundle, output)
+    with ZipFile(output) as report:
+        data = json.loads(report.read("inventory.json"))
+        hashes = {item["path"]: item["sha256"] for item in data["files"]}
+        assert hashes["component.dist-info/METADATA"] == sha256(b"synthetic metadata").hexdigest()
+        notices = {item["path"]: report.read(item["archive_path"]) for item in data["notices"]}
+        assert notices["component.dist-info/METADATA"] == b"synthetic metadata"
+        assert notices["cli-1.30.4.jar!/META-INF/LICENSE"] == b"synthetic notice"
+
+
+def test_inventory_rejects_output_inside_bundle(tmp_path):
+    with pytest.raises(ValueError, match="outside"):
+        inventory(tmp_path, tmp_path / "report.zip")
+
+
+def test_inventory_rejects_bundle_without_validator(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "application.exe").write_bytes(b"synthetic executable")
+    with pytest.raises(ValueError, match="veraPDF"):
+        inventory(bundle, tmp_path / "report.zip")

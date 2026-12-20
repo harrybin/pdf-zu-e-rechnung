@@ -46,6 +46,19 @@ jobs:
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'
         run: dist/PDF-zu-E-Rechnung.app/Contents/MacOS/PDF-zu-E-Rechnung --packaging-smoke-test
+      - name: Collect bundle licensing evidence (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: uv run --offline --locked python scripts/inventory_bundle.py dist/PDF-zu-E-Rechnung "$env:RUNNER_TEMP/license-inventory.zip"
+      - name: Collect bundle licensing evidence (macOS)
+        if: runner.os == 'macOS'
+        run: uv run --offline --locked python scripts/inventory_bundle.py dist/PDF-zu-E-Rechnung.app "$RUNNER_TEMP/license-inventory.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: license-inventory-${{ matrix.os }}
+          path: ${{ runner.temp }}/license-inventory.zip
+          retention-days: 7
+          if-no-files-found: error
 
   windows-ui:
     name: Windows UI tests
