@@ -438,7 +438,7 @@ class Desktop:
         style = ttk.Style(self.root)
         if "clam" in style.theme_names():
             style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10), foreground=colors["ink"])
+        style.configure(".", font=("Segoe UI", 9), foreground=colors["ink"])
         style.configure("TFrame", background=colors["canvas"])
         style.configure(
             "Surface.TFrame", background=colors["surface"], relief="solid",
