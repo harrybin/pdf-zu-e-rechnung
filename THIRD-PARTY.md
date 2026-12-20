@@ -89,9 +89,13 @@ component inside a binary, and does not establish redistribution compliance.
 
 For easier access, packaging also copies the license and notice files and Maven component
 metadata embedded in the verified veraPDF JAR to `licenses/verapdf-notices.zip`, preserving
-their paths within the JAR. This archive contains only evidence supplied inside that JAR,
-not necessarily every notice or source required for veraPDF and its dependencies. The
-release remains blocked pending that review.
+their paths within the JAR. `licenses/verapdf-1.30.4-sources.zip` contains the Maven source
+JARs for all 20 coordinates discovered in that CLI JAR's embedded `pom.properties`; its
+`SOURCE-INDEX.txt` records the exact coordinates and SHA-256 digest for every nested source
+archive. `scripts/create_verapdf_sources.py` verifies those digests before creating the
+bundle. The JAR notices and source archives are now provided together; this does not replace
+review of license compatibility or prove coverage of native components not represented by
+the embedded Maven metadata.
 
 The `licenses/` directory also contains the [Apache-2.0 license text](https://www.apache.org/licenses/LICENSE-2.0.txt)
 and unmodified license texts from the versioned upstream

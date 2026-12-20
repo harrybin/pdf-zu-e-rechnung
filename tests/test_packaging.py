@@ -29,6 +29,12 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
         "META-INF/LICENSE.txt": b"synthetic license",
         "META-INF/NOTICE.txt": b"synthetic notice",
     }))
+    verapdf_sources = tmp_path / "licenses" / "verapdf-1.30.4-sources.zip"
+    verapdf_sources.write_bytes(_zip({
+        "SOURCE-INDEX.txt": b"index",
+        "sources/org/verapdf/core/1.30.4/core-1.30.4-sources.jar": b"source",
+        "sources/org/verapdf/apps/cli/1.30.4/cli-1.30.4-sources.jar": b"source",
+    }))
     package_notices = tmp_path / "licenses" / "python-package-notices.zip"
     package_notices.write_bytes(_zip({
         "INDEX.txt": b"index",
@@ -55,6 +61,14 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
             _zip({attribution: b"{}"})
         )
     check(tmp_path)
+    verapdf_sources.write_bytes(_zip({"SOURCE-INDEX.txt": b"incomplete"}))
+    with pytest.raises(RuntimeError, match="veraPDF source evidence is incomplete"):
+        check(tmp_path)
+    verapdf_sources.write_bytes(_zip({
+        "SOURCE-INDEX.txt": b"index",
+        "sources/org/verapdf/core/1.30.4/core-1.30.4-sources.jar": b"source",
+        "sources/org/verapdf/apps/cli/1.30.4/cli-1.30.4-sources.jar": b"source",
+    }))
     saxon_sources.write_bytes(_zip({"SOURCE-INDEX.txt": b"incomplete"}))
     with pytest.raises(RuntimeError, match="SaxonC source evidence is incomplete"):
         check(tmp_path)

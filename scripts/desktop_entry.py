@@ -21,6 +21,7 @@ def check_license_texts(bundle: Path) -> None:
         Path("licenses") / "copilot-sdk-MIT.txt",
         Path("licenses") / "iso4217.txt",
         Path("licenses") / "verapdf-notices.zip",
+        Path("licenses") / "verapdf-1.30.4-sources.zip",
         Path("licenses") / "python-package-notices.zip",
         Path("licenses") / "saxonche-13.1.1-source.zip",
         Path("licenses") / "qtbase-6.10.1-attributions.zip",
@@ -35,6 +36,16 @@ def check_license_texts(bundle: Path) -> None:
             raise RuntimeError("Bundled veraPDF notices are incomplete")
         if notices.testzip() is not None:
             raise RuntimeError("Bundled veraPDF notices are corrupt")
+    with ZipFile(bundle / "licenses" / "verapdf-1.30.4-sources.zip") as sources:
+        required_sources = {
+            "SOURCE-INDEX.txt",
+            "sources/org/verapdf/core/1.30.4/core-1.30.4-sources.jar",
+            "sources/org/verapdf/apps/cli/1.30.4/cli-1.30.4-sources.jar",
+        }
+        if not required_sources.issubset(sources.namelist()):
+            raise RuntimeError("Bundled veraPDF source evidence is incomplete")
+        if sources.testzip() is not None:
+            raise RuntimeError("Bundled veraPDF source evidence is corrupt")
     with ZipFile(bundle / "licenses" / "saxonche-13.1.1-source.zip") as sources:
         required_sources = {
             "SOURCE-INDEX.txt",
