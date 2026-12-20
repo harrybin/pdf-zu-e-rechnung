@@ -8,7 +8,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QByteArray, QSettings, QTimer, Qt
 from PySide6.QtGui import QColor, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -41,7 +41,6 @@ logger = logging.getLogger(__name__)
 STYLE = """
 QMainWindow, QDialog { background: #f1f3f6; color: #1a1b24; }
 QWidget { color: #1a1b24; font-size: 13px; }
-QLabel#appTitle { color: #1a1b24; font-size: 23px; font-weight: 700; }
 QLabel#sectionTitle { color: #1a1b24; font-size: 16px; font-weight: 600; }
 QMenuBar { background: #1a1b24; color: #ffffff; padding: 4px; }
 QMenu { background: #ffffff; color: #1a1b24; padding: 4px; }
@@ -128,6 +127,7 @@ class DesktopWindow(QMainWindow):
     def __init__(self, app_data: Path, resources: Path):
         super().__init__()
         self.resources = resources
+        self.settings_path = app_data / "ui-settings.ini"
         self.work = app_data / "work"
         self.work.mkdir(mode=0o700, exist_ok=True)
         if self.work.is_symlink() or self.work.resolve() != self.work:
@@ -143,6 +143,7 @@ class DesktopWindow(QMainWindow):
         self.resize(1440, 900)
         self.setAcceptDrops(True)
         self._layout()
+        self._restore_ui_settings()
         from .qt_copilot import CopilotController
 
         self.copilot = CopilotController(self, self.documents, self.store, self._copilot_changed)
@@ -152,11 +153,11 @@ class DesktopWindow(QMainWindow):
         self.pump.timeout.connect(self._drain)
         self.pump.start(70)
         if recovered:
-            self.statusBar().showMessage(
+            self.global_status.setText(
                 f"{recovered} verwaiste Arbeitsordner enthalten unbekannte Dateien; bitte manuell prüfen."
             )
         else:
-            self.statusBar().showMessage("PDF auswählen oder hierher ziehen.")
+            self.global_status.setText("PDF auswählen oder hierher ziehen.")
 
     def _layout(self) -> None:
         from .qt_editor import InvoiceEditor
@@ -164,24 +165,23 @@ class DesktopWindow(QMainWindow):
 
         container = QWidget()
         root = QVBoxLayout(container)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(12)
-        header = QHBoxLayout()
-        title = QLabel("PDF zu E-Rechnung")
-        title.setObjectName("appTitle")
-        header.addWidget(title)
-        header.addStretch()
+        root.setContentsMargins(12, 8, 12, 8)
+        root.setSpacing(6)
+        self.editor = InvoiceEditor()
         self.save_button = QPushButton("E-Rechnung speichern…")
         self.save_button.setObjectName("primaryAction")
         self.save_button.clicked.connect(self.save_selected)
-        header.addWidget(self.save_button)
+        self.editor.action_layout.addWidget(self.save_button)
         self.cancel_button = QPushButton("Abbrechen")
         self.cancel_button.clicked.connect(self._cancel)
         self.cancel_button.hide()
-        header.addWidget(self.cancel_button)
-        root.addLayout(header)
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(self.editor.action_bar, 1)
+        toolbar.addWidget(self.cancel_button)
+        root.addLayout(toolbar)
 
         content = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter = content
         sidebar = QWidget()
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
@@ -189,13 +189,16 @@ class DesktopWindow(QMainWindow):
         self.open_button = QPushButton("PDFs auswählen…")
         self.open_button.clicked.connect(self.open_batch)
         sidebar_layout.addWidget(self.open_button)
+        self.global_status = QLabel()
+        self.global_status.setWordWrap(True)
+        self.global_status.setTextFormat(Qt.TextFormat.PlainText)
+        sidebar_layout.addWidget(self.global_status)
         self.listing = QListWidget()
         self.listing.currentRowChanged.connect(self._select_document)
         sidebar_layout.addWidget(self.listing)
         content.addWidget(sidebar)
         self.preview = QtPdfPreview()
         content.addWidget(self.preview)
-        self.editor = InvoiceEditor()
         content.addWidget(self.editor)
         self.editor.changed.connect(self._editor_changed)
         self.editor.selectionChanged.connect(self._field_selected)
@@ -217,6 +220,44 @@ class DesktopWindow(QMainWindow):
         root.addWidget(content, 1)
         self.setCentralWidget(container)
         self._menus()
+
+    def _settings(self) -> QSettings:
+        if self.settings_path.is_symlink():
+            raise InvoiceError("Die Einstellungsdatei darf nicht umgeleitet sein.")
+        return QSettings(str(self.settings_path), QSettings.Format.IniFormat)
+
+    def _restore_ui_settings(self) -> None:
+        try:
+            settings = self._settings()
+            settings.sync()
+            invalid = settings.status() != QSettings.Status.NoError
+            for name, restore in (
+                ("window/geometry", self.restoreGeometry),
+                ("window/splitter", self.splitter.restoreState),
+                ("editor/columns", self.editor.fields.horizontalHeader().restoreState),
+            ):
+                value = settings.value(name)
+                if value is not None and (
+                    not isinstance(value, QByteArray) or not restore(value)
+                ):
+                    invalid = True
+            if invalid:
+                raise InvoiceError("Gespeicherte Einstellungen sind nicht lesbar.")
+        except (InvoiceError, OSError):
+            logger.warning("ui_settings_error stage=restore")
+            QMessageBox.warning(
+                self, "Oberflächeneinstellungen",
+                "Gespeicherte Oberflächeneinstellungen konnten nicht vollständig geladen werden.",
+            )
+
+    def _save_ui_settings(self) -> None:
+        settings = self._settings()
+        settings.setValue("window/geometry", self.saveGeometry())
+        settings.setValue("window/splitter", self.splitter.saveState())
+        settings.setValue("editor/columns", self.editor.fields.horizontalHeader().saveState())
+        settings.sync()
+        if settings.status() != QSettings.Status.NoError:
+            raise InvoiceError("Oberflächeneinstellungen konnten nicht gespeichert werden.")
 
     def _menus(self) -> None:
         file_menu = self.menuBar().addMenu("Datei")
@@ -290,18 +331,19 @@ class DesktopWindow(QMainWindow):
         self.save_button.setEnabled(not busy and doc is not None and doc.review is not None)
         self.listing.setEnabled(not busy)
         self.editor.setEnabled(not busy)
+        self.editor.action_bar.setEnabled(not busy)
         self.menuBar().setEnabled(not busy)
         self.cancel_button.setVisible(busy)
 
     def _cancel(self) -> None:
         self.cancel.set()
         self.copilot.cancel()
-        self.statusBar().showMessage("Breche an nächster sicherer Stelle ab…")
+        self.global_status.setText("Breche an nächster sicherer Stelle ab…")
 
     def _finished(self) -> None:
         self.worker = None
         self._set_busy(False)
-        self.statusBar().showMessage("Abgebrochen." if self.cancel.is_set() else "Bereit.")
+        self.global_status.setText("Abgebrochen." if self.cancel.is_set() else "Bereit.")
         self._refresh_documents()
         self._select_document(self.listing.currentRow(), force=True)
 
@@ -313,6 +355,14 @@ class DesktopWindow(QMainWindow):
         if not self.editor.discard_pending_edit():
             event.ignore()
             return
+        try:
+            self._save_ui_settings()
+        except (InvoiceError, OSError):
+            logger.warning("ui_settings_error stage=save")
+            QMessageBox.warning(
+                self, "Oberflächeneinstellungen",
+                "Oberflächeneinstellungen konnten nicht gespeichert werden.",
+            )
         super().closeEvent(event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -348,7 +398,7 @@ class DesktopWindow(QMainWindow):
         self.copilot.documents = documents
         self._refresh_documents(0)
         self._select_document(0)
-        self.statusBar().showMessage("PDFs werden eingelesen…")
+        self.global_status.setText("PDFs werden eingelesen…")
         self._run(lambda: inspect_batch(
             documents, learned, self.cancel,
             lambda index, _doc: self.jobs.put(lambda i=index: self._update_document(i)),
@@ -367,7 +417,7 @@ class DesktopWindow(QMainWindow):
 
     def _update_document(self, index: int) -> None:
         self._refresh_documents()
-        self.statusBar().showMessage(f"Datei {index + 1} von {len(self.documents)} wird verarbeitet.")
+        self.global_status.setText(f"Datei {index + 1} von {len(self.documents)} wird verarbeitet.")
         if self.listing.currentRow() == index:
             self._select_document(index, force=True)
 
@@ -581,7 +631,7 @@ class DesktopWindow(QMainWindow):
         self, ready: list[tuple[int, Document]], destination: Path,
         tools: PdfTools | None, xml_only: bool,
     ) -> None:
-        self.statusBar().showMessage("Belege werden geprüft und gespeichert…")
+        self.global_status.setText("Belege werden geprüft und gespeichert…")
 
         def task() -> None:
             summary = export_documents(

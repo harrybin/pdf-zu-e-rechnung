@@ -21,6 +21,9 @@ def smoke_test() -> None:
     for _, relative, expected in manifest()["assets"].values():
         if sha256((runtime() / relative).read_bytes()).hexdigest() != expected:
             raise RuntimeError("Bundled validation resource hash mismatch")
+    verapdf = manifest()["tools"]["veraPDF"]
+    if sha256((runtime() / verapdf["local_path"]).read_bytes()).hexdigest() != verapdf["sha256"]:
+        raise RuntimeError("Bundled veraPDF resource hash mismatch")
     with files("e_rechnung").joinpath("app-icon.png").open("rb") as stream:
         with Image.open(stream) as image:
             image.verify()

@@ -9,10 +9,11 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QMimeData, QPointF, QTimer, Qt, QUrl
+from PySide6.QtCore import QMimeData, QPointF, QSettings, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDropEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMessageBox, QScrollArea,
+    QStatusBar,
 )
 
 from e_rechnung.batch import Document, State, inspect_batch
@@ -62,6 +63,49 @@ def test_selecting_read_document_shows_preview(window, sample):
     assert window.editor.document is doc
     assert window.preview.source == doc.source
     assert window.preview.image is not None
+
+
+@pytest.mark.parametrize("width", [750, 1440])
+def test_main_actions_and_value_editor_remain_visible_above_fields(window, app, width):
+    window.show()
+    window.resize(width, 700)
+    app.processEvents()
+    bar = window.editor.action_bar
+    buttons = [*window.editor.common_buttons, window.editor.confirm_all_button, window.save_button]
+    assert all(button.isVisible() and bar.rect().contains(button.geometry()) for button in buttons)
+    assert all(not first.geometry().intersects(second.geometry())
+               for index, first in enumerate(buttons) for second in buttons[index + 1:])
+    assert bar.mapTo(window, bar.rect().bottomLeft()).y() < window.splitter.mapTo(
+        window, window.splitter.rect().topLeft()
+    ).y()
+    assert window.editor.value.geometry().bottom() < window.editor.fields.geometry().top()
+    assert window.editor.confirm_all_button.objectName() == "primaryAction"
+    assert window.save_button.objectName() == "primaryAction"
+    assert not window.findChildren(QStatusBar)
+
+
+def test_actions_disable_during_work_but_cancel_remains_available(window, app):
+    window.show()
+    window.resize(750, 700)
+    app.processEvents()
+    before = [button.isEnabled() for button in window.editor.common_buttons]
+    window._set_busy(True)
+    assert all(not button.isEnabled() for button in window.editor.common_buttons)
+    assert not window.editor.confirm_all_button.isEnabled()
+    assert not window.save_button.isEnabled()
+    assert window.cancel_button.isVisible() and window.cancel_button.isEnabled()
+    app.processEvents()
+    assert window.cancel_button.parentWidget().rect().contains(window.cancel_button.geometry())
+    assert all(window.editor.action_bar.rect().contains(button.geometry())
+               for button in (*window.editor.common_buttons, window.editor.confirm_all_button,
+                              window.save_button))
+    window.editor.pick_button.setEnabled(True)
+    assert not window.editor.pick_button.isEnabled()
+    window.editor.pick_button.setEnabled(before[1])
+    window._set_busy(False)
+    assert [button.isEnabled() for button in window.editor.common_buttons] == before
+    assert window.editor.confirm_all_button.isEnabled()
+    assert window.cancel_button.isHidden()
 
 
 def test_preview_toolbar_text_contrast_for_enabled_and_disabled_controls(window, app):
@@ -122,6 +166,63 @@ def test_batch_approval_stays_unselected_and_readable_with_dark_palette(
     finally:
         app.setStyleSheet(previous_style)
         app.setPalette(previous_palette)
+
+
+def test_window_splitter_and_field_columns_persist_in_user_profile(app, tmp_path):
+    first = DesktopWindow(tmp_path, tmp_path)
+    first.show()
+    app.processEvents()
+    first.resize(750, 650)
+    first.splitter.setSizes([260, 440, 600])
+    first.editor.fields.setColumnWidth(0, 240)
+    first.editor.fields.setColumnWidth(1, 150)
+    first.editor.fields.sortByColumn(0, Qt.SortOrder.DescendingOrder)
+    app.processEvents()
+    sizes = first.splitter.sizes()
+    geometry = first.saveGeometry()
+    assert first.close()
+    assert (tmp_path / "ui-settings.ini").is_file()
+    settings = QSettings(str(tmp_path / "ui-settings.ini"), QSettings.Format.IniFormat)
+    assert settings.value("window/geometry") == geometry
+
+    second = DesktopWindow(tmp_path, tmp_path)
+    try:
+        second.show()
+        app.processEvents()
+        restored = second.splitter.sizes()
+        assert all(abs(left / sum(restored) - right / sum(sizes)) < 0.05
+                   for left, right in zip(restored, sizes))
+        assert second.editor.fields.columnWidth(0) == 240
+        assert second.editor.fields.columnWidth(1) == 150
+        header = second.editor.fields.horizontalHeader()
+        assert header.sortIndicatorSection() == 0
+        assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    finally:
+        second.close()
+
+
+def test_cancelled_close_does_not_save_ui_settings(window, tmp_path, monkeypatch):
+    window.editor._editing = True
+    monkeypatch.setattr(window.editor, "_confirm", lambda *_args: False)
+    assert not window.close()
+    assert not (tmp_path / "ui-settings.ini").exists()
+    window.editor._editing = False
+
+
+def test_invalid_saved_ui_state_warns_and_keeps_window_usable(app, tmp_path, monkeypatch):
+    settings = QSettings(str(tmp_path / "ui-settings.ini"), QSettings.Format.IniFormat)
+    settings.setValue("window/splitter", "invalid")
+    settings.sync()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
+    widget = DesktopWindow(tmp_path, tmp_path)
+    try:
+        widget.show()
+        app.processEvents()
+        assert warnings and warnings[0][0] == "Oberflächeneinstellungen"
+        assert widget.editor.fields.isVisible()
+    finally:
+        widget.close()
 
 
 @pytest.mark.parametrize("kind", ["open", "multiple", "save", "directory", "cancel"])

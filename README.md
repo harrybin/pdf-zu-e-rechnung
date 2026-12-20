@@ -10,7 +10,7 @@ Der Workflow **Build installers** startet ausschließlich manuell auf `main`. Er
 
 Der Windows-Installer installiert ohne Administratorrechte im Benutzerprofil und legt einen Startmenüeintrag sowie eine Deinstallation an. Auf macOS wird die App aus dem DMG nach „Programme“ gezogen. Die erzeugten Pakete sind nicht mit einem Herausgeberzertifikat signiert oder von Apple notarisiert; Windows SmartScreen bzw. macOS Gatekeeper können sie deshalb blockieren. macOS ist noch nicht fachlich abgenommen. Vor einer Weiterverteilung sind die Lizenzhinweise und Lizenzvereinbarkeit gemäß [THIRD-PARTY.md](THIRD-PARTY.md) zu prüfen.
 
-Die Installer enthalten Python, die App und die hashgeprüften XML-Prüfressourcen, aber **kein Java, veraPDF, Ghostscript oder ICC-Profil**. Für Hybrid-PDF müssen diese weiterhin getrennt bereitgestellt werden wie unten beschrieben. Bei einer installierten App die einzelnen Werkzeugpfade über `ERECHNUNG_VERAPDF_JAR`, `ERECHNUNG_GHOSTSCRIPT` und `ERECHNUNG_ICC` konfigurieren; `ERECHNUNG_JAVA` ist optional. `ERECHNUNG_RESOURCES` überschreibt dagegen den gesamten eingebauten XML-Ressourcenordner. macOS-Finder-Apps übernehmen Shell-Umgebungsvariablen normalerweise nicht: Für diese Konfiguration die App aus einer passend eingerichteten Terminalumgebung starten. Auch mit Installer bleiben sämtliche Exportprüfungen verpflichtend.
+Die Installer enthalten Python, die App, die hashgeprüften XML-Prüfressourcen und die gepinnte veraPDF-CLI. **Java, Ghostscript und ICC-Profil** müssen für Hybrid-PDF weiterhin getrennt bereitgestellt werden. Bei Bedarf lassen sich die Werkzeugpfade über `ERECHNUNG_VERAPDF_JAR`, `ERECHNUNG_GHOSTSCRIPT` und `ERECHNUNG_ICC` konfigurieren; `ERECHNUNG_JAVA` ist optional. `ERECHNUNG_RESOURCES` überschreibt den gesamten eingebauten Ressourcenordner, einschließlich veraPDF. macOS-Finder-Apps übernehmen Shell-Umgebungsvariablen normalerweise nicht: Für diese Konfiguration die App aus einer passend eingerichteten Terminalumgebung starten. Auch mit Installer bleiben sämtliche Exportprüfungen verpflichtend.
 
 Zum lokalen Bauen Python 3.13, `uv` und die öffentlichen Prüfressourcen wie unten installieren. Danach im jeweiligen Zielbetriebssystem:
 
@@ -19,7 +19,7 @@ uv sync --locked --group build
 uv run --offline --locked --group build python scripts\package_app.py
 ```
 
-Auf macOS denselben Befehl mit `scripts/package_app.py` verwenden. Das Windows-Bundle liegt anschließend unter `dist\PDF-zu-E-Rechnung`; mit NSIS 3 kann `scripts\windows-installer.nsi` zum Setup kompiliert werden. Der Workflow erstellt auf macOS zusätzlich ein DMG. Es werden ausschließlich die im Ressourcenmanifest gelisteten, vor dem Build SHA-256-geprüften XML-Dateien übernommen, keine Dateien aus dem Arbeits- oder Belegordner.
+Auf macOS denselben Befehl mit `scripts/package_app.py` verwenden. Das Windows-Bundle liegt anschließend unter `dist\PDF-zu-E-Rechnung`; mit NSIS 3 kann `scripts\windows-installer.nsi` zum Setup kompiliert werden. Der Workflow erstellt auf macOS zusätzlich ein DMG. Es werden ausschließlich die im Ressourcenmanifest gelisteten, vor dem Build SHA-256-geprüften XML-Dateien und die gepinnte veraPDF-CLI übernommen, keine Dateien aus dem Arbeits- oder Belegordner.
 
 ## Windows: einrichten und starten
 
@@ -39,13 +39,13 @@ Das Programmsymbol wird im Fenster und unter Windows in der Taskleiste angezeigt
 
 In VS Code **Terminal > Run Task > Start PDF zu E-Rechnung** wählen.
 
-Für **Hybrid-PDF** zusätzlich Java, die [veraPDF-CLI 1.30.4](https://software.verapdf.org/releases/1.30/) und für gewöhnliche PDFs einen getrennt installierten [Ghostscript 10.08.1](https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/tag/gs10081) samt lokalem sRGB-ICC-Profil bereitstellen. Die Werkzeuge werden nicht mitgeliefert; `.runtime` ist ein lokaler Entwicklungsordner und wird nicht veröffentlicht. Bei eigener Installation die absoluten lokalen Pfade über `ERECHNUNG_VERAPDF_JAR`, `ERECHNUNG_GHOSTSCRIPT` und `ERECHNUNG_ICC` setzen; `ERECHNUNG_JAVA` ist optional, wenn Java im `PATH` steht. Die veraPDF-JAR sowie die Ghostscript-Dateien und das ICC-Profil müssen dem SHA-256 im [Ressourcenmanifest](src/e_rechnung/resources.json) entsprechen; per Variable gesetzte eigene Werkzeuge verantwortet der Anwender. `.runtime` wird im Startordner oder im Projektordner gesucht, alternativ `ERECHNUNG_RESOURCES` setzen. Bei fehlendem oder fehlerhaftem Werkzeug wird kein Hybrid-PDF ausgegeben.
+Für **Hybrid-PDF** zusätzlich Java und für gewöhnliche PDFs einen getrennt installierten [Ghostscript 10.08.1](https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/tag/gs10081) samt lokalem sRGB-ICC-Profil bereitstellen. Das Setup-Skript lädt die gepinnte [veraPDF-CLI 1.30.4](https://software.verapdf.org/releases/1.30/) in `.runtime` und prüft Archiv und JAR vor der Verwendung; der Anbieter-Installer wird nicht ausgeführt. Bei eigener Installation die absoluten lokalen Pfade über `ERECHNUNG_VERAPDF_JAR`, `ERECHNUNG_GHOSTSCRIPT` und `ERECHNUNG_ICC` setzen; `ERECHNUNG_JAVA` ist optional, wenn Java im `PATH` steht. Die veraPDF-JAR sowie die Ghostscript-Dateien und das ICC-Profil müssen dem SHA-256 im [Ressourcenmanifest](src/e_rechnung/resources.json) entsprechen; per Variable gesetzte eigene Werkzeuge verantwortet der Anwender. `.runtime` wird im Startordner oder im Projektordner gesucht, alternativ `ERECHNUNG_RESOURCES` setzen. Bei fehlendem oder fehlerhaftem Werkzeug wird kein Hybrid-PDF ausgegeben.
 
 Die XMP-Metadaten deklarieren den RDF-Namespace auch direkt am RDF-Element, damit ältere Prüfprogramme das PDF/A-3-Profil erkennen. Bereits erzeugte Dateien werden nicht geändert; für die kompatible Fassung den Beleg erneut in einen anderen Ausgabeordner exportieren.
 
 ### macOS (Apple Silicon, noch nicht abgenommen)
 
-Python 3.13, `uv` und für Hybrid zusätzlich lokales Java, veraPDF und einen separat installierten nativen Ghostscript-Pfad samt ICC verwenden. Aus dem Projektordner:
+Python 3.13, `uv` und für Hybrid zusätzlich lokales Java und einen separat installierten nativen Ghostscript-Pfad samt ICC verwenden. Aus dem Projektordner:
 
 ```bash
 uv sync --locked --python 3.13
@@ -66,6 +66,9 @@ den lokalen Ausgabeordner wählen. Fehlende, mehrdeutige oder fachlich unzuläss
 vorher in der Feldliste korrigiert werden. Standardannahmen und nicht im PDF belegte
 Positionsnummern sind in der Vorschau gekennzeichnet. Bei Bedarf bleibt die optionale
 KI-Zuordnung eine gesonderte Aktion mit Zustimmung zur Datenübertragung.
+
+Fenstergröße, Aufteilung und Tabellenspalten einschließlich der gewählten Sortierung werden
+beim Schließen lokal im Benutzerprofil gespeichert; Rechnungsdaten gehören nicht dazu.
 
 Die häufigen Feldaktionen stehen direkt unter der Feldliste. **Weitere Aktionen** enthält
 unter anderem „Eindeutige Vorschläge prüfen“, „Position entfernen“ und die Regelaktionen.

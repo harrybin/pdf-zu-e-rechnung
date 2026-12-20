@@ -115,6 +115,17 @@ class _PageView(QGraphicsView):
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
 
+    def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
+        super().drawBackground(painter, rect)
+        painter.save()
+        painter.setPen(QColor("#a1b1c2"))
+        font = painter.font()
+        font.setPointSize(24)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "PDF zu E-Rechnung")
+        painter.restore()
+
     def _field_drag(self, event) -> str | None:
         if self.owner.image is None or not event.possibleActions() & Qt.DropAction.CopyAction:
             return None

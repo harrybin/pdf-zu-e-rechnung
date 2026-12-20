@@ -5,17 +5,18 @@ from copy import deepcopy
 from pathlib import Path
 
 from iso4217 import Currency
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFileDialog,
-    QHBoxLayout,
     QLabel,
+    QLayout,
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -165,6 +166,67 @@ class _FieldTable(QTableWidget):
         super().keyPressEvent(event)
 
 
+class _StatusItem(QTableWidgetItem):
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        return self.data(Qt.ItemDataRole.UserRole) < other.data(Qt.ItemDataRole.UserRole)
+
+
+class _ActionLayout(QLayout):
+    """Keep actions accessible as the available width changes."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.items = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(6)
+
+    def addItem(self, item):
+        self.items.append(item)
+
+    def count(self):
+        return len(self.items)
+
+    def itemAt(self, index):
+        return self.items[index] if 0 <= index < len(self.items) else None
+
+    def takeAt(self, index):
+        return self.items.pop(index) if 0 <= index < len(self.items) else None
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._arrange(QRect(0, 0, width, 0), False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._arrange(rect, True)
+
+    def sizeHint(self):
+        return QSize(sum(item.sizeHint().width() for item in self.items), self.heightForWidth(1200))
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self.items:
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
+        return size
+
+    def _arrange(self, rect, apply):
+        x, y, height = rect.x(), rect.y(), 0
+        for item in self.items:
+            if item.isEmpty():
+                continue
+            size = item.sizeHint()
+            if height and x + size.width() > rect.x() + rect.width():
+                x, y, height = rect.x(), y + height + self.spacing(), 0
+            if apply:
+                item.setGeometry(QRect(x, y, size.width(), size.height()))
+            x += size.width() + self.spacing()
+            height = max(height, size.height())
+        return y + height - rect.y()
+
+
 class InvoiceEditor(QWidget):
     """Review one document; the host owns document selection and the PDF viewer."""
 
@@ -183,12 +245,11 @@ class InvoiceEditor(QWidget):
         layout = QVBoxLayout(self)
         title = QLabel("Rechnungsfelder prüfen und bearbeiten")
         title.setObjectName("sectionTitle")
-        layout.addWidget(title)
-        guidance = QLabel(
+        title.setWordWrap(True)
+        title.setToolTip(
             "Werte bestätigen oder ändern, Positionen verwalten und Felder im PDF zuordnen."
         )
-        guidance.setWordWrap(True)
-        layout.addWidget(guidance)
+        layout.addWidget(title)
         self.summary = QLabel()
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
         self.summary.setWordWrap(True)
@@ -204,10 +265,10 @@ class InvoiceEditor(QWidget):
         self.fields.setAccessibleName("Rechnungsfelder")
         self.fields.horizontalHeader().setStretchLastSection(True)
         self.fields.setSortingEnabled(True)
+        self.fields.sortByColumn(1, Qt.SortOrder.AscendingOrder)
         self.fields.itemSelectionChanged.connect(self._selection_changed)
         self.fields.editRequested.connect(self._type_into_field)
         self.fields.confirmRequested.connect(lambda: self._action(self.confirm_field))
-        layout.addWidget(self.fields)
         self.details = QLabel("Feld auswählen.")
         self.details.setTextFormat(Qt.TextFormat.PlainText)
         self.details.setWordWrap(True)
@@ -219,21 +280,27 @@ class InvoiceEditor(QWidget):
         self.value.activated.connect(self._mark_editing)
         self.value.lineEdit().returnPressed.connect(lambda: self._action(self.confirm_field))
         layout.addWidget(self.value)
-        row = QHBoxLayout()
+        layout.addWidget(self.fields, 1)
+        self.action_bar = QWidget()
+        self.action_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.action_layout = _ActionLayout(self.action_bar)
+        layout.insertWidget(0, self.action_bar)
         button = QPushButton("Bestätigen")
         button.clicked.connect(lambda: self._action(self.confirm_field))
-        row.addWidget(button)
+        self.action_layout.addWidget(button)
+        confirm_all = self.confirm_all_button = QPushButton("Alle eindeutigen Vorschläge bestätigen…")
+        confirm_all.setObjectName("primaryAction")
+        confirm_all.clicked.connect(lambda: self._action(self.confirm_unique))
         self.pick_button = QPushButton("Feld im PDF zuordnen")
         self.pick_button.clicked.connect(lambda: self._action(self._request_pick))
-        row.addWidget(self.pick_button)
+        self.action_layout.addWidget(self.pick_button)
         self.add_line_button = QPushButton("Position hinzufügen")
         self.add_line_button.clicked.connect(lambda: self._action(self.add_line))
-        row.addWidget(self.add_line_button)
+        self.action_layout.addWidget(self.add_line_button)
         self.more_button = QPushButton("Weitere Aktionen")
         menu = QMenu(self.more_button)
         for label, action in (
             ("Weglassen / löschen", self.clear_field),
-            ("Eindeutige Vorschläge prüfen", self.confirm_unique),
             ("Position entfernen", self.remove_line),
             ("Mapping laden", self.load_mapping),
             ("Ausgewählte Regeln merken", self.remember_field),
@@ -242,8 +309,9 @@ class InvoiceEditor(QWidget):
             item = menu.addAction(label)
             item.triggered.connect(lambda _checked=False, fn=action: self._action(fn))
         self.more_button.setMenu(menu)
-        row.addWidget(self.more_button)
-        layout.addLayout(row)
+        self.action_layout.addWidget(self.more_button)
+        self.common_buttons = (button, self.pick_button, self.add_line_button, self.more_button)
+        self.action_layout.addWidget(confirm_all)
         self.refresh()
 
     def _action(self, action):
@@ -355,6 +423,13 @@ class InvoiceEditor(QWidget):
                                   Status.AMBIGUOUS: "mehrdeutig",
                                   Status.SUGGESTED: "Vorschlag",
                                   Status.CONFIRMED: "Vorschlag"}[field.state]
+                    priority = {
+                        "fehlt": 0, "prüfen": 1, "mehrdeutig": 2, "Vorschlag": 3,
+                        "optional": 4, "bestätigt": 5, "automatisch (gelernt)": 5,
+                        "ausgelassen": 6, "ausgelassen (Regel)": 6,
+                    }[status]
+                    if value is None and spec.required and field.state == Status.MISSING:
+                        priority = 0
                     name = f"{key} {spec.label}" if index < 0 else f"Pos. {index + 1}: {key} {spec.label}"
                     location = ORIGINS[origin.kind] if origin else ""
                     if origin and origin.page:
@@ -364,7 +439,13 @@ class InvoiceEditor(QWidget):
                     for column, text in enumerate((name, status, value.text if value else
                                                    candidate.text if candidate else "", location,
                                                    "zugeordnet" if mapped else "nicht zugeordnet")):
-                        item = QTableWidgetItem(text)
+                        item = _StatusItem(text) if column == 1 else QTableWidgetItem(text)
+                        if column == 1:
+                            item.setData(Qt.ItemDataRole.UserRole, priority)
+                        if (value is not None and value.status == Status.CONFIRMED
+                                and (index, key) not in doc.invalid_fields):
+                            item.setBackground(QColor("#e4f5ef"))
+                            item.setForeground(QColor("#17644f"))
                         if column == 1 and status in {"fehlt", "prüfen", "mehrdeutig"}:
                             item.setForeground(QColor("#a52c32"))
                         if column == 0:

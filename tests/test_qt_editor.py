@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from e_rechnung.batch import Document
 from e_rechnung.extract import Candidate, FieldReview, Review, geometry, proposals
@@ -82,6 +82,51 @@ def test_unique_confirmation_requires_consent_and_preserves_ignored(editor, monk
     editor.confirm_unique()
     assert doc.draft.header["BT-3"].source.kind == "default"
     assert "BT-1" not in doc.draft.header and "BT-81" not in doc.draft.header
+
+
+def test_bulk_confirmation_is_directly_accessible_and_keeps_ambiguous_values_open(editor, monkeypatch):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(Status.SUGGESTED, (candidate("SYN-001"),))
+    doc.review.header["BT-27"] = FieldReview(Status.AMBIGUOUS, (candidate("A"), candidate("B")))
+    editor.refresh()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    button = next(button for button in editor.findChildren(QPushButton)
+                  if button.text() == "Alle eindeutigen Vorschläge bestätigen…")
+    button.click()
+    assert doc.draft.header["BT-1"].status == Status.CONFIRMED
+    assert "BT-27" not in doc.draft.header
+
+
+def test_default_sort_prioritizes_missing_required_fields_and_preserves_manual_sort(editor):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(Status.SUGGESTED, (candidate("SYN-001"),))
+    doc.draft.header["BT-2"] = Value("2026-11-05", Origin("manual"), Status.CONFIRMED)
+    editor.refresh()
+    refs = [tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole))
+            for row in range(editor.fields.rowCount())]
+    assert refs.index((-1, "BT-27")) < refs.index((-1, "BT-1"))
+    assert refs.index((-1, "BT-27")) < refs.index((-1, "BT-10"))
+    assert refs.index((-1, "BT-1")) < refs.index((-1, "BT-2"))
+    editor.fields.sortByColumn(0, Qt.SortOrder.DescendingOrder)
+    editor.refresh()
+    assert editor.fields.horizontalHeader().sortIndicatorSection() == 0
+    assert editor.fields.horizontalHeader().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+
+
+def test_confirmed_rows_are_green_but_invalid_fields_remain_distinct(editor):
+    doc = editor.document
+    doc.draft.header["BT-1"] = Value("SYN-001", Origin("manual"), Status.CONFIRMED)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert editor.fields.item(row, 1).background().color().name() == "#e4f5ef"
+    assert editor.fields.item(row, 1).foreground().color().name() == "#17644f"
+    doc.invalid_fields = ((-1, "BT-1"),)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert editor.fields.item(row, 1).background().color().name() != "#e4f5ef"
+    assert editor.fields.item(row, 1).text() == "prüfen"
 
 
 def test_selected_ambiguous_proposal_does_not_partially_confirm(editor):
@@ -444,7 +489,7 @@ def test_action_menu_preserves_rare_actions_and_position_addition(editor):
     menu = editor.more_button.menu()
     assert {action.text() for action in menu.actions()} == {
         "Weglassen / löschen",
-        "Eindeutige Vorschl\u00e4ge pr\u00fcfen", "Position entfernen", "Mapping laden",
+        "Position entfernen", "Mapping laden",
         "Ausgew\u00e4hlte Regeln merken", "Alle Regeln merken",
     }
     editor.add_line_button.click()
