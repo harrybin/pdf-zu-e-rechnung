@@ -2,12 +2,45 @@
 
 import argparse
 import os
+import runpy
 import subprocess
 import sys
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from e_rechnung.cii import manifest
+
+collect_python_notices = runpy.run_path(
+    str(Path(__file__).with_name("create_python_notices.py"))
+)["collect_notices"]
+
+
+def collect_verapdf_notices(jar: Path, output: Path) -> None:
+    required = {"META-INF/LICENSE.txt", "META-INF/NOTICE.txt"}
+    found = set()
+    with ZipFile(jar) as source, ZipFile(output, "w", compression=ZIP_DEFLATED) as result:
+        for entry in source.infolist():
+            path = PurePosixPath(entry.filename)
+            name = path.name.lower()
+            parts = tuple(part.lower() for part in path.parts)
+            selected = (
+                len(parts) == 2 and parts[0] == "meta-inf"
+                and name.startswith(("license", "notice"))
+            ) or "notices" in parts or (
+                parts[:2] == ("meta-inf", "maven") and name in ("pom.xml", "pom.properties")
+            )
+            if entry.is_dir() or not selected:
+                continue
+            if path.is_absolute() or ".." in path.parts or "\\" in entry.filename:
+                raise ValueError("Unsafe veraPDF notice path")
+            if entry.filename in found:
+                raise ValueError("Duplicate veraPDF notice path")
+            found.add(entry.filename)
+            result.writestr(entry.filename, source.read(entry))
+        if not required.issubset(found):
+            raise ValueError("Required veraPDF notices are missing")
 
 
 def main() -> None:
@@ -52,8 +85,16 @@ def main() -> None:
         raise SystemExit("veraPDF CLI JAR hash mismatch")
     destination = Path(".runtime") / Path(tool["local_path"]).parent
     command.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
-    command.append(str(root / "scripts" / "desktop_entry.py"))
-    subprocess.run(command, cwd=root, check=True)
+    with TemporaryDirectory() as temporary:
+        temporary_path = Path(temporary)
+        notices = temporary_path / "verapdf-notices.zip"
+        package_notices = temporary_path / "python-package-notices.zip"
+        collect_verapdf_notices(source, notices)
+        collect_python_notices(root, package_notices)
+        command.extend(["--add-data", f"{notices}{os.pathsep}licenses"])
+        command.extend(["--add-data", f"{package_notices}{os.pathsep}licenses"])
+        command.append(str(root / "scripts" / "desktop_entry.py"))
+        subprocess.run(command, cwd=root, check=True)
 
 
 if __name__ == "__main__":

@@ -38,10 +38,74 @@ Versioned upstream source starting points are [Qt 6.10.1](https://download.qt.io
 [veraPDF library 1.30.4](https://github.com/veraPDF/veraPDF-library/tree/v1.30.4).
 These links are starting points, not proof that all corresponding sources for the shipped binaries
 and their dependencies have been identified or made available under the applicable terms.
+The [Qt Base 6.10.1 source archive](https://download.qt.io/archive/qt/6.10/6.10.1/submodules/qtbase-everywhere-src-6.10.1.tar.xz)
+used for replacement testing has SHA-256
+`5a6226f7e23db51fdc3223121eba53f3f5447cf0cc4d6cb82a3a2df7a65d265d`.
+The [Qt SVG](https://download.qt.io/archive/qt/6.10/6.10.1/submodules/qtsvg-everywhere-src-6.10.1.tar.xz)
+and [Qt Image Formats](https://download.qt.io/archive/qt/6.10/6.10.1/submodules/qtimageformats-everywhere-src-6.10.1.tar.xz)
+source archives have SHA-256
+`c02f355a58f3bbcf404a628bf488b6aeb2d84a94c269afdb86f6e529343ab01f` and
+`498eabdf2381db96f808942b3e3c765f6360fe6c0e9961f0a45ff7a4c68d7a72` respectively.
+The `licenses/qt*-6.10.1-attributions.zip` archives contain the upstream attribution
+records, their referenced license files and each module's `LICENSES/` directory. They
+can be regenerated offline with `scripts/create_qt_attributions.py` and the verified
+source archives. This material is deliberately overinclusive: it describes source trees,
+not the components proven to be present in either shipped PySide wheel, and does not
+establish a complete notice package. Source license directories include alternative
+commercial-license references; their inclusion does not grant a commercial license.
+The [PySide and Shiboken 6.10.1 source archive](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.10.1-src/pyside-setup-everywhere-src-6.10.1.tar.xz)
+has SHA-256 `fd54f40853d61dfd845dbb40d4f89fbd63df5ed341b3d9a2c77bb5c947a0a838`.
+Its source attributions and referenced license files are likewise included in
+`licenses/pyside-setup-6.10.1-attributions.zip`; the same limitations apply.
+
+For SaxonC-HE 13.1.1, Saxonica identifies SaxonJ 13.1 and GraalVM Community Edition
+25.0.1 as build inputs, and describes SaxonC-HE as open source under MPL-2.0. The
+[Saxon-HE 13.1 GitHub release](https://github.com/Saxonica/Saxon-HE/releases/tag/SaxonHE13-1)
+publishes `saxon13-1source.zip` (SHA-256
+`2c9ff507ec9ec8b7864d3e0cdb6d60eb5d48bd7aa772153b0594063b744bc00d`), containing 1,856
+Java sources. The same release publishes `saxon-resources-13.zip` (SHA-256
+`688db7101493f6ca0e211a42067219238bbe005e33e9b75d7f516ac6c442f30f`), whose `notices/`
+directory contains the Saxon MPL text and ICU-J, JLine2 and XML Resolver notices.
+
+The public PyPI 13.1.1 release contains platform wheels but no source distribution. The
+locked Windows and macOS ARM64 wheels (SHA-256 `577c6bba1d4633ac8bc4b960329f42c5e28ee38e9ed7216712c941e36586790c`
+and `1882728633e9c7961d8459d506baaa56d5b9ff2fdcdc42442b7a05d36c7b3698`) each contain
+the generated `saxonc/saxonc.cpp` and two Cython support headers, but no `.pyx` or `.pxd`
+files. The official Saxonica 13.1.1 Windows and macOS ARM64 packages additionally include
+the C/C++ API source, its build metadata, headers, and `notices/` files. Their hashes and
+the extracted paths are recorded in `licenses/saxonche-13.1.1-source.zip`; its generator
+validates the package and wheel hashes before creating the reproducible archive.
+
+The same archive includes the GraalVM Community Edition 25.0.1 `LICENSE` from the exact
+[upstream source tag](https://github.com/oracle/graal/tree/vm-25.0.1), also provided as
+`licenses/graalvm-ce-25.0.1-LICENSE.txt`. However, Saxonica's package README explicitly
+distinguishes the C/C++ API sources from its GraalVM Native Image core, which is shipped as
+compiled libraries. Saxonica's [13.1.1 release notes](https://blog.saxonica.com/announcements/2026/10/saxon-12.10.1-13.1.1.html)
+state those libraries were rebuilt with updates removing affected eMudhra root
+certificates. The available 13.1 Java source does not establish corresponding source for
+that patch-level native-image change. The exact GraalVM components and all notices
+contained in the native core also remain unmapped; this archive is evidence for the
+published sources and license, not a complete corresponding-source/build package for the
+native core. Saxonica's [13/README](https://github.com/Saxonica/Saxon-HE/blob/main/13/README.md)
+points to a raw-source mirror for the latest patches at
+`https://saxonica.plan.io/projects/saxonmirrorhe/repository`; an unauthenticated request
+during this review redirected to a login page, so it was not treated as an accessible
+source artifact.
 
 CI records a hash inventory and extracts available license evidence from each built platform bundle
-as a temporary artifact. That evidence is for inspection; it is not a complete license notice package,
-does not identify every component inside a binary, and does not establish redistribution compliance.
+as a temporary artifact; its `INDEX.txt` maps extracted evidence to its original paths. That
+evidence is for inspection; it is not a complete license notice package, does not identify every
+component inside a binary, and does not establish redistribution compliance.
+
+For easier access, packaging also copies the license and notice files and Maven component
+metadata embedded in the verified veraPDF JAR to `licenses/verapdf-notices.zip`, preserving
+their paths within the JAR. `licenses/verapdf-1.30.4-sources.zip` contains the Maven source
+JARs for all 20 coordinates discovered in that CLI JAR's embedded `pom.properties`; its
+`SOURCE-INDEX.txt` records the exact coordinates and SHA-256 digest for every nested source
+archive. `scripts/create_verapdf_sources.py` verifies those digests before creating the
+bundle. The JAR notices and source archives are now provided together; this does not replace
+review of license compatibility or prove coverage of native components not represented by
+the embedded Maven metadata.
 
 The `licenses/` directory also contains the [Apache-2.0 license text](https://www.apache.org/licenses/LICENSE-2.0.txt)
 and unmodified license texts from the versioned upstream
@@ -55,9 +119,11 @@ veraPDF JAR's embedded notices and Maven metadata. The Windows PySide6 and Shibo
 contained only a commercial-license reference; the inspected macOS wheel metadata did not
 include their license files. The inspected builds also lacked wheel-supplied license files for
 SaxonC-HE, the Copilot SDK and iso4217. The source-versioned Copilot SDK license has since been
-added to `licenses/`; the remaining missing evidence and native dependencies still need review.
-Source availability, complete third-party notices and replacement with compatible modified
-libraries remain unverified.
+added to `licenses/`. An iso4217 attribution based on the 1.16.20260101 source distribution
+metadata has also been added; the source archive does not include a separate license file.
+SaxonC's versioned Java, C/C++ API and wrapper sources and notices, and the GraalVM license
+are now included. Exact patch-level native-image source completeness, all embedded native
+notices, and replacement with compatible modified Qt libraries remain unverified.
 
 The Windows CI bundle inspected for the 0.3.0 preparation contained Qt Core, Gui, Network, Svg and Widgets libraries,
 PySide6 and Shiboken bindings, Microsoft runtime libraries and `opengl32sw.dll`. Its Qt plugins
@@ -68,6 +134,62 @@ plugins. Both builds contained the pinned veraPDF JAR and Python distribution me
 inventories identify components to review; they do not establish complete notices or the licenses
 of embedded dependencies.
 
+## Inspected Python distributions
+
+The inspected Windows and macOS ARM64 0.3.0 CI bundles contained the same 39 distribution
+names and versions below. License labels come from their bundled metadata or license files;
+they are inventory evidence, not a determination that every notice or native dependency
+has been identified. See `uv.lock` and the platform inventory artifacts for exact files.
+
+| Distribution | Version | Metadata license |
+|---|---|---|
+| annotated-types | 0.8.0 | MIT |
+| anyio | 4.16.0 | MIT |
+| attrs | 26.1.0 | MIT |
+| certifi | 2026.11.20 | MPL-2.0 |
+| cffi | 2.1.1 | MIT-0 |
+| charset-normalizer | 3.5.3 | MIT |
+| cryptography | 51.0.1 | Apache-2.0 OR BSD-3-Clause |
+| factur-x | 7.10 | BSD-3-Clause |
+| h11 | 0.16.0 | MIT |
+| httpcore | 1.0.9 | BSD-3-Clause |
+| httpx | 0.29.0 | BSD-3-Clause |
+| idna | 3.22 | BSD-3-Clause |
+| iso4217 | 1.16.20260101 | Public Domain |
+| jsonschema | 4.26.0 | MIT |
+| jsonschema-specifications | 2025.9.1 | MIT |
+| lxml | 6.1.1 | BSD-3-Clause; native dependencies separate |
+| microsoft-copilot-sdk | 2.0.12 | MIT |
+| pdf-zu-e-rechnung | 0.3.0 | MIT |
+| pdfminer.six | 20260107 | MIT |
+| pdfplumber | 0.11.11 | MIT classifier |
+| pillow | 13.0.0 | MIT-CMU |
+| pycparser | 3.12 | BSD-3-Clause |
+| pydantic | 2.14.4 | MIT |
+| pydantic_core | 2.50.5 | MIT |
+| pypdf | 6.7.5 | BSD-3-Clause |
+| pypdfium2 | 5.15.2 | See bundled license files and PDFium dependency notices |
+| PySide6-Essentials | 6.10.1 | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only |
+| python-dateutil | 4.0.0 | BSD-3-Clause |
+| python-stdnum | 2.2 | LGPL; version not specified in wheel metadata |
+| referencing | 0.37.0 | MIT |
+| requests | 2.34.2 | Apache-2.0 |
+| rpds-py | 2026.9.1 | MIT |
+| saxonche | 13.1.1 | Not specified in wheel metadata; see Saxonica source above |
+| shiboken6 | 6.10.1 | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only |
+| tkinterdnd2 | 0.7.0 | MIT classifier; tkdnd notices separate |
+| typing_extensions | 4.16.0 | PSF-2.0 |
+| typing-inspection | 0.4.5 | MIT |
+| tzdata | 2026.6 | Apache-2.0 |
+| urllib3 | 2.8.0 | MIT |
+
+At package time, `scripts/create_python_notices.py` walks the locked runtime
+dependency graph and places each installed distribution's license files and
+metadata in `licenses/python-package-notices.zip`. The archive has an index of
+the exact files and hashes. Package-reported metadata labels are evidence, not
+a legal determination; bundled native components and any missing upstream
+notices still require separate review.
+
 An isolated Windows 0.3.0 test replaced the PySide6 wheel's Qt Widgets library with a different
 official Qt 6.10.1 SDK build. The packaged application's offscreen smoke test passed before and
 after the replacement. Replacing it with the older Qt 6.10.0 build timed out; compatibility of
@@ -75,6 +197,10 @@ that mixed-version combination was not established. These checks cover one unmod
 alternative library only, not a recipient-modified build or other Qt components.
 
 On the macOS ARM64 CI runner, the same smoke test passed after replacing Qt Widgets in
-an isolated copy of the app with a different official Qt 6.10.1 SDK build. This does
-not demonstrate replacement with a recipient-modified build, compatibility of other
-Qt components, or behavior on macOS Intel or a separately signed distribution.
+an isolated copy of the app with a different official Qt 6.10.1 SDK build. A subsequent
+[CI test](https://github.com/harrybin/pdf-zu-e-rechnung/actions/runs/50633089830) also
+built Qt Widgets from modified Qt 6.10.1 source, observed its test marker and verified the
+library was loaded from the app rather than the build directory. This does not establish
+replacement of other Qt components or behavior on macOS Intel or a separately signed
+distribution. An earlier source build loaded additional Qt libraries from its build
+directory and did not pass the smoke test.

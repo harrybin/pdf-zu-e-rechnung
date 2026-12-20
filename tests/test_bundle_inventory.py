@@ -28,6 +28,7 @@ def test_inventory_collects_file_hashes_and_embedded_notices(tmp_path):
     with ZipFile(jar, "w") as archive:
         archive.writestr("META-INF/LICENSE", b"synthetic notice")
         archive.writestr("META-INF/maven/example/pom.properties", b"artifactId=synthetic")
+        archive.writestr("net/example/LicenseException.class", b"not a notice")
     output = tmp_path / "inventory.zip"
     inventory(bundle, output)
     with ZipFile(output) as report:
@@ -44,6 +45,8 @@ def test_inventory_collects_file_hashes_and_embedded_notices(tmp_path):
         assert notices["cli-1.30.4.jar!/META-INF/maven/example/pom.properties"] == (
             b"artifactId=synthetic"
         )
+        assert "cli-1.30.4.jar!/net/example/LicenseException.class" not in notices
+        assert b"cli-1.30.4.jar!/META-INF/LICENSE" in report.read("INDEX.txt")
 
 
 def test_inventory_rejects_output_inside_bundle(tmp_path):
