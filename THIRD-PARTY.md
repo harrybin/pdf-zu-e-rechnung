@@ -72,4 +72,9 @@ An isolated Windows 0.3.0 test replaced the PySide6 wheel's Qt Widgets library w
 official Qt 6.10.1 SDK build. The packaged application's offscreen smoke test passed before and
 after the replacement. Replacing it with the older Qt 6.10.0 build timed out; compatibility of
 that mixed-version combination was not established. These checks cover one unmodified
-alternative library only, not a recipient-modified build, other Qt components or macOS.
+alternative library only, not a recipient-modified build or other Qt components.
+
+On the macOS ARM64 CI runner, the same smoke test passed after replacing Qt Widgets in
+an isolated copy of the app with a different official Qt 6.10.1 SDK build. This does
+not demonstrate replacement with a recipient-modified build, compatibility of other
+Qt components, or behavior on macOS Intel or a separately signed distribution.
