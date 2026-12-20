@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="420" viewBox="0 0 1440 420" role="img" aria-labelledby="title desc">
+  <title id="title">Von der PDF zur E-Rechnung / From PDF to e-invoice</title>
+  <desc id="desc">Four steps: add a PDF, apply matching rules, review the values, and save after validation.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#102744"/><stop offset="1" stop-color="#174f63"/></linearGradient>
+    <linearGradient id="accent" x1="0" x2="1"><stop stop-color="#6de0d1"/><stop offset="1" stop-color="#a7e8c1"/></linearGradient>
+  </defs>
+  <rect width="1440" height="420" rx="26" fill="url(#background)"/>
+  <circle cx="1375" cy="12" r="155" fill="#ffffff" opacity=".035"/>
+  <circle cx="45" cy="420" r="145" fill="#55dfca" opacity=".055"/>
+  <text x="54" y="58" fill="#9ee4d9" font-family="Arial,sans-serif" font-size="15" font-weight="700" letter-spacing="2">PDF ZU E-RECHNUNG</text>
+  <text x="54" y="100" fill="#ffffff" font-family="Arial,sans-serif" font-size="30" font-weight="700">Vom Beleg zur E-Rechnung</text>
+  <text x="54" y="127" fill="#c0d8e1" font-family="Arial,sans-serif" font-size="16">From invoice to e-invoice · Review stays in your hands</text>
+  <g font-family="Arial,sans-serif">
+    <g transform="translate(52 156)">
+      <rect width="308" height="198" rx="17" fill="#ffffff"/>
+      <circle cx="42" cy="41" r="22" fill="#e2f5f3"/>
+      <path d="M37 29h10l6 6v17H37z M47 29v7h6 M45 41v8 M41 45h8" fill="none" stroke="#087e79" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="79" y="36" fill="#087e79" font-size="12" font-weight="700" letter-spacing="1">01 · IMPORT</text>
+      <text x="24" y="94" fill="#142b42" font-size="20" font-weight="700">PDF hineinziehen</text>
+      <text x="24" y="119" fill="#496276" font-size="15">Drop in a PDF</text>
+      <text x="24" y="157" fill="#496276" font-size="13">Bis zu 50 Text-PDFs</text>
+      <text x="24" y="176" fill="#496276" font-size="13">Up to 50 text-based PDFs</text>
+    </g>
+    <g transform="translate(394 156)">
+      <rect width="308" height="198" rx="17" fill="#ffffff"/>
+      <circle cx="42" cy="41" r="22" fill="#e8f0fc"/>
+      <path d="M34 34h17M34 41h17M34 48h17 M39 31v6 M47 38v6 M40 45v6" stroke="#325f9a" stroke-width="2" stroke-linecap="round"/>
+      <text x="79" y="36" fill="#325f9a" font-size="12" font-weight="700" letter-spacing="1">02 · RULES</text>
+      <text x="24" y="94" fill="#142b42" font-size="20" font-weight="700">Regeln anwenden</text>
+      <text x="24" y="119" fill="#496276" font-size="15">Apply matching rules</text>
+      <text x="24" y="157" fill="#496276" font-size="13">Passende Regeln laufen lokal</text>
+      <text x="24" y="176" fill="#496276" font-size="13">Matching rules run locally</text>
+    </g>
+    <g transform="translate(736 156)">
+      <rect width="308" height="198" rx="17" fill="#ffffff"/>
+      <circle cx="42" cy="41" r="22" fill="#fff2df"/>
+      <circle cx="40" cy="39" r="8" fill="none" stroke="#a96315" stroke-width="2"/>
+      <path d="M46 45l7 7" fill="none" stroke="#a96315" stroke-width="2" stroke-linecap="round"/>
+      <text x="79" y="36" fill="#a96315" font-size="12" font-weight="700" letter-spacing="1">03 · REVIEW</text>
+      <text x="24" y="94" fill="#142b42" font-size="20" font-weight="700">Werte prüfen</text>
+      <text x="24" y="119" fill="#496276" font-size="15">Review the values</text>
+      <text x="24" y="157" fill="#496276" font-size="13">Vergleichen und bestätigen</text>
+      <text x="24" y="176" fill="#496276" font-size="13">Compare and confirm</text>
+    </g>
+    <g transform="translate(1078 156)">
+      <rect width="308" height="198" rx="17" fill="#ffffff"/>
+      <circle cx="42" cy="41" r="22" fill="#e4f7eb"/>
+      <path d="M32 41l7 7 13-14" fill="none" stroke="#168650" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="79" y="36" fill="#168650" font-size="12" font-weight="700" letter-spacing="1">04 · SAVE</text>
+      <text x="24" y="94" fill="#142b42" font-size="20" font-weight="700">Sicher speichern</text>
+      <text x="24" y="119" fill="#496276" font-size="15">Save after validation</text>
+      <text x="24" y="157" fill="#496276" font-size="13">Prüfung vor dem Export</text>
+      <text x="24" y="176" fill="#496276" font-size="13">Validation before export</text>
+    </g>
+  </g>
+  <g fill="none" stroke="url(#accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M369 255h17m-6-6 6 6-6 6"/>
+    <path d="M711 255h17m-6-6 6 6-6 6"/>
+    <path d="M1053 255h17m-6-6 6 6-6 6"/>
+  </g>
+  <text x="54" y="392" fill="#c0d8e1" font-family="Arial,sans-serif" font-size="13">Original bleibt unverändert  ·  Original remains unchanged</text>
+</svg>
