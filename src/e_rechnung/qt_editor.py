@@ -294,13 +294,11 @@ class InvoiceEditor(QWidget):
         self.pick_button = QPushButton("Feld im PDF zuordnen")
         self.pick_button.clicked.connect(lambda: self._action(self._request_pick))
         self.action_layout.addWidget(self.pick_button)
-        self.add_line_button = QPushButton("Position hinzufügen")
-        self.add_line_button.clicked.connect(lambda: self._action(self.add_line))
-        self.action_layout.addWidget(self.add_line_button)
         self.more_button = QPushButton("Weitere Aktionen")
         menu = QMenu(self.more_button)
         for label, action in (
             ("Weglassen / löschen", self.clear_field),
+            ("Position hinzufügen", self.add_line),
             ("Position entfernen", self.remove_line),
             ("Mapping laden", self.load_mapping),
             ("Ausgewählte Regeln merken", self.remember_field),
@@ -310,7 +308,7 @@ class InvoiceEditor(QWidget):
             item.triggered.connect(lambda _checked=False, fn=action: self._action(fn))
         self.more_button.setMenu(menu)
         self.action_layout.addWidget(self.more_button)
-        self.common_buttons = (button, self.pick_button, self.add_line_button, self.more_button)
+        self.common_buttons = (button, self.pick_button, self.more_button)
         self.action_layout.addWidget(confirm_all)
         self.refresh()
 

@@ -489,10 +489,25 @@ def test_action_menu_preserves_rare_actions_and_position_addition(editor):
     menu = editor.more_button.menu()
     assert {action.text() for action in menu.actions()} == {
         "Weglassen / löschen",
-        "Position entfernen", "Mapping laden",
+        "Position hinzufügen", "Position entfernen", "Mapping laden",
         "Ausgew\u00e4hlte Regeln merken", "Alle Regeln merken",
     }
-    editor.add_line_button.click()
+    assert all(button.text() != "Position hinzufügen" for button in editor.common_buttons)
+    next(action for action in menu.actions() if action.text() == "Position hinzufügen").trigger()
+    assert len(editor.document.draft.lines) == 2
+
+
+def test_add_line_menu_respects_unconfirmed_input(editor, monkeypatch):
+    editor.select_fields([(-1, "BT-1")])
+    QTest.keyClicks(editor.value.lineEdit(), "typed")
+    action = next(action for action in editor.more_button.menu().actions()
+                  if action.text() == "Position hinzufügen")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    action.trigger()
+    assert len(editor.document.draft.lines) == 1
+    assert editor.value.currentText() == "typed"
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    action.trigger()
     assert len(editor.document.draft.lines) == 2
 
 
