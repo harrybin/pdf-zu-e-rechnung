@@ -16,7 +16,7 @@ def is_notice(path: Path) -> bool:
         name.startswith(("license", "licence", "copying", "notice", "copyright"))
         or name == "third-party.md"
         or (name == "metadata" and path.parent.name.endswith(".dist-info"))
-        or ("licenses" in parts and any(part.endswith(".dist-info") for part in parts))
+        or "licenses" in parts
         or "notices" in parts
         or ("maven" in parts and name in ("pom.xml", "pom.properties"))
     )

@@ -21,6 +21,9 @@ def test_inventory_collects_file_hashes_and_embedded_notices(tmp_path):
     license_file = metadata.parent / "licenses" / "BUILD_LICENSES" / "dependency.txt"
     license_file.parent.mkdir(parents=True)
     license_file.write_bytes(b"synthetic dependency license")
+    bundled_license = bundle / "licenses" / "example.txt"
+    bundled_license.parent.mkdir()
+    bundled_license.write_bytes(b"synthetic bundled license")
     jar = bundle / "cli-1.30.4.jar"
     with ZipFile(jar, "w") as archive:
         archive.writestr("META-INF/LICENSE", b"synthetic notice")
@@ -36,6 +39,7 @@ def test_inventory_collects_file_hashes_and_embedded_notices(tmp_path):
         assert notices["component.dist-info/licenses/BUILD_LICENSES/dependency.txt"] == (
             b"synthetic dependency license"
         )
+        assert notices["licenses/example.txt"] == b"synthetic bundled license"
         assert notices["cli-1.30.4.jar!/META-INF/LICENSE"] == b"synthetic notice"
         assert notices["cli-1.30.4.jar!/META-INF/maven/example/pom.properties"] == (
             b"artifactId=synthetic"
