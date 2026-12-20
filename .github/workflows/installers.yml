@@ -109,3 +109,50 @@ jobs:
           name: macos-installer
           path: dist/*.dmg
           if-no-files-found: error
+
+  release:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-installer
+          path: artifacts/windows
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: macos-installer
+          path: artifacts/macos
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          tag="v${version}"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
+            echo "::error::Tag ${tag} already exists. Bump the project version before publishing another release."
+            exit 1
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then
+              echo "::error::Could not verify whether tag ${tag} already exists."
+              exit "$status"
+            fi
+          fi
+
+          shopt -s nullglob
+          assets=(artifacts/windows/PDF-zu-E-Rechnung-Setup.exe artifacts/macos/*.dmg)
+          if [ "${#assets[@]}" -ne 2 ]; then
+            echo "::error::Expected one Windows installer and one macOS DMG, found ${#assets[@]} assets."
+            exit 1
+          fi
+
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "PDF zu E-Rechnung ${tag}" \
+            --generate-notes \
+            "${assets[@]}"
