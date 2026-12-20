@@ -23,6 +23,7 @@ def check_license_texts(bundle: Path) -> None:
         Path("licenses") / "verapdf-notices.zip",
         Path("licenses") / "verapdf-1.30.4-sources.zip",
         Path("licenses") / "python-package-notices.zip",
+        Path("licenses") / "graalvm-ce-25.0.1-LICENSE.txt",
         Path("licenses") / "saxonche-13.1.1-source.zip",
         Path("licenses") / "qtbase-6.10.1-attributions.zip",
         Path("licenses") / "qtsvg-6.10.1-attributions.zip",
@@ -49,10 +50,13 @@ def check_license_texts(bundle: Path) -> None:
     with ZipFile(bundle / "licenses" / "saxonche-13.1.1-source.zip") as sources:
         required_sources = {
             "SOURCE-INDEX.txt",
+            "GraalVM/25.0.1/LICENSE",
             "Saxon-HE/source/saxon13-1source.zip",
             "Saxon-HE/notices/LICENSE.txt",
             "SaxonC-Python-Windows/saxonc/saxonc.cpp",
             "SaxonC-Python-macOS-ARM64/saxonc/saxonc.cpp",
+            "SaxonC-HE-13.1.1-Windows-x86_64/src/lib/SaxonProcessor.cpp",
+            "SaxonC-HE-13.1.1-macOS-ARM64/src/lib/SaxonProcessor.cpp",
         }
         if not required_sources.issubset(sources.namelist()):
             raise RuntimeError("Bundled SaxonC source evidence is incomplete")

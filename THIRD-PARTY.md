@@ -59,28 +59,38 @@ Its source attributions and referenced license files are likewise included in
 `licenses/pyside-setup-6.10.1-attributions.zip`; the same limitations apply.
 
 For SaxonC-HE 13.1.1, Saxonica identifies SaxonJ 13.1 and GraalVM Community Edition
-25.0.1 as build inputs, and describes SaxonC-HE as open source under MPL-2.0. Its
+25.0.1 as build inputs, and describes SaxonC-HE as open source under MPL-2.0. The
 [Saxon-HE 13.1 GitHub release](https://github.com/Saxonica/Saxon-HE/releases/tag/SaxonHE13-1)
 publishes `saxon13-1source.zip` (SHA-256
 `2c9ff507ec9ec8b7864d3e0cdb6d60eb5d48bd7aa772153b0594063b744bc00d`), containing 1,856
 Java sources. The same release publishes `saxon-resources-13.zip` (SHA-256
 `688db7101493f6ca0e211a42067219238bbe005e33e9b75d7f516ac6c442f30f`), whose `notices/`
 directory contains the Saxon MPL text and ICU-J, JLine2 and XML Resolver notices.
+
 The public PyPI 13.1.1 release contains platform wheels but no source distribution. The
 locked Windows and macOS ARM64 wheels (SHA-256 `577c6bba1d4633ac8bc4b960329f42c5e28ee38e9ed7216712c941e36586790c`
 and `1882728633e9c7961d8459d506baaa56d5b9ff2fdcdc42442b7a05d36c7b3698`) each contain
 the generated `saxonc/saxonc.cpp` and two Cython support headers, but no `.pyx` or `.pxd`
-files.
+files. The official Saxonica 13.1.1 Windows and macOS ARM64 packages additionally include
+the C/C++ API source, its build metadata, headers, and `notices/` files. Their hashes and
+the extracted paths are recorded in `licenses/saxonche-13.1.1-source.zip`; its generator
+validates the package and wheel hashes before creating the reproducible archive.
 
-`licenses/saxonche-13.1.1-source.zip` now bundles those versioned Saxon Java sources,
-the Saxon notices, and the generated wrapper source and headers extracted from both
-hash-verified wheels. `scripts/create_saxon_sources.py` recreates it from those pinned
-public inputs. This is tangible source and notice evidence, but not proof that the
-13.1.1 patch-level native library can be rebuilt from the 13.1 Java source, nor a complete
-corresponding-source/build package for every GraalVM native-image component in the wheels.
-The [GraalVM 25.0.1 source tag](https://github.com/oracle/graal/tree/vm-25.0.1) is
-available upstream; its exact contribution to the shipped native image and all applicable
-notices still require verification.
+The same archive includes the GraalVM Community Edition 25.0.1 `LICENSE` from the exact
+[upstream source tag](https://github.com/oracle/graal/tree/vm-25.0.1), also provided as
+`licenses/graalvm-ce-25.0.1-LICENSE.txt`. However, Saxonica's package README explicitly
+distinguishes the C/C++ API sources from its GraalVM Native Image core, which is shipped as
+compiled libraries. Saxonica's [13.1.1 release notes](https://blog.saxonica.com/announcements/2026/10/saxon-12.10.1-13.1.1.html)
+state those libraries were rebuilt with updates removing affected eMudhra root
+certificates. The available 13.1 Java source does not establish corresponding source for
+that patch-level native-image change. The exact GraalVM components and all notices
+contained in the native core also remain unmapped; this archive is evidence for the
+published sources and license, not a complete corresponding-source/build package for the
+native core. Saxonica's [13/README](https://github.com/Saxonica/Saxon-HE/blob/main/13/README.md)
+points to a raw-source mirror for the latest patches at
+`https://saxonica.plan.io/projects/saxonmirrorhe/repository`; an unauthenticated request
+during this review redirected to a login page, so it was not treated as an accessible
+source artifact.
 
 CI records a hash inventory and extracts available license evidence from each built platform bundle
 as a temporary artifact; its `INDEX.txt` maps extracted evidence to its original paths. That
@@ -111,9 +121,9 @@ include their license files. The inspected builds also lacked wheel-supplied lic
 SaxonC-HE, the Copilot SDK and iso4217. The source-versioned Copilot SDK license has since been
 added to `licenses/`. An iso4217 attribution based on the 1.16.20260101 source distribution
 metadata has also been added; the source archive does not include a separate license file.
-SaxonC's versioned Java sources and wrapper files are now included, but exact patch-level
-native-image source completeness, all embedded native notices, and replacement with
-compatible modified Qt libraries remain unverified.
+SaxonC's versioned Java, C/C++ API and wrapper sources and notices, and the GraalVM license
+are now included. Exact patch-level native-image source completeness, all embedded native
+notices, and replacement with compatible modified Qt libraries remain unverified.
 
 The Windows CI bundle inspected for the 0.3.0 preparation contained Qt Core, Gui, Network, Svg and Widgets libraries,
 PySide6 and Shiboken bindings, Microsoft runtime libraries and `opengl32sw.dll`. Its Qt plugins

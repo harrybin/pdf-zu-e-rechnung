@@ -20,6 +20,7 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
         Path("licenses") / "MPL-2.0.txt",
         Path("licenses") / "EUPL-1.2.txt", Path("licenses") / "copilot-sdk-MIT.txt",
         Path("licenses") / "iso4217.txt",
+        Path("licenses") / "graalvm-ce-25.0.1-LICENSE.txt",
     ):
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -47,8 +48,11 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
         "SOURCE-INDEX.txt": b"source index",
         "Saxon-HE/source/saxon13-1source.zip": b"source",
         "Saxon-HE/notices/LICENSE.txt": b"license",
+        "GraalVM/25.0.1/LICENSE": b"license",
         "SaxonC-Python-Windows/saxonc/saxonc.cpp": b"wrapper source",
         "SaxonC-Python-macOS-ARM64/saxonc/saxonc.cpp": b"wrapper source",
+        "SaxonC-HE-13.1.1-Windows-x86_64/src/lib/SaxonProcessor.cpp": b"C++ source",
+        "SaxonC-HE-13.1.1-macOS-ARM64/src/lib/SaxonProcessor.cpp": b"C++ source",
     }
     saxon_sources.write_bytes(_zip(saxon_entries))
     for component, attribution in (

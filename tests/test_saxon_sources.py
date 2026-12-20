@@ -30,12 +30,28 @@ def test_saxon_source_archive_contains_sources_and_notices(tmp_path):
                 "notices/JLINE2.txt": b"JLine",
                 "notices/XMLRESOLVER.txt": b"XML Resolver",
             })
-        else:
+        elif filename in {
+            "saxonche-13.1.1-win-amd64.whl",
+            "saxonche-13.1.1-macos-arm64.whl",
+        }:
             _write_zip(path, {
                 "saxonc/saxonc.cpp": b"generated wrapper",
                 "cpp/include/CythonExceptionHandler.h": b"synthetic header",
                 "cpp/include/CythonUserFunctionHandler.h": b"synthetic header",
             })
+        elif filename.endswith(".zip"):
+            prefix = module["PACKAGE_ROOTS"][filename]
+            _write_zip(path, {
+                f"{prefix}README.md": b"official package documentation",
+                f"{prefix}python/README.md": b"Python wrapper documentation",
+                f"{prefix}notices/LICENSE.txt": b"MPL",
+                f"{prefix}src/lib/SaxonProcessor.cpp": b"official C++ source",
+                f"{prefix}src/include/saxonc/SaxonProcessor.h": b"official header",
+                f"{prefix}SaxonCCoreHE/include/graal_isolate.h": b"interface header",
+                f"{prefix}SaxonCHE/lib/cmake/SaxonCHE/SaxonCHEConfig.cmake": b"build metadata",
+            })
+        else:
+            path.write_bytes(b"GraalVM Community Edition license")
         module["SOURCE_HASHES"][filename] = sha256(path.read_bytes()).hexdigest()
         sources[filename] = path
 
@@ -52,6 +68,13 @@ def test_saxon_source_archive_contains_sources_and_notices(tmp_path):
         assert archive.read("Saxon-HE/notices/LICENSE.txt") == b"MPL"
         assert archive.read("SaxonC-Python-Windows/saxonc/saxonc.cpp") == b"generated wrapper"
         assert archive.read("SaxonC-Python-macOS-ARM64/cpp/include/CythonExceptionHandler.h")
+        assert archive.read(
+            "SaxonC-HE-13.1.1-Windows-x86_64/src/lib/SaxonProcessor.cpp"
+        ) == b"official C++ source"
+        assert archive.read(
+            "SaxonC-HE-13.1.1-macOS-ARM64/notices/LICENSE.txt"
+        ) == b"MPL"
+        assert archive.read("GraalVM/25.0.1/LICENSE") == b"GraalVM Community Edition license"
 
 
 def test_saxon_source_archive_rejects_unverified_input(tmp_path):
