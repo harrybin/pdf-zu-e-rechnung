@@ -46,6 +46,40 @@ jobs:
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'
         run: dist/PDF-zu-E-Rechnung.app/Contents/MacOS/PDF-zu-E-Rechnung --packaging-smoke-test
+      - name: Collect bundle licensing evidence (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: uv run --offline --locked python scripts/inventory_bundle.py dist/PDF-zu-E-Rechnung "$env:RUNNER_TEMP/license-inventory.zip"
+      - name: Collect bundle licensing evidence (macOS)
+        if: runner.os == 'macOS'
+        run: uv run --offline --locked python scripts/inventory_bundle.py dist/PDF-zu-E-Rechnung.app "$RUNNER_TEMP/license-inventory.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: license-inventory-${{ matrix.os }}
+          path: ${{ runner.temp }}/license-inventory.zip
+          retention-days: 7
+          if-no-files-found: error
+      - name: Test an alternative Qt Widgets build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          archive="$RUNNER_TEMP/qtbase.7z"
+          curl --fail --location --retry 2 \
+            'https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/qt6_6101/qt6_6101/qt.qt6.6101.clang_64/6.10.1-0-202511161842qtbase-MacOS-MacOS_15-Clang-MacOS-MacOS_15-X86_64-ARM64.7z' \
+            -o "$archive"
+          echo 'e469b996bd4dd6409aeab1a2034eb73267d5c8de84aa6224bf7c9520cdcbd309  '"$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/qt-sdk"
+          7z e "$archive" 'lib/QtWidgets.framework/Versions/A/QtWidgets' -o"$RUNNER_TEMP/qt-sdk" -y
+          app="$RUNNER_TEMP/replacement.app"
+          ditto 'dist/PDF-zu-E-Rechnung.app' "$app"
+          target="$app/Contents/Frameworks/PySide6/Qt/lib/QtWidgets.framework/Versions/A/QtWidgets"
+          if cmp -s "$target" "$RUNNER_TEMP/qt-sdk/QtWidgets"; then
+            echo 'Alternative Qt library is identical to the bundled file.'
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/qt-sdk/QtWidgets" "$target"
+          QT_QPA_PLATFORM=offscreen uv run --offline --locked python -c \
+            'import subprocess, sys; subprocess.run([sys.argv[1], "--packaging-smoke-test"], check=True, timeout=60)' \
+            "$app/Contents/MacOS/PDF-zu-E-Rechnung"
 
   windows-ui:
     name: Windows UI tests

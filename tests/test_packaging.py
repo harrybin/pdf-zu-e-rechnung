@@ -11,6 +11,24 @@ from zipfile import ZipFile
 import pytest
 
 
+def test_packaging_smoke_check_rejects_missing_license(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "scripts" / "desktop_entry.py"
+    check = runpy.run_path(str(path))["check_license_texts"]
+    for relative in (
+        Path("LICENSE"), Path("THIRD-PARTY.md"), Path("licenses") / "GPL-3.0.txt",
+        Path("licenses") / "LGPL-3.0.txt", Path("licenses") / "Apache-2.0.txt",
+        Path("licenses") / "MPL-2.0.txt",
+        Path("licenses") / "EUPL-1.2.txt", Path("licenses") / "copilot-sdk-MIT.txt",
+    ):
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("synthetic license", encoding="utf-8")
+    check(tmp_path)
+    (tmp_path / "licenses" / "MPL-2.0.txt").unlink()
+    with pytest.raises(RuntimeError, match="license text is missing"):
+        check(tmp_path)
+
+
 def _zip(entries):
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
