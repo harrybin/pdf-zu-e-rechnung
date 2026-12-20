@@ -67,3 +67,9 @@ Shiboken bindings, and platform, image-format, icon-engine, TLS, network-informa
 plugins. Both builds contained the pinned veraPDF JAR and Python distribution metadata. These
 inventories identify components to review; they do not establish complete notices or the licenses
 of embedded dependencies.
+
+An isolated Windows 0.3.0 test replaced the PySide6 wheel's Qt Widgets library with a different
+official Qt 6.10.1 SDK build. The packaged application's offscreen smoke test passed before and
+after the replacement. Replacing it with the older Qt 6.10.0 build timed out; compatibility of
+that mixed-version combination was not established. These checks cover one unmodified
+alternative library only, not a recipient-modified build, other Qt components or macOS.
