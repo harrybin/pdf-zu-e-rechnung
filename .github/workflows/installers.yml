@@ -2,15 +2,51 @@ name: Build installers
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/installers.yml
 
 permissions:
   contents: read
 
 jobs:
+  main-only:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Installer runs are allowed only from main."
+            exit 1
+          fi
+
+  checks:
+    needs: main-only
+    uses: ./.github/workflows/ci.yml
+
+  verify-approval-configuration:
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require configured environment reviewers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/installer-release" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers" and (.reviewers | length > 0))] | length')
+          if [ "$reviewers" != "1" ]; then
+            echo "::error::Configure required reviewers for the installer-release environment before running installers."
+            exit 1
+          fi
+
+  approval:
+    needs: verify-approval-configuration
+    runs-on: ubuntu-latest
+    environment: installer-release
+    steps:
+      - run: echo "Installer build approved."
+
   windows:
+    needs: approval
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -22,7 +58,6 @@ jobs:
         with:
           version: "0.9.3"
       - run: uv sync --locked --group build
-      - run: uv run --locked python scripts\check_tk.py
       - run: uv run --locked python scripts\install_validation.py
       - run: uv run --offline --locked --group build python scripts\package_app.py
       - name: Check packaged application
@@ -47,6 +82,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    needs: approval
     runs-on: macos-15
     timeout-minutes: 30
     steps:

@@ -942,7 +942,22 @@ def learn_field(
                 for table in subset["lines"] if key in table["columns"]
             ]
         if subset["fields"] or subset["lines"]:
-            return learn(rows, review, draft, parse_mapping(mapping_bytes(subset)))
+            subset = parse_mapping(mapping_bytes(subset))
+            if index < 0:
+                field = proposals(rows, imported=subset).header[key]
+                if (field.state != Status.SUGGESTED or not field.candidates
+                        or field.candidates[0].text != values[key].text
+                        or field.candidates[0].source.kind != "imported"):
+                    if values[key].source.kind == "imported":
+                        raise InvoiceError(
+                            f"{key}: Bestätigter Wert passt nicht zur importierten Zuordnung; "
+                            "Feld erneut im PDF zuordnen und bestätigen."
+                        )
+                    imported = None
+                else:
+                    return learn(rows, review, draft, subset)
+            else:
+                return learn(rows, review, draft, subset)
     if values[key].source.kind == "manual":
         needle = re.compile(r"(?<!\w)" + re.escape(values[key].text) + r"(?!\w)", re.IGNORECASE)
         locations = []

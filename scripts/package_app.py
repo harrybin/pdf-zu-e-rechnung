@@ -1,4 +1,4 @@
-"""Build a native PyInstaller bundle with only verified public XML assets."""
+"""Build a native PyInstaller bundle with verified public validation assets."""
 
 import argparse
 import os
@@ -20,10 +20,12 @@ def main() -> None:
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
         "--console" if args.console else "--windowed",
         "--name", "PDF-zu-E-Rechnung",
-        "--collect-all", "e_rechnung",
+        "--collect-data", "e_rechnung",
         "--collect-all", "pypdfium2_raw",
         "--collect-data", "iso4217",
         "--recursive-copy-metadata", "pdf-zu-e-rechnung",
+        "--copy-metadata", "pyside6-essentials",
+        "--copy-metadata", "shiboken6",
         "--add-data", f"{root / 'THIRD-PARTY.md'}{os.pathsep}.",
     ]
     icon = root / "src" / "e_rechnung" / "app-icon.ico"
@@ -39,6 +41,15 @@ def main() -> None:
             raise SystemExit(f"Validation resource hash mismatch: {relative}")
         destination = Path(".runtime") / Path(relative).parent
         command.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
+    tool = manifest()["tools"]["veraPDF"]
+    source = args.resources / tool["local_path"]
+    if not source.is_file():
+        raise SystemExit("Required veraPDF CLI JAR is missing; run scripts/install_validation.py")
+    source = source.resolve(strict=True)
+    if sha256(source.read_bytes()).hexdigest() != tool["sha256"]:
+        raise SystemExit("veraPDF CLI JAR hash mismatch")
+    destination = Path(".runtime") / Path(tool["local_path"]).parent
+    command.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
     command.append(str(root / "scripts" / "desktop_entry.py"))
     subprocess.run(command, cwd=root, check=True)
 

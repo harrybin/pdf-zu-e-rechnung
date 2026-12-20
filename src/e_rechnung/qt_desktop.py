@@ -1,0 +1,755 @@
+"""Qt desktop shell for the local invoice review workflow."""
+
+import logging
+import sys
+from collections.abc import Callable
+from importlib.resources import files
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
+
+from PySide6.QtCore import QByteArray, QSettings, QTimer, Qt
+from PySide6.QtGui import QColor, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QPalette, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .batch import Document, State, check_canceled, inspect_batch, queue_documents
+from .cii import XmlValidator
+from .extract import matches
+from .invoice import HEADER, LINE
+from .invoice import FieldValidationError, InvoiceError
+from .mappings import RuleStore
+from .pdf import PdfTools, app_directory, local_directory, recover_work
+from .qt_export import ExportSummary, export_documents
+from .runtime import runtime, set_windows_app_id
+
+logger = logging.getLogger(__name__)
+
+STYLE = """
+QMainWindow, QDialog { background: #f1f3f6; color: #1a1b24; }
+QWidget { color: #1a1b24; font-size: 13px; }
+QLabel#sectionTitle { color: #1a1b24; font-size: 16px; font-weight: 600; }
+QMenuBar { background: #1a1b24; color: #ffffff; padding: 4px; }
+QMenu { background: #ffffff; color: #1a1b24; padding: 4px; }
+QMenuBar::item, QMenu::item { padding: 7px 12px; border-radius: 5px; }
+QMenuBar::item:selected { background: #30313d; color: #ffffff; }
+QMenu::item:selected { background: #dff3fa; color: #10131d; }
+QPushButton {
+    background: #ffffff; color: #1a1b24; border: 1px solid #b9c5d0; border-radius: 7px;
+    padding: 8px 13px; min-height: 18px;
+}
+QPushButton:hover { background: #e4f5fb; border-color: #1785ad; }
+QPushButton:focus { border: 2px solid #087a9f; }
+QPushButton:disabled { background: #e6e9ed; color: #4d5966; border-color: #cbd2d9; }
+QPushButton#primaryAction { background: #1a1b24; color: #ffffff; border-color: #1a1b24; font-weight: 600; }
+QPushButton#primaryAction:hover { background: #30313d; border-color: #27bbed; }
+QPushButton#primaryAction:disabled { background: #dce2e8; color: #4d5966; border-color: #dce2e8; }
+QToolButton {
+    background: #ffffff; color: #1a1b24; border: 1px solid #b9c5d0;
+    border-radius: 6px; padding: 4px 8px; min-height: 20px; min-width: 20px;
+}
+QToolButton:hover { background: #e4f5fb; border-color: #1785ad; }
+QToolButton:pressed { background: #c8eaf6; }
+QToolButton:checked { background: #dff3fa; color: #163545; border-color: #81b9cd; }
+QToolButton:focus { border: 2px solid #087a9f; }
+QToolButton:disabled { background: #e6e9ed; color: #4d5966; border-color: #cbd2d9; }
+QScrollArea { background: #f1f3f6; border: none; }
+QGroupBox {
+    background: #ffffff; color: #1a1b24; border: 1px solid #c7d1dc;
+    border-radius: 8px; margin-top: 16px; padding: 14px 10px 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin; left: 12px; padding: 0 4px; color: #1a1b24;
+}
+QListWidget, QTreeView, QTableView, QTextEdit, QPlainTextEdit, QLineEdit, QComboBox, QSpinBox {
+    background: #ffffff; color: #1a1b24; border: 1px solid #c7d1dc; border-radius: 7px;
+    selection-background-color: #d5edf7; selection-color: #10131d;
+}
+QComboBox, QSpinBox { min-height: 24px; padding: 3px 6px; }
+QListWidget::item, QTreeView::item, QTableView::item { padding: 6px; }
+QHeaderView::section {
+    background: #e9eef3; color: #1a1b24; border: none; border-bottom: 1px solid #c7d1dc;
+    padding: 8px; font-weight: 600;
+}
+QScrollBar:vertical { background: #e9eef3; width: 12px; margin: 3px; }
+QScrollBar::handle:vertical { background: #8193a3; border-radius: 3px; min-height: 32px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QScrollBar:horizontal { background: #e9eef3; height: 12px; margin: 3px; }
+QScrollBar::handle:horizontal { background: #8193a3; border-radius: 3px; min-width: 32px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
+QSplitter::handle { background: transparent; width: 9px; }
+QStatusBar { background: #f1f3f6; color: #384b5c; }
+QToolTip { background: #1a1b24; color: #ffffff; border: 1px solid #27bbed; padding: 4px; }
+"""
+
+
+def configure_appearance(application: QApplication) -> None:
+    application.setStyle("Fusion")
+    palette = application.style().standardPalette()
+    for role, color in (
+        (QPalette.ColorRole.Window, "#f1f3f6"),
+        (QPalette.ColorRole.WindowText, "#1a1b24"),
+        (QPalette.ColorRole.Base, "#ffffff"),
+        (QPalette.ColorRole.AlternateBase, "#e9eef3"),
+        (QPalette.ColorRole.Text, "#1a1b24"),
+        (QPalette.ColorRole.Button, "#ffffff"),
+        (QPalette.ColorRole.ButtonText, "#1a1b24"),
+        (QPalette.ColorRole.ToolTipBase, "#1a1b24"),
+        (QPalette.ColorRole.ToolTipText, "#ffffff"),
+        (QPalette.ColorRole.Highlight, "#d5edf7"),
+        (QPalette.ColorRole.HighlightedText, "#10131d"),
+        (QPalette.ColorRole.Link, "#006d91"),
+        (QPalette.ColorRole.PlaceholderText, "#586879"),
+    ):
+        palette.setColor(role, QColor(color))
+    for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#4d5966"))
+    application.setPalette(palette)
+    application.setStyleSheet(STYLE)
+
+
+class DesktopWindow(QMainWindow):
+    """Keep document work off the UI thread and explicit decisions on it."""
+
+    def __init__(self, app_data: Path, resources: Path):
+        super().__init__()
+        self.resources = resources
+        self.settings_path = app_data / "ui-settings.ini"
+        self.work = app_data / "work"
+        self.work.mkdir(mode=0o700, exist_ok=True)
+        if self.work.is_symlink() or self.work.resolve() != self.work:
+            raise InvoiceError("Der PDF-Arbeitsordner darf nicht umgeleitet sein.")
+        recovered = recover_work(self.work)
+        self.store = RuleStore(app_data / "mappings.sqlite")
+        self.validator = XmlValidator(resources)
+        self.documents: list[Document] = []
+        self.cancel = Event()
+        self.worker: Thread | None = None
+        self.jobs: Queue[Callable[[], None]] = Queue()
+        self.setWindowTitle("PDF zu E-Rechnung")
+        self.resize(1440, 900)
+        self.setAcceptDrops(True)
+        self._layout()
+        self._restore_ui_settings()
+        from .qt_copilot import CopilotController
+
+        self.copilot = CopilotController(self, self.documents, self.store, self._copilot_changed)
+        self.copilot.finished.connect(self._finished)
+        self.save_button.setEnabled(False)
+        self.pump = QTimer(self)
+        self.pump.timeout.connect(self._drain)
+        self.pump.start(70)
+        if recovered:
+            self.global_status.setText(
+                f"{recovered} verwaiste Arbeitsordner enthalten unbekannte Dateien; bitte manuell prüfen."
+            )
+        else:
+            self.global_status.setText("PDF auswählen oder hierher ziehen.")
+
+    def _layout(self) -> None:
+        from .qt_editor import InvoiceEditor
+        from .qt_preview import QtPdfPreview
+
+        container = QWidget()
+        root = QVBoxLayout(container)
+        root.setContentsMargins(12, 8, 12, 8)
+        root.setSpacing(6)
+        self.editor = InvoiceEditor()
+        self.save_button = QPushButton("E-Rechnung speichern…")
+        self.save_button.setObjectName("primaryAction")
+        self.save_button.clicked.connect(self.save_selected)
+        self.editor.action_layout.addWidget(self.save_button)
+        self.cancel_button = QPushButton("Abbrechen")
+        self.cancel_button.clicked.connect(self._cancel)
+        self.cancel_button.hide()
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(self.editor.action_bar, 1)
+        toolbar.addWidget(self.cancel_button)
+        root.addLayout(toolbar)
+
+        content = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter = content
+        sidebar = QWidget()
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.addWidget(QLabel("Belege"))
+        self.open_button = QPushButton("PDFs auswählen…")
+        self.open_button.clicked.connect(self.open_batch)
+        sidebar_layout.addWidget(self.open_button)
+        self.global_status = QLabel()
+        self.global_status.setWordWrap(True)
+        self.global_status.setTextFormat(Qt.TextFormat.PlainText)
+        sidebar_layout.addWidget(self.global_status)
+        self.listing = QListWidget()
+        self.listing.currentRowChanged.connect(self._select_document)
+        sidebar_layout.addWidget(self.listing)
+        content.addWidget(sidebar)
+        self.preview = QtPdfPreview()
+        content.addWidget(self.preview)
+        content.addWidget(self.editor)
+        self.editor.changed.connect(self._editor_changed)
+        self.editor.selectionChanged.connect(self._field_selected)
+        self.editor.pickRequested.connect(
+            lambda index, key: self.preview.begin_pick(f"{index}:{key}")
+        )
+        self.preview.regionSelected.connect(
+            lambda page, box: self._action(lambda: self.editor.map_region(page, box))
+        )
+        self.preview.fieldSelected.connect(self._select_field)
+        self.preview.pageChanged.connect(lambda _page: self._refresh_preview())
+        self.preview.errorOccurred.connect(
+            lambda message: QMessageBox.warning(self, "PDF-Vorschau", message)
+        )
+        content.setStretchFactor(0, 0)
+        content.setStretchFactor(1, 3)
+        content.setStretchFactor(2, 4)
+        content.setSizes([210, 560, 670])
+        root.addWidget(content, 1)
+        self.setCentralWidget(container)
+        self._menus()
+
+    def _settings(self) -> QSettings:
+        if self.settings_path.is_symlink():
+            raise InvoiceError("Die Einstellungsdatei darf nicht umgeleitet sein.")
+        return QSettings(str(self.settings_path), QSettings.Format.IniFormat)
+
+    def _restore_ui_settings(self) -> None:
+        try:
+            settings = self._settings()
+            settings.sync()
+            invalid = settings.status() != QSettings.Status.NoError
+            for name, restore in (
+                ("window/geometry", self.restoreGeometry),
+                ("window/splitter", self.splitter.restoreState),
+                ("editor/columns", self.editor.fields.horizontalHeader().restoreState),
+            ):
+                value = settings.value(name)
+                if value is not None and (
+                    not isinstance(value, QByteArray) or not restore(value)
+                ):
+                    invalid = True
+            if invalid:
+                raise InvoiceError("Gespeicherte Einstellungen sind nicht lesbar.")
+        except (InvoiceError, OSError):
+            logger.warning("ui_settings_error stage=restore")
+            QMessageBox.warning(
+                self, "Oberflächeneinstellungen",
+                "Gespeicherte Oberflächeneinstellungen konnten nicht vollständig geladen werden.",
+            )
+
+    def _save_ui_settings(self) -> None:
+        settings = self._settings()
+        settings.setValue("window/geometry", self.saveGeometry())
+        settings.setValue("window/splitter", self.splitter.saveState())
+        settings.setValue("editor/columns", self.editor.fields.horizontalHeader().saveState())
+        settings.sync()
+        if settings.status() != QSettings.Status.NoError:
+            raise InvoiceError("Oberflächeneinstellungen konnten nicht gespeichert werden.")
+
+    def _menus(self) -> None:
+        file_menu = self.menuBar().addMenu("Datei")
+        file_menu.addAction("PDFs auswählen…", self.open_batch)
+        file_menu.addAction("Beleg aus Stapel entfernen…", self.remove_document)
+        file_menu.addSeparator()
+        file_menu.addAction("E-Rechnung speichern…", self.save_selected)
+        file_menu.addAction("Mehrere Hybrid-PDFs freigeben…", self.save_batch)
+        file_menu.addAction("CII-XML exportieren…", self.save_xml)
+        file_menu.addSeparator()
+        file_menu.addAction("Beenden", self.close)
+        self.rules_menu = self.menuBar().addMenu("Zuordnungen & Regeln")
+        self.rules_menu.addAction("KI-Zuordnung vorschlagen…", self.ai_mapping)
+        self.rules_menu.addAction("GitHub Copilot anmelden…", self.copilot_setup)
+        self.rules_menu.addSeparator()
+        self.rules_menu.addAction("Layoutregeln und Versionen verwalten…", self.manage_rules)
+        self.rules_menu.addAction("Regeln importieren…", self.import_rules)
+        self.rules_menu.addAction("Regeln exportieren…", self.export_rules)
+        self.rules_menu.addAction("Aktuelle Zuordnung exportieren…", self.export_mapping)
+        self.rules_menu.addSeparator()
+        self.rules_menu.addAction("PDF-Text anzeigen…", self.show_text)
+        self.rules_menu.addAction("Steuerkategorien…", self.show_tax_categories)
+
+    def _action(self, action: Callable[[], None]) -> None:
+        try:
+            action()
+        except InvoiceError as exc:
+            QMessageBox.warning(self, "Lokale Prüfung", str(exc))
+        except OSError:
+            QMessageBox.critical(self, "Lokaler Zugriff", "Datei oder Ordner nicht zugänglich.")
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                action = self.jobs.get_nowait()
+            except Empty:
+                return
+            try:
+                action()
+            except Exception as exc:
+                logger.error("document_error stage=ui type=%s", type(exc).__name__)
+                QMessageBox.critical(
+                    self, "Lokale Verarbeitung",
+                    "Die Anzeige konnte nicht aktualisiert werden. Bitte Vorgang erneut versuchen.",
+                )
+
+    def _run(self, task: Callable[[], None]) -> None:
+        if self.worker is not None or self.copilot.busy:
+            raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
+        self.cancel.clear()
+        self._set_busy(True)
+
+        def guarded() -> None:
+            try:
+                task()
+            except Exception as exc:
+                logger.error("document_error stage=worker type=%s", type(exc).__name__)
+                self.jobs.put(lambda: QMessageBox.critical(
+                    self, "Lokale Verarbeitung",
+                    "Vorgang fehlgeschlagen; Ergebnisse pro Datei prüfen.",
+                ))
+            finally:
+                self.jobs.put(self._finished)
+
+        self.worker = Thread(target=guarded, daemon=False)
+        self.worker.start()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.open_button.setEnabled(not busy)
+        doc = self.editor.document
+        self.save_button.setEnabled(not busy and doc is not None and doc.review is not None)
+        self.listing.setEnabled(not busy)
+        self.editor.setEnabled(not busy)
+        self.editor.action_bar.setEnabled(not busy)
+        self.menuBar().setEnabled(not busy)
+        self.cancel_button.setVisible(busy)
+
+    def _cancel(self) -> None:
+        self.cancel.set()
+        self.copilot.cancel()
+        self.global_status.setText("Breche an nächster sicherer Stelle ab…")
+
+    def _finished(self) -> None:
+        self.worker = None
+        self._set_busy(False)
+        self.global_status.setText("Abgebrochen." if self.cancel.is_set() else "Bereit.")
+        self._refresh_documents()
+        self._select_document(self.listing.currentRow(), force=True)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.worker is not None or self.copilot.busy:
+            self._cancel()
+            event.ignore()
+            return
+        if not self.editor.discard_pending_edit():
+            event.ignore()
+            return
+        try:
+            self._save_ui_settings()
+        except (InvoiceError, OSError):
+            logger.warning("ui_settings_error stage=save")
+            QMessageBox.warning(
+                self, "Oberflächeneinstellungen",
+                "Oberflächeneinstellungen konnten nicht gespeichert werden.",
+            )
+        super().closeEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self.worker is None and not self.copilot.busy and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        urls = event.mimeData().urls()
+        if not urls or any(not url.isLocalFile() for url in urls):
+            QMessageBox.warning(self, "PDF auswählen", "Bitte ausschließlich lokale PDF-Dateien ablegen.")
+            return
+        paths = tuple(Path(url.toLocalFile()) for url in urls)
+        if any(path.suffix.casefold() != ".pdf" for path in paths):
+            QMessageBox.warning(self, "PDF auswählen", "Bitte ausschließlich PDF-Dateien ablegen.")
+            return
+        self._action(lambda: self.load_paths(paths))
+        event.acceptProposedAction()
+
+    def open_batch(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "PDFs auswählen", "", "PDF (*.pdf)")
+        if paths:
+            self._action(lambda: self.load_paths(tuple(Path(path) for path in paths)))
+
+    def load_paths(self, paths: tuple[Path, ...]) -> None:
+        if self.worker is not None or self.copilot.busy:
+            raise InvoiceError("Ein Stapel läuft bereits.")
+        documents = queue_documents(paths)
+        learned = [mapping for _, mapping in self.store.list()]
+        imports = [mapping for _, mapping in self.store.pending()]
+        if self.documents and not self.editor.discard_pending_edit():
+            return
+        self.documents = documents
+        self.copilot.documents = documents
+        self._refresh_documents(0)
+        self._select_document(0)
+        self.global_status.setText("PDFs werden eingelesen…")
+        self._run(lambda: inspect_batch(
+            documents, learned, self.cancel,
+            lambda index, _doc: self.jobs.put(lambda i=index: self._update_document(i)),
+            imports,
+        ))
+
+    def _refresh_documents(self, selected: int | None = None) -> None:
+        current = self.listing.currentRow() if selected is None else selected
+        self.listing.blockSignals(True)
+        self.listing.clear()
+        for doc in self.documents:
+            self.listing.addItem(f"{doc.path.name}\n{doc.state}")
+        if self.documents:
+            self.listing.setCurrentRow(max(0, min(current, len(self.documents) - 1)))
+        self.listing.blockSignals(False)
+
+    def _update_document(self, index: int) -> None:
+        self._refresh_documents()
+        self.global_status.setText(f"Datei {index + 1} von {len(self.documents)} wird verarbeitet.")
+        if self.listing.currentRow() == index:
+            self._select_document(index, force=True)
+
+    def _document(self) -> Document:
+        index = self.listing.currentRow()
+        if not 0 <= index < len(self.documents) or self.documents[index].review is None:
+            raise InvoiceError("Zuerst ein PDF mit lesbarem Text auswählen.")
+        return self.documents[index]
+
+    def _select_document(self, index: int, *, force: bool = False) -> None:
+        doc = self.documents[index] if 0 <= index < len(self.documents) else None
+        old = self.editor.document
+        if (doc is not old or force) and not self.editor.set_document(doc, self.documents, self.store):
+            previous = next((i for i, item in enumerate(self.documents) if item is old), -1)
+            self.listing.blockSignals(True)
+            self.listing.setCurrentRow(previous)
+            self.listing.blockSignals(False)
+            return
+        self.save_button.setEnabled(
+            self.worker is None and not self.copilot.busy and doc is not None and doc.review is not None
+        )
+        self._action(self._refresh_preview)
+
+    def _editor_changed(self) -> None:
+        self._refresh_documents()
+        self._action(self._refresh_preview)
+
+    def _select_field(self, field: str) -> None:
+        index, separator, key = field.partition(":")
+        if separator and index.lstrip("-").isdigit() and key:
+            self.editor.select_fields([(int(index), key)])
+
+    def _field_selected(self, index: int, key: str) -> None:
+        from .qt_editor import _field
+
+        doc = self.editor.document
+        if doc is not None and doc.review is not None:
+            field = _field(doc, index, key)
+            if field.candidates and (page := field.candidates[0].source.page):
+                if self.preview.source == doc.source and self.preview.page != page - 1:
+                    self._action(lambda: self.preview.set_page(page - 1))
+        self._action(self._refresh_preview)
+
+    def _refresh_preview(self) -> None:
+        from .qt_editor import _field
+
+        doc = self.editor.document
+        if doc is None or doc.source is None or doc.review is None:
+            self.preview.clear()
+            return
+        self.preview.set_source(doc.source, doc.rows)
+        page = self.preview.page + 1
+        rules = ([doc.imported] if doc.imported is not None else
+                 [rule for _, rule in self.store.list()])
+        rules = [rule for rule in rules if matches(doc.rows, rule)]
+        overlays = []
+        covered = set()
+        for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+            for key in HEADER if index < 0 else LINE:
+                field = _field(doc, index, key)
+                sources = [candidate.source for candidate in field.candidates]
+                if key in values:
+                    sources.append(values[key].source)
+                mapped = any(
+                    key in rule["fields"] if index < 0 else
+                    any(key in table["columns"] for table in rule["lines"])
+                    for rule in rules
+                )
+                for source in set(sources):
+                    if source.page != page or not source.box:
+                        continue
+                    box = source.box
+                    is_mapped = source.kind in {"imported", "learned"} and mapped
+                    if index < 0:
+                        rule = next((rule["fields"][key] for rule in rules
+                                     if key in rule["fields"] and rule["fields"][key]["page"] == page
+                                     and rule["fields"][key]["box"][1] < box[3]
+                                     and rule["fields"][key]["box"][3] > box[1]), None)
+                        if rule is not None:
+                            box = tuple(rule["box"])
+                            is_mapped = True
+                    overlays.append((f"{index}:{key}", box, "mapped" if is_mapped else "unmapped"))
+                    covered.add((page, box))
+        for row in doc.rows:
+            if row.page == page:
+                for word in row.words:
+                    if not any(
+                        source_page == page
+                        and box[0] <= (word.box[0] + word.box[2]) / 2 <= box[2]
+                        and box[1] <= (word.box[1] + word.box[3]) / 2 <= box[3]
+                        for source_page, box in covered
+                    ):
+                        overlays.append(("", word.box, "unknown"))
+        selected = self.editor._selection()
+        focused = f"{selected[0][0]}:{selected[0][1]}" if len(selected) == 1 else ""
+        self.preview.set_overlays(overlays, focused=focused)
+
+    def remove_document(self) -> None:
+        def remove() -> None:
+            index = self.listing.currentRow()
+            if not 0 <= index < len(self.documents):
+                raise InvoiceError("Zuerst einen Beleg auswählen.")
+            if QMessageBox.question(
+                self, "Beleg entfernen",
+                "Beleg aus dem Stapel entfernen? Sein Prüfstand geht verloren; "
+                "die Originaldatei bleibt unverändert.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            if not self.editor.discard_pending_edit():
+                return
+            self.documents.pop(index)
+            self._refresh_documents(index)
+            self._select_document(self.listing.currentRow())
+
+        self._action(remove)
+
+    def _copilot_changed(self, document: Document) -> None:
+        if any(item is document for item in self.documents):
+            self._refresh_documents()
+            index = self.listing.currentRow()
+            if 0 <= index < len(self.documents) and self.documents[index] is document:
+                self._select_document(index, force=True)
+
+    def ai_mapping(self) -> None:
+        if not self.editor.discard_pending_edit():
+            return
+        self.cancel.clear()
+        self.copilot.ai_mapping()
+        if self.copilot.busy:
+            self._set_busy(True)
+
+    def copilot_setup(self) -> None:
+        if not self.editor.discard_pending_edit():
+            return
+        self.cancel.clear()
+        self.copilot.copilot_setup()
+        if self.copilot.busy:
+            self._set_busy(True)
+
+    def save_selected(self) -> None:
+        self._action(self._save_selected)
+
+    def _save_selected(self) -> None:
+        from .qt_editor import save_preview
+        from .qt_review import SavePreviewDialog
+
+        doc = self._document()
+        if self.worker is not None or self.copilot.busy:
+            raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
+        if not self.editor.discard_pending_edit():
+            return
+        if doc.state == State.EXPORTED:
+            raise InvoiceError("Dieser Beleg wurde bereits exportiert. Für einen neuen Export erneut laden.")
+        rows, updates = save_preview(doc)
+        dialog = SavePreviewDialog(doc, rows, self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        for index, key, value in updates:
+            (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
+        doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"
+        doc.refresh_readiness()
+        self.editor.refresh()
+        self._editor_changed()
+        if doc.state != State.APPROVABLE:
+            message = "Noch nicht speicherbar: " + doc.message
+            if not doc.draft.lines:
+                message += " Bitte eine Position hinzufügen und prüfen."
+            if doc.invalid_fields:
+                self.editor.select_fields(list(doc.invalid_fields))
+                raise FieldValidationError(message, *doc.invalid_fields)
+            raise InvoiceError(message)
+        tools = PdfTools.discover(self.resources)
+        destination = QFileDialog.getExistingDirectory(self, "Lokalen Ausgabeordner auswählen")
+        if destination:
+            self._export([(self.listing.currentRow(), doc)], local_directory(Path(destination)), tools, False)
+
+    def save_batch(self) -> None:
+        self._action(lambda: self._start_batch_export(False))
+
+    def save_xml(self) -> None:
+        self._action(lambda: self._start_batch_export(True))
+
+    def _start_batch_export(self, xml_only: bool) -> None:
+        from .qt_review import approve_batch
+
+        if self.worker is not None or self.copilot.busy:
+            raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
+        if not self.editor.discard_pending_edit():
+            return
+        for doc in self.documents:
+            if doc.state in {State.FAILED, State.CANCELED} and doc.review is not None:
+                previous = doc.message
+                doc.refresh_readiness()
+                if doc.state == State.APPROVABLE:
+                    doc.message = f"Erneuter Versuch; zuvor: {previous}"
+        ready = [(index, doc) for index, doc in enumerate(self.documents) if doc.state == State.APPROVABLE]
+        if not ready:
+            raise InvoiceError("Keine freigabefähigen Belege. Fehlende Angaben im Beleg prüfen.")
+        tools = None if xml_only else PdfTools.discover(self.resources)
+        mode = "CII-XML (kein ZUGFeRD, keine XRechnung)" if xml_only else "Hybrid-PDF"
+        approved = approve_batch(self, ready, mode)
+        if not approved:
+            return
+        destination = QFileDialog.getExistingDirectory(self, "Lokalen Ausgabeordner auswählen")
+        if destination:
+            self._export(approved, local_directory(Path(destination)), tools, xml_only)
+
+    def _export(
+        self, ready: list[tuple[int, Document]], destination: Path,
+        tools: PdfTools | None, xml_only: bool,
+    ) -> None:
+        self.global_status.setText("Belege werden geprüft und gespeichert…")
+
+        def task() -> None:
+            summary = export_documents(
+                ready, destination, self.validator, tools, xml_only, self.work, self.cancel,
+                lambda index: self.jobs.put(lambda i=index: self._update_document(i)),
+                self._visual_review,
+            )
+            self.jobs.put(lambda: self._report_export(summary))
+
+        self._run(task)
+
+    def _visual_review(self, before: Path, after: Path, pages: int) -> bool:
+        answer: Queue[bool] = Queue()
+        self.jobs.put(lambda: self._visual_dialog(before, after, pages, answer))
+        while True:
+            try:
+                result = answer.get(timeout=.2)
+                break
+            except Empty:
+                check_canceled(self.cancel)
+        check_canceled(self.cancel)
+        return result
+
+    def _visual_dialog(self, before: Path, after: Path, pages: int, answer: Queue[bool]) -> None:
+        from .qt_preview import confirm_pdf_fidelity
+
+        try:
+            answer.put(confirm_pdf_fidelity(before, after, pages, self, cancel=self.cancel))
+        except Exception as exc:
+            logger.error("document_error stage=visual type=%s", type(exc).__name__)
+            answer.put(False)
+
+    def _report_export(self, summary: ExportSummary) -> None:
+        message = (f"{summary.succeeded} erstellt · {summary.failed} fehlgeschlagen · "
+                   f"{summary.canceled} abgebrochen.")
+        if summary.failed:
+            if summary.text_mismatch:
+                message += "\nBeim Inhaltsvergleich wurde eine Textabweichung festgestellt."
+            QMessageBox.warning(self, "Export nicht vollständig", message + "\nDetails stehen beim Beleg.")
+        else:
+            QMessageBox.information(self, "Export abgeschlossen", message)
+
+    def manage_rules(self) -> None:
+        from .qt_rules import show_rule_manager
+
+        show_rule_manager(
+            self, self.store, self.work, preview_import=self.editor.apply_imported_mapping,
+            replace_rule=self.editor.remember,
+        )
+
+    def import_rules(self) -> None:
+        from .qt_rules import import_rules
+
+        import_rules(self, self.store)
+
+    def export_rules(self) -> None:
+        from .qt_rules import export_rules
+
+        index = self.listing.currentRow()
+        preview = self.documents[index].imported if 0 <= index < len(self.documents) else None
+        export_rules(self, self.store, self.work, preview)
+
+    def export_mapping(self) -> None:
+        from .qt_rules import export_mapping
+
+        def action() -> None:
+            mapping = self._document().imported
+            if mapping is None:
+                raise InvoiceError("Für dieses PDF ist keine Mapping-Vorschau vorhanden.")
+            export_mapping(self, mapping, self.work)
+
+        self._action(action)
+
+    def show_text(self) -> None:
+        def action() -> None:
+            doc = self._document()
+            dialog = QDialog(self)
+            dialog.setWindowTitle("PDF-Text (lokal)")
+            dialog.resize(850, 600)
+            layout = QVBoxLayout(dialog)
+            text = QPlainTextEdit()
+            text.setReadOnly(True)
+            text.setPlainText("\n".join(f"S. {row.page}: {row.text}" for row in doc.rows))
+            layout.addWidget(text)
+            dialog.exec()
+
+        self._action(action)
+
+    def show_tax_categories(self) -> None:
+        QMessageBox.information(
+            self, "Steuerkategorien",
+            "S – Standard rate: über 0 %, z. B. 19 % oder 7 %.\n"
+            "Z – Zero rated: 0 %, steuerpflichtiger Umsatz zum Nullsatz.\n"
+            "E – Exempt, AE – Reverse Charge, K – innergemeinschaftliche Lieferung.\n\n"
+            "Der Pilot unterstützt beim Export nur S und Z. Ein Nullsatz allein bestimmt "
+            "nicht die richtige Steuerkategorie.",
+        )
+
+
+def main() -> None:
+    set_windows_app_id()
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    application = QApplication.instance() or QApplication(sys.argv)
+    configure_appearance(application)
+    icon = QPixmap()
+    if icon.loadFromData(files("e_rechnung").joinpath("app-icon.png").read_bytes()):
+        application.setWindowIcon(QIcon(icon))
+    try:
+        window = DesktopWindow(app_directory(), runtime())
+    except (InvoiceError, OSError) as exc:
+        QMessageBox.critical(
+            None, "Start fehlgeschlagen",
+            str(exc) if isinstance(exc, InvoiceError) else "Lokale Appdaten nicht zugänglich.",
+        )
+        return
+    window.show()
+    application.exec()
+
+
+if __name__ == "__main__":
+    main()

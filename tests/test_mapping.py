@@ -401,6 +401,29 @@ def test_remember_imported_mapping_only_includes_confirmed_fields(sample):
         learn(rows, review, draft, mapping, confirmed_only=True)
 
 
+def test_selected_corrected_field_does_not_depend_on_other_imported_fields(sample):
+    rows = geometry(sample.read_bytes())
+    draft = Draft({
+        "BT-27": Value("Musterwerk GmbH", Origin("manual"), Status.CONFIRMED),
+        "BT-1": Value("SYN-001", Origin("manual"), Status.CONFIRMED),
+    }, ())
+    number = next(row for row in rows if "Invoice Number:" in row.text)
+    date_row = next(row for row in rows if "Invoice Date:" in row.text)
+    mapping = map_region(rows, draft, None, "BT-1", 1, number.box)
+    mapping = map_region(rows, draft, mapping, "BT-2", 1, date_row.box)
+    mapping["fields"]["BT-1"] = {
+        "page": 1, "box": list(date_row.box), "parser": "text", "anchor": "Invoice Date",
+    }
+    review = proposals(rows, imported=mapping)
+
+    result = learn_selected(rows, review, draft, mapping, [(-1, "BT-1")])
+
+    assert set(result["fields"]) == {"BT-1"}
+    assert b"SYN-001" not in mapping_bytes(result)
+    assert proposals(rows, imported=result).header["BT-1"].candidates[0].text == "SYN-001"
+    assert "BT-2" not in draft.header
+
+
 def test_remember_only_fully_confirmed_table_columns(sample):
     rows = geometry(sample.read_bytes())
     draft = Draft({

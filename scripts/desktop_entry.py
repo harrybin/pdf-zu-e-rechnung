@@ -4,22 +4,26 @@ import sys
 from hashlib import sha256
 
 from e_rechnung.cii import manifest
-from e_rechnung.desktop import _runtime, main
+from e_rechnung.qt_desktop import main
+from e_rechnung.runtime import runtime
 
 
 def smoke_test() -> None:
-    """Check bundled resources, native dependencies and Tk drag-and-drop."""
+    """Check bundled resources, native dependencies and Qt widgets."""
     from importlib.resources import files
 
     import pypdfium2
     from copilot import CopilotClient, RuntimeConnection
     from PIL import Image
+    from PySide6.QtWidgets import QApplication, QWidget
     from saxonche import PySaxonProcessor
-    from tkinterdnd2 import TkinterDnD
 
     for _, relative, expected in manifest()["assets"].values():
-        if sha256((_runtime() / relative).read_bytes()).hexdigest() != expected:
+        if sha256((runtime() / relative).read_bytes()).hexdigest() != expected:
             raise RuntimeError("Bundled validation resource hash mismatch")
+    verapdf = manifest()["tools"]["veraPDF"]
+    if sha256((runtime() / verapdf["local_path"]).read_bytes()).hexdigest() != verapdf["sha256"]:
+        raise RuntimeError("Bundled veraPDF resource hash mismatch")
     with files("e_rechnung").joinpath("app-icon.png").open("rb") as stream:
         with Image.open(stream) as image:
             image.verify()
@@ -31,10 +35,11 @@ def smoke_test() -> None:
             raise RuntimeError("Saxon self-test failed")
     if not callable(CopilotClient) or not callable(RuntimeConnection):
         raise RuntimeError("Copilot SDK self-test failed")
-    root = TkinterDnD.Tk()
-    root.withdraw()
-    root.update()
-    root.destroy()
+    app = QApplication.instance() or QApplication([])
+    window = QWidget()
+    window.ensurePolished()
+    app.processEvents()
+    window.close()
 
 
 if __name__ == "__main__":
