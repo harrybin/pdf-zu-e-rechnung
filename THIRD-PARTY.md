@@ -167,9 +167,10 @@ that mixed-version combination was not established. These checks cover one unmod
 alternative library only, not a recipient-modified build or other Qt components.
 
 On the macOS ARM64 CI runner, the same smoke test passed after replacing Qt Widgets in
-an isolated copy of the app with a different official Qt 6.10.1 SDK build. This does
-not demonstrate replacement with a recipient-modified build, compatibility of other
-Qt components, or behavior on macOS Intel or a separately signed distribution.
-An initial source-modified Qt Widgets build compiled successfully but failed the macOS
-smoke test because it also loaded Qt Core and Gui from its build directory, alongside
-the bundled copies. A compatible source-modified replacement remains to be demonstrated.
+an isolated copy of the app with a different official Qt 6.10.1 SDK build. A subsequent
+[CI test](https://github.com/harrybin/pdf-zu-e-rechnung/actions/runs/50633089830) also
+built Qt Widgets from modified Qt 6.10.1 source, observed its test marker and verified the
+library was loaded from the app rather than the build directory. This does not establish
+replacement of other Qt components or behavior on macOS Intel or a separately signed
+distribution. An earlier source build loaded additional Qt libraries from its build
+directory and did not pass the smoke test.
