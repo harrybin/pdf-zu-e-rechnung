@@ -11,11 +11,14 @@ from e_rechnung.cii import manifest
 
 def is_notice(path: Path) -> bool:
     name = path.name.lower()
+    parts = tuple(part.lower() for part in path.parts)
     return (
         name.startswith(("license", "licence", "copying", "notice", "copyright"))
         or name == "third-party.md"
         or (name == "metadata" and path.parent.name.endswith(".dist-info"))
-        or any(part.lower() == "notices" for part in path.parts)
+        or ("licenses" in parts and any(part.endswith(".dist-info") for part in parts))
+        or "notices" in parts
+        or ("maven" in parts and name in ("pom.xml", "pom.properties"))
     )
 
 

@@ -18,9 +18,13 @@ def test_inventory_collects_file_hashes_and_embedded_notices(tmp_path):
     metadata = bundle / "component.dist-info" / "METADATA"
     metadata.parent.mkdir(parents=True)
     metadata.write_bytes(b"synthetic metadata")
+    license_file = metadata.parent / "licenses" / "BUILD_LICENSES" / "dependency.txt"
+    license_file.parent.mkdir(parents=True)
+    license_file.write_bytes(b"synthetic dependency license")
     jar = bundle / "cli-1.30.4.jar"
     with ZipFile(jar, "w") as archive:
         archive.writestr("META-INF/LICENSE", b"synthetic notice")
+        archive.writestr("META-INF/maven/example/pom.properties", b"artifactId=synthetic")
     output = tmp_path / "inventory.zip"
     inventory(bundle, output)
     with ZipFile(output) as report:
@@ -29,7 +33,13 @@ def test_inventory_collects_file_hashes_and_embedded_notices(tmp_path):
         assert hashes["component.dist-info/METADATA"] == sha256(b"synthetic metadata").hexdigest()
         notices = {item["path"]: report.read(item["archive_path"]) for item in data["notices"]}
         assert notices["component.dist-info/METADATA"] == b"synthetic metadata"
+        assert notices["component.dist-info/licenses/BUILD_LICENSES/dependency.txt"] == (
+            b"synthetic dependency license"
+        )
         assert notices["cli-1.30.4.jar!/META-INF/LICENSE"] == b"synthetic notice"
+        assert notices["cli-1.30.4.jar!/META-INF/maven/example/pom.properties"] == (
+            b"artifactId=synthetic"
+        )
 
 
 def test_inventory_rejects_output_inside_bundle(tmp_path):
