@@ -36,7 +36,9 @@ def test_extracts_only_verified_source_attributions(tmp_path):
     )
     create = module["create_archive"]
     source = source_archive(tmp_path)
-    create.__globals__["QT_SOURCE_SHA256"] = sha256(source.read_bytes()).hexdigest()
+    create.__globals__["QT_ARCHIVES"] = {
+        sha256(source.read_bytes()).hexdigest(): "qtbase-everywhere-src-6.10.1"
+    }
     first, second = tmp_path / "first.zip", tmp_path / "second.zip"
     create(source, first)
     create(source, second)
@@ -54,7 +56,9 @@ def test_rejects_missing_or_escaping_license(tmp_path, reference):
     )
     create = module["create_archive"]
     source = source_archive(tmp_path, reference)
-    create.__globals__["QT_SOURCE_SHA256"] = sha256(source.read_bytes()).hexdigest()
+    create.__globals__["QT_ARCHIVES"] = {
+        sha256(source.read_bytes()).hexdigest(): "qtbase-everywhere-src-6.10.1"
+    }
     with pytest.raises(ValueError, match="missing license"):
         create(source, tmp_path / "result.zip")
 

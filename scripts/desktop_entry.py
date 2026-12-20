@@ -21,8 +21,10 @@ def check_license_texts(bundle: Path) -> None:
         Path("licenses") / "copilot-sdk-MIT.txt",
         Path("licenses") / "iso4217.txt",
         Path("licenses") / "verapdf-notices.zip",
-        Path("licenses") / "bundle-inventory.zip",
         Path("licenses") / "qtbase-6.10.1-attributions.zip",
+        Path("licenses") / "qtsvg-6.10.1-attributions.zip",
+        Path("licenses") / "qtimageformats-6.10.1-attributions.zip",
+        Path("licenses") / "pyside-setup-6.10.1-attributions.zip",
     ):
         if not (bundle / relative).is_file():
             raise RuntimeError("Bundled license text is missing")
@@ -31,18 +33,15 @@ def check_license_texts(bundle: Path) -> None:
             raise RuntimeError("Bundled veraPDF notices are incomplete")
         if notices.testzip() is not None:
             raise RuntimeError("Bundled veraPDF notices are corrupt")
-    with ZipFile(bundle / "licenses" / "bundle-inventory.zip") as inventory:
-        if "inventory.json" not in inventory.namelist() or inventory.testzip() is not None:
-            raise RuntimeError("Bundled license inventory is incomplete or corrupt")
-    with ZipFile(bundle / "licenses" / "qtbase-6.10.1-attributions.zip") as attributions:
-        required = {
-            "LICENSES/LGPL-3.0-only.txt",
-            "src/3rdparty/harfbuzz-ng/qt_attribution.json",
-        }
-        if not required.issubset(attributions.namelist()):
-            raise RuntimeError("Bundled Qt Base attributions are incomplete")
-        if attributions.testzip() is not None:
-            raise RuntimeError("Bundled Qt Base attributions are corrupt")
+    for component, attribution in (
+        ("qtbase", "src/3rdparty/harfbuzz-ng/qt_attribution.json"),
+        ("qtsvg", "src/svg/qt_attribution.json"),
+        ("qtimageformats", "src/3rdparty/libwebp/qt_attribution.json"),
+        ("pyside-setup", "sources/shiboken6/libshiboken/qt_attribution.json"),
+    ):
+        with ZipFile(bundle / "licenses" / f"{component}-6.10.1-attributions.zip") as archive:
+            if attribution not in archive.namelist() or archive.testzip() is not None:
+                raise RuntimeError("Bundled Qt source attributions are incomplete or corrupt")
 
 
 def smoke_test() -> None:

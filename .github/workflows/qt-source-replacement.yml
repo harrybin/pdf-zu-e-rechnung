@@ -108,7 +108,7 @@ jobs:
           library="$RUNNER_TEMP/qt-build/lib/QtWidgets.framework/Versions/A/QtWidgets"
           test -f "$library"
           otool -L "$library"
-          if otool -L "$library" | grep -F "$RUNNER_TEMP/qt-build/lib/"; then
+          if otool -L "$library" | tail -n +2 | grep -F "$RUNNER_TEMP/qt-build/lib/"; then
             echo 'The modified library refers to the build directory.'
             exit 1
           fi

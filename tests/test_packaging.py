@@ -29,16 +29,21 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
         "META-INF/LICENSE.txt": b"synthetic license",
         "META-INF/NOTICE.txt": b"synthetic notice",
     }))
-    (tmp_path / "licenses" / "bundle-inventory.zip").write_bytes(
-        _zip({"inventory.json": b"{}"})
-    )
-    (tmp_path / "licenses" / "qtbase-6.10.1-attributions.zip").write_bytes(
-        _zip({
-            "LICENSES/LGPL-3.0-only.txt": b"synthetic",
-            "src/3rdparty/harfbuzz-ng/qt_attribution.json": b"{}",
-        })
-    )
+    for component, attribution in (
+        ("qtbase", "src/3rdparty/harfbuzz-ng/qt_attribution.json"),
+        ("qtsvg", "src/svg/qt_attribution.json"),
+        ("qtimageformats", "src/3rdparty/libwebp/qt_attribution.json"),
+        ("pyside-setup", "sources/shiboken6/libshiboken/qt_attribution.json"),
+    ):
+        (tmp_path / "licenses" / f"{component}-6.10.1-attributions.zip").write_bytes(
+            _zip({attribution: b"{}"})
+        )
     check(tmp_path)
+    qt_attributions = tmp_path / "licenses" / "qtsvg-6.10.1-attributions.zip"
+    qt_attributions.write_bytes(_zip({}))
+    with pytest.raises(RuntimeError, match="Qt source attributions are incomplete"):
+        check(tmp_path)
+    qt_attributions.write_bytes(_zip({"src/svg/qt_attribution.json": b"{}"}))
     notices.write_bytes(_zip({"META-INF/LICENSE.txt": b"synthetic license"}))
     with pytest.raises(RuntimeError, match="notices are incomplete"):
         check(tmp_path)
@@ -68,13 +73,8 @@ def test_extract_verapdf_checks_nested_jar_without_running_installer():
 
 
 @pytest.mark.parametrize("valid", [True, False])
-@pytest.mark.parametrize(("platform", "resources"), [
-    ("win32", Path("PDF-zu-E-Rechnung") / "_internal"),
-    ("darwin", Path("PDF-zu-E-Rechnung.app") / "Contents" / "Resources"),
-])
-def test_packaging_requires_and_includes_verified_verapdf(
-    monkeypatch, tmp_path, valid, platform, resources
-):
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path, valid, platform):
     from e_rechnung import cii
 
     relative = "verapdf/bin/cli-1.30.4.jar"
@@ -99,22 +99,15 @@ def test_packaging_requires_and_includes_verified_verapdf(
     monkeypatch.setattr(sys, "platform", platform)
     commands = []
     captured_notices = []
-    copied_inventory = []
 
     def run(command, **kwargs):
         commands.append(command)
-        if "inventory_bundle.py" in command[1]:
-            Path(command[-1]).write_bytes(_zip({"inventory.json": b"{}"}))
-        elif valid:
+        if valid:
             entry = next(arg for arg in command if "verapdf-notices.zip" in arg)
             with ZipFile(Path(entry.rsplit(os.pathsep, 1)[0])) as archive:
                 captured_notices.append({name: archive.read(name) for name in archive.namelist()})
 
     monkeypatch.setattr("subprocess.run", run)
-    monkeypatch.setattr(
-        "shutil.copyfile",
-        lambda source, target: copied_inventory.append((source.read_bytes(), target)),
-    )
     path = Path(__file__).resolve().parents[1] / "scripts" / "package_app.py"
     if not valid:
         with pytest.raises(SystemExit, match="hash mismatch"):
@@ -131,11 +124,6 @@ def test_packaging_requires_and_includes_verified_verapdf(
         "org/example/notices/third-party.txt": b"synthetic third party notice",
         "META-INF/maven/example/pom.properties": b"artifactId=synthetic",
     }]
-    assert copied_inventory[0][1] == (
-        path.parents[1] / "dist" / resources / "licenses" / "bundle-inventory.zip"
-    )
-    with ZipFile(BytesIO(copied_inventory[0][0])) as inventory:
-        assert inventory.read("inventory.json") == b"{}"
 
 
 @pytest.mark.parametrize("entries", [
