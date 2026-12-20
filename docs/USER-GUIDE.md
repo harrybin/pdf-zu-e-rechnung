@@ -1,0 +1,64 @@
+# User guide
+
+[Deutsches Handbuch](HANDBUCH.md) · [Back to the README](../README.md)
+
+The application interface is currently in German; the exact German menu labels are included below.
+
+## Installation
+
+Download the appropriate package from [GitHub Releases](https://github.com/harrybin/pdf-zu-e-rechnung/releases):
+
+- **Windows:** Run the setup. It installs into your user profile without administrator privileges. Start “PDF zu E-Rechnung” from the Start menu.
+- **macOS on Apple Silicon:** Open the DMG and drag the app into Applications. macOS has not yet been functionally accepted.
+
+The packages are not publisher-signed or notarized by Apple. SmartScreen or Gatekeeper may block them; verify the download source.
+
+**Hybrid PDF export** also requires Java, Ghostscript 10.08.1 and a matching local sRGB ICC profile. Validation requires the SHA-256 values specified in the [resource manifest](../src/e_rechnung/resources.json). Missing or incorrect components prevent export. For paths and building from source, see the [technical documentation](TECHNICAL.md#hybrid-pdf-tools).
+
+## Convert an invoice
+
+![Workflow: import a PDF, apply rules, review the values and save](workflow.svg)
+
+1. **Import:** Drop a text-based PDF onto the document list or PDF preview, or choose **PDFs auswählen…** (“Select PDFs”). A new batch replaces the current one; up to 50 PDFs are supported.
+2. **Review:** Select the invoice on the left. The original appears in the center and extracted fields on the right. Matching saved rules are applied automatically, but their values remain suggestions.
+3. **Prepare to save:** Choose **E-Rechnung speichern…** (“Save e-invoice”). Compare the document and values in the preview. First fill in or correct missing and ambiguous required fields in the field list. Check the seller, buyer, date, lines, taxes and totals especially carefully.
+4. **Confirm and save:** After reviewing, confirm the displayed suggestions and choose a local, non-synchronized output folder. A hybrid PDF is created only after the required checks pass. Neither the original nor existing files are overwritten.
+
+Default assumptions and line numbers not evidenced in the PDF are marked and require review. Technical checks are not legal approval.
+
+## Edit and map fields
+
+Select a field, edit its value if necessary and choose **Bestätigen** (“Confirm”). Select multiple fields with Ctrl or Shift to confirm them together. Use a decimal point for numbers and `YYYY-MM-DD` for dates. **Alle eindeutigen Vorschläge bestätigen…** (“Confirm all unambiguous suggestions”) displays the outstanding unambiguous suggestions before confirmation; ambiguous values remain open.
+
+To map a field, drag it onto matching PDF text. Alternatively choose **Feld im PDF zuordnen** (“Map field in PDF”) and click or draw around the relevant text line. For invoice lines, select a cell in a recognized table with stable column headers. Zoom, page navigation, **Einpassen** (“Fit”) and **Legende** (“Legend”) help you compare the document. The legend explains the colored markings.
+
+A manually confirmed value that can be mapped unambiguously to the PDF may be saved automatically as a local layout rule. For line columns, values for all lines must be confirmed unambiguously. Values without unambiguous evidence, suggestions alone and default assumptions are not automatically learned as such rules.
+
+## Reuse rules
+
+Under **Weitere Aktionen** (“More actions”), use **Alle Regeln merken** (“Remember all rules”) or **Ausgewählte Regeln merken** (“Remember selected rules”) to save confirmed mappings. **Zuordnungen & Regeln** (“Mappings & rules”) provides further rule management and import/export. Imported rules are unreviewed: check their suggestions against the original. Rules and versions are stored locally in your user profile.
+
+## Multiple invoices and line items
+
+Use **Datei > Mehrere Hybrid-PDFs freigeben…** (“File > Approve multiple hybrid PDFs”) to select invoices that are already ready for release. Each selected invoice needs at least one fully confirmed line. Add missing lines through **Weitere Aktionen > Position hinzufügen** (“More actions > Add line”). Compare each line and the totals with the original.
+
+## Optional AI mapping
+
+AI mapping is a separate action and is not required for the normal local workflow. After explicit consent, GitHub Copilot receives extracted text from **all inspected PDFs in the loaded batch**, layout and field information and, where supported by the model, page images. Sign-in may be necessary under **Zuordnungen & Regeln > GitHub Copilot anmelden…**. Consent only if transferring this data is permitted. Review and confirm AI suggestions and default assumptions just like other suggestions.
+
+## What is supported
+
+The pilot supports ordinary text-PDF invoices with net-priced lines, two currency decimal places and tax categories **S** or **Z**. A zero tax rate alone does not determine the category. Unsupported cases include OCR/scans, credit notes, cancellations, advance invoices, signed or encrypted PDFs, supporting documents, discounts, surcharges and advance payments. Do not confirm special cases as ordinary invoices.
+
+Limits: 50 MiB and 100 pages per PDF, up to 500 line items and 50 PDFs per batch. Review ambiguous or multi-line items especially carefully. The test baseline is ZUGFeRD 2.5.2 / Factur-X 1.09.2 EN 16931; ZUGFeRD 2.6 / Factur-X 1.10 is not supported. CII XML exported separately through the program interface is **not XRechnung**.
+
+## Troubleshooting
+
+- **No text detected:** Check whether the file is a text-based PDF rather than a scan. OCR is not provided.
+- **Saving is blocked:** Fill in and confirm required fields and at least one complete line. Check the errors and warnings shown in the application.
+- **No hybrid PDF is produced:** Install Java, Ghostscript and an ICC profile as described in the [technical guide](TECHNICAL.md#hybrid-pdf-tools). XML, PDF/A, attachment and fidelity checks must also pass. Image differences require a local page-by-page comparison; differing text prevents publication.
+- **Cloud output folder rejected:** Choose a local, non-synchronized folder. The application cannot detect every form of OS synchronization, so check the location yourself.
+
+## Privacy
+
+Invoice processing, rules and export run locally. Only the explicitly initiated AI mapping transfers data, after consent. Drafts remain in memory; rules and settings are stored in the user profile. Choose local, non-synchronized working and output locations. See [THIRD-PARTY.md](../THIRD-PARTY.md) for third-party notices.
