@@ -29,6 +29,7 @@ def inventory(bundle: Path, output: Path) -> None:
         raise ValueError("Bundle must be a directory and output must be outside it")
 
     files = []
+    links = []
     notices = []
     validator_found = False
     validator_name = Path(manifest()["tools"]["veraPDF"]["local_path"]).name
@@ -39,6 +40,7 @@ def inventory(bundle: Path, output: Path) -> None:
                 target = path.resolve(strict=True)
                 if not target.is_relative_to(bundle):
                     raise ValueError(f"Bundle symlink escapes its root: {relative}")
+                links.append({"path": relative.as_posix(), "target": path.readlink().as_posix()})
             if not path.is_file():
                 continue
             with path.open("rb") as stream:
@@ -66,7 +68,11 @@ def inventory(bundle: Path, output: Path) -> None:
             raise ValueError("Expected bundled veraPDF JAR is missing")
         report.writestr(
             "inventory.json",
-            json.dumps({"files": files, "notices": notices}, indent=2, ensure_ascii=False),
+            json.dumps(
+                {"files": files, "links": links, "notices": notices},
+                indent=2,
+                ensure_ascii=False,
+            ),
         )
 
 

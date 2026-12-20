@@ -2,16 +2,29 @@
 
 import sys
 from hashlib import sha256
+from pathlib import Path
 
 from e_rechnung.cii import manifest
 from e_rechnung.qt_desktop import main
 from e_rechnung.runtime import runtime
 
 
+def check_license_texts(bundle: Path) -> None:
+    for relative in (
+        Path("LICENSE"), Path("THIRD-PARTY.md"),
+        Path("licenses") / "GPL-3.0.txt",
+        Path("licenses") / "LGPL-3.0.txt",
+        Path("licenses") / "MPL-2.0.txt",
+        Path("licenses") / "EUPL-1.2.txt",
+        Path("licenses") / "copilot-sdk-MIT.txt",
+    ):
+        if not (bundle / relative).is_file():
+            raise RuntimeError("Bundled license text is missing")
+
+
 def smoke_test() -> None:
     """Check bundled resources, native dependencies and Qt widgets."""
     from importlib.resources import files
-    from pathlib import Path
 
     import pypdfium2
     from copilot import CopilotClient, RuntimeConnection
@@ -19,10 +32,7 @@ def smoke_test() -> None:
     from PySide6.QtWidgets import QApplication, QWidget
     from saxonche import PySaxonProcessor
 
-    for relative in (Path("LICENSE"), Path("licenses") / "GPL-3.0.txt",
-                     Path("licenses") / "LGPL-3.0.txt"):
-        if not (Path(sys._MEIPASS) / relative).is_file():
-            raise RuntimeError("Bundled license text is missing")
+    check_license_texts(Path(sys._MEIPASS))
     for _, relative, expected in manifest()["assets"].values():
         if sha256((runtime() / relative).read_bytes()).hexdigest() != expected:
             raise RuntimeError("Bundled validation resource hash mismatch")

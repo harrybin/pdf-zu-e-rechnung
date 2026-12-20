@@ -53,3 +53,33 @@ def test_inventory_rejects_bundle_without_validator(tmp_path):
     (bundle / "application.exe").write_bytes(b"synthetic executable")
     with pytest.raises(ValueError, match="veraPDF"):
         inventory(bundle, tmp_path / "report.zip")
+
+
+def test_inventory_rejects_link_outside_bundle(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"synthetic")
+    try:
+        (bundle / "link").symlink_to(outside)
+    except OSError:
+        pytest.skip("Symlink creation unavailable")
+    with pytest.raises(ValueError, match="escapes"):
+        inventory(bundle, tmp_path / "report.zip")
+
+
+def test_inventory_records_internal_link(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    with ZipFile(bundle / "cli-1.30.4.jar", "w") as archive:
+        archive.writestr("META-INF/LICENSE", b"synthetic notice")
+    (bundle / "library").write_bytes(b"synthetic")
+    try:
+        (bundle / "link").symlink_to("library")
+    except OSError:
+        pytest.skip("Symlink creation unavailable")
+    output = tmp_path / "report.zip"
+    inventory(bundle, output)
+    with ZipFile(output) as report:
+        data = json.loads(report.read("inventory.json"))
+    assert data["links"] == [{"path": "link", "target": "library"}]

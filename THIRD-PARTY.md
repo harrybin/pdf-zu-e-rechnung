@@ -43,14 +43,26 @@ CI records a hash inventory and extracts available license evidence from each bu
 as a temporary artifact. That evidence is for inspection; it is not a complete license notice package,
 does not identify every component inside a binary, and does not establish redistribution compliance.
 
-The Windows bundle inspected before adding `licenses/` includes the veraPDF JAR's embedded
-notices and dependency metadata, but its PySide6 and Shiboken metadata contained only the
-commercial-license reference. Their source availability, third-party notices and replacement
-with compatible modified libraries remain unverified. Rebuilt Windows and macOS bundles require
-a separate inventory and replacement test.
+The `licenses/` directory also contains unmodified license texts from the versioned upstream
+[veraPDF applications release](https://github.com/veraPDF/veraPDF-apps/blob/v1.30.4/LICENSE.MPL),
+[CEN validation release](https://github.com/ConnectingEurope/eInvoicing-EN16931/blob/validation-1.3.17/LICENSE.txt)
+and [Copilot SDK release](https://github.com/github/copilot-sdk/blob/v2.0.12/LICENSE).
+Their inclusion does not resolve the remaining component-specific notices or source obligations.
 
-The inspected Windows bundle contained Qt Core, Gui, Network, Svg and Widgets libraries,
+The inspected 0.3.0 CI bundles each contained metadata for 39 Python distributions and the
+veraPDF JAR's embedded notices and Maven metadata. The Windows PySide6 and Shiboken metadata
+contained only a commercial-license reference; the inspected macOS wheel metadata did not
+include their license files. The inspected builds also lacked wheel-supplied license files for
+SaxonC-HE, the Copilot SDK and iso4217. The source-versioned Copilot SDK license has since been
+added to `licenses/`; the remaining missing evidence and native dependencies still need review.
+Source availability, complete third-party notices and replacement with compatible modified
+libraries remain unverified.
+
+The Windows CI bundle inspected for the 0.3.0 preparation contained Qt Core, Gui, Network, Svg and Widgets libraries,
 PySide6 and Shiboken bindings, Microsoft runtime libraries and `opengl32sw.dll`. Its Qt plugins
 included platform, image-format, icon-engine, TLS, network-information, style and input plugins.
-This inventory identifies components to review; it does not establish their complete notices
-or the licenses of their embedded dependencies.
+The macOS CI bundle contained Qt Core, DBus, Gui, Network, Svg and Widgets frameworks, PySide6 and
+Shiboken bindings, and platform, image-format, icon-engine, TLS, network-information, style and input
+plugins. Both builds contained the pinned veraPDF JAR and Python distribution metadata. These
+inventories identify components to review; they do not establish complete notices or the licenses
+of embedded dependencies.
