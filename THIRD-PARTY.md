@@ -43,6 +43,11 @@ CI records a hash inventory and extracts available license evidence from each bu
 as a temporary artifact. That evidence is for inspection; it is not a complete license notice package,
 does not identify every component inside a binary, and does not establish redistribution compliance.
 
+For easier access, packaging also copies the license and notice files embedded in the verified
+veraPDF JAR to `licenses/verapdf-notices.zip`, preserving their paths within the JAR. This
+archive contains only notices supplied inside that JAR, not necessarily every notice or source
+required for veraPDF and its dependencies. The release remains blocked pending that review.
+
 The `licenses/` directory also contains the [Apache-2.0 license text](https://www.apache.org/licenses/LICENSE-2.0.txt)
 and unmodified license texts from the versioned upstream
 [veraPDF applications release](https://github.com/veraPDF/veraPDF-apps/blob/v1.30.4/LICENSE.MPL),

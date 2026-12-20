@@ -23,7 +23,16 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("synthetic license", encoding="utf-8")
+    notices = tmp_path / "licenses" / "verapdf-notices.zip"
+    notices.write_bytes(_zip({
+        "META-INF/LICENSE.txt": b"synthetic license",
+        "META-INF/NOTICE.txt": b"synthetic notice",
+    }))
     check(tmp_path)
+    notices.write_bytes(_zip({"META-INF/LICENSE.txt": b"synthetic license"}))
+    with pytest.raises(RuntimeError, match="notices are incomplete"):
+        check(tmp_path)
+    notices.unlink()
     (tmp_path / "licenses" / "MPL-2.0.txt").unlink()
     with pytest.raises(RuntimeError, match="license text is missing"):
         check(tmp_path)
@@ -55,18 +64,33 @@ def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path,
     relative = "verapdf/bin/cli-1.30.4.jar"
     jar = tmp_path / relative
     jar.parent.mkdir(parents=True)
-    jar.write_bytes(b"synthetic validator" if valid else b"altered validator")
+    jar_bytes = _zip({
+        "META-INF/LICENSE.txt": b"synthetic license",
+        "META-INF/NOTICE.txt": b"synthetic notice",
+        "org/example/notices/third-party.txt": b"synthetic third party notice",
+        "org/example/LicenseException.class": b"not a notice",
+    })
+    jar.write_bytes(jar_bytes if valid else b"altered validator")
     monkeypatch.setattr(cii, "manifest", lambda: {
         "assets": {},
         "tools": {"veraPDF": {
             "local_path": relative,
-            "sha256": sha256(b"synthetic validator").hexdigest(),
+            "sha256": sha256(jar_bytes).hexdigest(),
         }},
     })
     monkeypatch.setattr(sys, "argv", ["package_app.py", "--resources", str(tmp_path)])
     monkeypatch.setattr(sys, "platform", "win32")
     commands = []
-    monkeypatch.setattr("subprocess.run", lambda command, **kwargs: commands.append(command))
+    captured_notices = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if valid:
+            entry = next(arg for arg in command if "verapdf-notices.zip" in arg)
+            with ZipFile(Path(entry.rsplit(os.pathsep, 1)[0])) as archive:
+                captured_notices.append({name: archive.read(name) for name in archive.namelist()})
+
+    monkeypatch.setattr("subprocess.run", run)
     path = Path(__file__).resolve().parents[1] / "scripts" / "package_app.py"
     if not valid:
         with pytest.raises(SystemExit, match="hash mismatch"):
@@ -77,3 +101,26 @@ def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path,
     assert f"{path.parents[1] / 'LICENSE'}{os.pathsep}." in commands[0]
     assert f"{path.parents[1] / 'licenses'}{os.pathsep}licenses" in commands[0]
     assert f"{jar.resolve()}{os.pathsep}{Path('.runtime') / 'verapdf' / 'bin'}" in commands[0]
+    assert captured_notices == [{
+        "META-INF/LICENSE.txt": b"synthetic license",
+        "META-INF/NOTICE.txt": b"synthetic notice",
+        "org/example/notices/third-party.txt": b"synthetic third party notice",
+    }]
+
+
+@pytest.mark.parametrize("entries", [
+    {"META-INF/LICENSE.txt": b"license"},
+    {
+        "META-INF/LICENSE.txt": b"license",
+        "META-INF/NOTICE.txt": b"notice",
+        "notices/../outside.txt": b"unsafe",
+    },
+])
+def test_packaging_rejects_missing_or_unsafe_verapdf_notices(tmp_path, entries):
+    collect = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "scripts" / "package_app.py")
+    )["collect_verapdf_notices"]
+    jar = tmp_path / "validator.jar"
+    jar.write_bytes(_zip(entries))
+    with pytest.raises(ValueError):
+        collect(jar, tmp_path / "notices.zip")

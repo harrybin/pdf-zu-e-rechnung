@@ -3,6 +3,7 @@
 import sys
 from hashlib import sha256
 from pathlib import Path
+from zipfile import ZipFile
 
 from e_rechnung.cii import manifest
 from e_rechnung.qt_desktop import main
@@ -18,9 +19,15 @@ def check_license_texts(bundle: Path) -> None:
         Path("licenses") / "MPL-2.0.txt",
         Path("licenses") / "EUPL-1.2.txt",
         Path("licenses") / "copilot-sdk-MIT.txt",
+        Path("licenses") / "verapdf-notices.zip",
     ):
         if not (bundle / relative).is_file():
             raise RuntimeError("Bundled license text is missing")
+    with ZipFile(bundle / "licenses" / "verapdf-notices.zip") as notices:
+        if not {"META-INF/LICENSE.txt", "META-INF/NOTICE.txt"}.issubset(notices.namelist()):
+            raise RuntimeError("Bundled veraPDF notices are incomplete")
+        if notices.testzip() is not None:
+            raise RuntimeError("Bundled veraPDF notices are corrupt")
 
 
 def smoke_test() -> None:

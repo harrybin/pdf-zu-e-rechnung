@@ -1,0 +1,65 @@
+name: Qt source replacement
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/qt-source-replacement.yml
+      - scripts/package_app.py
+      - scripts/desktop_entry.py
+      - src/e_rechnung/resources.json
+      - uv.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: "0.9.3"
+      - run: uv sync --locked --group build
+      - run: uv run --offline --locked python scripts/install_validation.py
+      - run: uv run --offline --locked --group build python scripts/package_app.py
+      - name: Check original application
+        run: QT_QPA_PLATFORM=offscreen dist/PDF-zu-E-Rechnung.app/Contents/MacOS/PDF-zu-E-Rechnung --packaging-smoke-test
+      - name: Build a modified Qt Widgets library
+        run: |
+          archive="$RUNNER_TEMP/qtbase-src.tar.xz"
+          curl --fail --location --retry 2 --silent --show-error \
+            'https://download.qt.io/archive/qt/6.10/6.10.1/submodules/qtbase-everywhere-src-6.10.1.tar.xz' \
+            -o "$archive"
+          echo '5a6226f7e23db51fdc3223121eba53f3f5447cf0cc4d6cb82a3a2df7a65d265d  '"$archive" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+          source="$RUNNER_TEMP/qtbase-everywhere-src-6.10.1"
+          python -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); s = p.read_text(); old = "QWidget::QWidget(QWidget *parent, Qt::WindowFlags f)\n    : QWidget(*new QWidgetPrivate, parent, f)\n{\n}"; new = old.replace("{\n}", "{\n    qWarning(\"QT_SOURCE_REPLACEMENT_TEST\");\n}"); assert s.count(old) == 1; p.write_text(s.replace(old, new), encoding="utf-8")' "$source/src/widgets/kernel/qwidget.cpp"
+          mkdir "$RUNNER_TEMP/qt-build"
+          cd "$RUNNER_TEMP/qt-build"
+          "$source/configure" -opensource -confirm-license -release -nomake examples -nomake tests
+          cmake --build . --target Widgets --parallel 3
+      - name: Verify the modified library is loaded
+        run: |
+          app="$RUNNER_TEMP/replacement.app"
+          ditto 'dist/PDF-zu-E-Rechnung.app' "$app"
+          target="$app/Contents/Frameworks/PySide6/Qt/lib/QtWidgets.framework/Versions/A/QtWidgets"
+          library="$RUNNER_TEMP/qt-build/lib/QtWidgets.framework/Versions/A/QtWidgets"
+          test -f "$library"
+          cp "$library" "$target"
+          log="$RUNNER_TEMP/qt-replacement.log"
+          QT_QPA_PLATFORM=offscreen DYLD_PRINT_LIBRARIES=1 \
+            uv run --offline --locked python -c \
+            'import subprocess, sys; subprocess.run([sys.argv[1], "--packaging-smoke-test"], check=True, timeout=60)' \
+            "$app/Contents/MacOS/PDF-zu-E-Rechnung" >"$log" 2>&1 || { cat "$log"; exit 1; }
+          grep -F 'QT_SOURCE_REPLACEMENT_TEST' "$log"
+          grep -F "$target" "$log"
+          if grep -F "$RUNNER_TEMP/qt-build/lib/" "$log"; then
+            echo 'The application loaded a Qt library from the build directory.'
+            exit 1
+          fi
