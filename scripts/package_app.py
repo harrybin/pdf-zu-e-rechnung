@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from hashlib import sha256
@@ -23,7 +24,9 @@ def collect_verapdf_notices(jar: Path, output: Path) -> None:
             selected = (
                 len(parts) == 2 and parts[0] == "meta-inf"
                 and name.startswith(("license", "notice"))
-            ) or "notices" in parts
+            ) or "notices" in parts or (
+                parts[:2] == ("meta-inf", "maven") and name in ("pom.xml", "pom.properties")
+            )
             if entry.is_dir() or not selected:
                 continue
             if path.is_absolute() or ".." in path.parts or "\\" in entry.filename:
@@ -84,6 +87,18 @@ def main() -> None:
         command.extend(["--add-data", f"{notices}{os.pathsep}licenses"])
         command.append(str(root / "scripts" / "desktop_entry.py"))
         subprocess.run(command, cwd=root, check=True)
+        bundle = root / "dist" / (
+            "PDF-zu-E-Rechnung.app" if sys.platform == "darwin" else "PDF-zu-E-Rechnung"
+        )
+        inventory = Path(temporary) / "bundle-inventory.zip"
+        subprocess.run(
+            [sys.executable, str(root / "scripts" / "inventory_bundle.py"),
+             str(bundle), str(inventory)],
+            cwd=root,
+            check=True,
+        )
+        resources = bundle / ("Contents/Resources" if sys.platform == "darwin" else "_internal")
+        shutil.copyfile(inventory, resources / "licenses" / inventory.name)
 
 
 if __name__ == "__main__":

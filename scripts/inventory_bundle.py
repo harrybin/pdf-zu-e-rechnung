@@ -12,6 +12,8 @@ from e_rechnung.cii import manifest
 def is_notice(path: Path) -> bool:
     name = path.name.lower()
     parts = tuple(part.lower() for part in path.parts)
+    if path.suffix.lower() == ".class":
+        return False
     return (
         name.startswith(("license", "licence", "copying", "notice", "copyright"))
         or name == "third-party.md"
@@ -73,6 +75,12 @@ def inventory(bundle: Path, output: Path) -> None:
                 indent=2,
                 ensure_ascii=False,
             ),
+        )
+        report.writestr(
+            "INDEX.txt",
+            "Evidence only; this archive is not a complete license notice package.\n"
+            "Each line maps an archive entry to its original location in the bundle or JAR.\n\n"
+            + "".join(f"{item['archive_path']}\t{item['path']}\n" for item in notices),
         )
 
 

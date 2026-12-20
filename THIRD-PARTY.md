@@ -38,15 +38,36 @@ Versioned upstream source starting points are [Qt 6.10.1](https://download.qt.io
 [veraPDF library 1.30.4](https://github.com/veraPDF/veraPDF-library/tree/v1.30.4).
 These links are starting points, not proof that all corresponding sources for the shipped binaries
 and their dependencies have been identified or made available under the applicable terms.
+The [Qt Base 6.10.1 source archive](https://download.qt.io/archive/qt/6.10/6.10.1/submodules/qtbase-everywhere-src-6.10.1.tar.xz)
+used for replacement testing has SHA-256
+`5a6226f7e23db51fdc3223121eba53f3f5447cf0cc4d6cb82a3a2df7a65d265d`.
+`licenses/qtbase-6.10.1-attributions.zip` contains its upstream attribution records,
+their referenced license files and its `LICENSES/` directory. It can be regenerated
+offline using `scripts/create_qt_attributions.py` with the verified source archive.
+This material is deliberately overinclusive: it describes the Qt Base source tree,
+not the components proven to be present in either shipped PySide wheel, and does not
+cover other Qt modules or establish a complete notice package.
+
+For the bundled SaxonC-HE 13.1.1, Saxonica identifies SaxonJ 13.1 and GraalVM Community
+Edition 25.0.1 as build inputs. The official
+[Saxon-HE 13.1 release](https://github.com/Saxonica/Saxon-HE/releases/tag/SaxonHE13-1)
+includes `saxon13-1source.zip` (SHA-256
+`2c9ff507ec9ec8b7864d3e0cdb6d60eb5d48bd7aa772153b0594063b744bc00d`).
+That archive contains Java source but no C, C++, header or Cython files. The corresponding
+source and notices for the SaxonC/Python interface and all native-image components have not
+been established; the Java source link alone does not close that review.
 
 CI records a hash inventory and extracts available license evidence from each built platform bundle
-as a temporary artifact. That evidence is for inspection; it is not a complete license notice package,
-does not identify every component inside a binary, and does not establish redistribution compliance.
+as a temporary artifact. Packaging also places a platform-specific copy at
+`licenses/bundle-inventory.zip`; its `INDEX.txt` maps extracted evidence to its original paths.
+That evidence is for inspection; it is not a complete license notice package, does not identify
+every component inside a binary, and does not establish redistribution compliance.
 
-For easier access, packaging also copies the license and notice files embedded in the verified
-veraPDF JAR to `licenses/verapdf-notices.zip`, preserving their paths within the JAR. This
-archive contains only notices supplied inside that JAR, not necessarily every notice or source
-required for veraPDF and its dependencies. The release remains blocked pending that review.
+For easier access, packaging also copies the license and notice files and Maven component
+metadata embedded in the verified veraPDF JAR to `licenses/verapdf-notices.zip`, preserving
+their paths within the JAR. This archive contains only evidence supplied inside that JAR,
+not necessarily every notice or source required for veraPDF and its dependencies. The
+release remains blocked pending that review.
 
 The `licenses/` directory also contains the [Apache-2.0 license text](https://www.apache.org/licenses/LICENSE-2.0.txt)
 and unmodified license texts from the versioned upstream
@@ -60,7 +81,9 @@ veraPDF JAR's embedded notices and Maven metadata. The Windows PySide6 and Shibo
 contained only a commercial-license reference; the inspected macOS wheel metadata did not
 include their license files. The inspected builds also lacked wheel-supplied license files for
 SaxonC-HE, the Copilot SDK and iso4217. The source-versioned Copilot SDK license has since been
-added to `licenses/`; the remaining missing evidence and native dependencies still need review.
+added to `licenses/`. An iso4217 attribution based on the 1.16.20260101 source distribution
+metadata has also been added; the source archive does not include a separate license file.
+SaxonC-HE and native dependencies still need review.
 Source availability, complete third-party notices and replacement with compatible modified
 libraries remain unverified.
 
@@ -83,3 +106,6 @@ On the macOS ARM64 CI runner, the same smoke test passed after replacing Qt Widg
 an isolated copy of the app with a different official Qt 6.10.1 SDK build. This does
 not demonstrate replacement with a recipient-modified build, compatibility of other
 Qt components, or behavior on macOS Intel or a separately signed distribution.
+An initial source-modified Qt Widgets build compiled successfully but failed the macOS
+smoke test because it also loaded Qt Core and Gui from its build directory, alongside
+the bundled copies. A compatible source-modified replacement remains to be demonstrated.

@@ -14,6 +14,60 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: "0.9.3"
+      - run: uv sync --locked --group build
+      - run: uv run --offline --locked python scripts\install_validation.py
+      - run: uv run --offline --locked --group build python scripts\package_app.py
+      - name: Check original application
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath '.\dist\PDF-zu-E-Rechnung\PDF-zu-E-Rechnung.exe' -ArgumentList '--packaging-smoke-test' -PassThru
+          if (-not $process.WaitForExit(60000)) { Stop-Process -Id $process.Id; throw 'App self-test timed out' }
+          if ($process.ExitCode -ne 0) { throw "App self-test failed: $($process.ExitCode)" }
+      - name: Build a modified Qt Widgets library
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'qtbase-src.tar.xz'
+          Invoke-WebRequest 'https://download.qt.io/archive/qt/6.10/6.10.1/submodules/qtbase-everywhere-src-6.10.1.tar.xz' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '5a6226f7e23db51fdc3223121eba53f3f5447cf0cc4d6cb82a3a2df7a65d265d') { throw 'Qt source hash mismatch' }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:QT_SOURCE = Join-Path $env:RUNNER_TEMP 'qtbase-everywhere-src-6.10.1'
+          $file = Join-Path $env:QT_SOURCE 'src\widgets\kernel\qwidget.cpp'
+          $contents = [IO.File]::ReadAllText($file)
+          $old = "QWidget::QWidget(QWidget *parent, Qt::WindowFlags f)`n    : QWidget(*new QWidgetPrivate, parent, f)`n{`n}"
+          $new = $old.Replace("{`n}", "{`n    qWarning(`"QT_SOURCE_REPLACEMENT_TEST`");`n}")
+          if ([regex]::Matches($contents, [regex]::Escape($old)).Count -ne 1) { throw 'Expected Qt constructor was not found exactly once' }
+          [IO.File]::WriteAllText($file, $contents.Replace($old, $new), [Text.UTF8Encoding]::new($false))
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $env:VS_INSTALL = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $env:VS_INSTALL) { throw 'Visual C++ build tools not found' }
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\qt-build" | Out-Null
+          & $env:ComSpec /c 'call "%VS_INSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul && cd /d "%RUNNER_TEMP%\qt-build" && call "%QT_SOURCE%\configure.bat" -opensource -confirm-license -release -nomake examples -nomake tests && cmake --build . --target Widgets --parallel 3'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the modified library is loaded
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'replacement'
+          Copy-Item -Recurse 'dist\PDF-zu-E-Rechnung' $app
+          $library = Join-Path $env:RUNNER_TEMP 'qt-build\bin\Qt6Widgets.dll'
+          if (-not (Test-Path -LiteralPath $library)) { throw 'Modified Qt Widgets library is missing' }
+          Copy-Item -LiteralPath $library -Destination "$app\_internal\PySide6\Qt6Widgets.dll" -Force
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:QT_FORCE_STDERR_LOGGING = '1'
+          uv run --offline --locked python -c 'import subprocess,sys; p=subprocess.run([sys.argv[1],"--packaging-smoke-test"],capture_output=True,timeout=60); sys.stderr.buffer.write(p.stderr); assert p.returncode == 0 and b"QT_SOURCE_REPLACEMENT_TEST" in p.stderr' "$app\PDF-zu-E-Rechnung.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   macos:
     runs-on: macos-15
     timeout-minutes: 90
@@ -42,7 +96,9 @@ jobs:
           python -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); s = p.read_text(); old = "QWidget::QWidget(QWidget *parent, Qt::WindowFlags f)\n    : QWidget(*new QWidgetPrivate, parent, f)\n{\n}"; new = old.replace("{\n}", "{\n    qWarning(\"QT_SOURCE_REPLACEMENT_TEST\");\n}"); assert s.count(old) == 1; p.write_text(s.replace(old, new), encoding="utf-8")' "$source/src/widgets/kernel/qwidget.cpp"
           mkdir "$RUNNER_TEMP/qt-build"
           cd "$RUNNER_TEMP/qt-build"
-          "$source/configure" -opensource -confirm-license -release -nomake examples -nomake tests
+          "$source/configure" -opensource -confirm-license -release -nomake examples -nomake tests \
+            -prefix "$RUNNER_TEMP/qt-install" -- \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON
           cmake --build . --target Widgets --parallel 3
       - name: Verify the modified library is loaded
         run: |
@@ -51,6 +107,11 @@ jobs:
           target="$app/Contents/Frameworks/PySide6/Qt/lib/QtWidgets.framework/Versions/A/QtWidgets"
           library="$RUNNER_TEMP/qt-build/lib/QtWidgets.framework/Versions/A/QtWidgets"
           test -f "$library"
+          otool -L "$library"
+          if otool -L "$library" | grep -F "$RUNNER_TEMP/qt-build/lib/"; then
+            echo 'The modified library refers to the build directory.'
+            exit 1
+          fi
           cp "$library" "$target"
           log="$RUNNER_TEMP/qt-replacement.log"
           QT_QPA_PLATFORM=offscreen DYLD_PRINT_LIBRARIES=1 \

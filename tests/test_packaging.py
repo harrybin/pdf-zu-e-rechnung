@@ -19,6 +19,7 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
         Path("licenses") / "LGPL-3.0.txt", Path("licenses") / "Apache-2.0.txt",
         Path("licenses") / "MPL-2.0.txt",
         Path("licenses") / "EUPL-1.2.txt", Path("licenses") / "copilot-sdk-MIT.txt",
+        Path("licenses") / "iso4217.txt",
     ):
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -28,6 +29,15 @@ def test_packaging_smoke_check_rejects_missing_license(tmp_path):
         "META-INF/LICENSE.txt": b"synthetic license",
         "META-INF/NOTICE.txt": b"synthetic notice",
     }))
+    (tmp_path / "licenses" / "bundle-inventory.zip").write_bytes(
+        _zip({"inventory.json": b"{}"})
+    )
+    (tmp_path / "licenses" / "qtbase-6.10.1-attributions.zip").write_bytes(
+        _zip({
+            "LICENSES/LGPL-3.0-only.txt": b"synthetic",
+            "src/3rdparty/harfbuzz-ng/qt_attribution.json": b"{}",
+        })
+    )
     check(tmp_path)
     notices.write_bytes(_zip({"META-INF/LICENSE.txt": b"synthetic license"}))
     with pytest.raises(RuntimeError, match="notices are incomplete"):
@@ -58,7 +68,13 @@ def test_extract_verapdf_checks_nested_jar_without_running_installer():
 
 
 @pytest.mark.parametrize("valid", [True, False])
-def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path, valid):
+@pytest.mark.parametrize(("platform", "resources"), [
+    ("win32", Path("PDF-zu-E-Rechnung") / "_internal"),
+    ("darwin", Path("PDF-zu-E-Rechnung.app") / "Contents" / "Resources"),
+])
+def test_packaging_requires_and_includes_verified_verapdf(
+    monkeypatch, tmp_path, valid, platform, resources
+):
     from e_rechnung import cii
 
     relative = "verapdf/bin/cli-1.30.4.jar"
@@ -68,6 +84,7 @@ def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path,
         "META-INF/LICENSE.txt": b"synthetic license",
         "META-INF/NOTICE.txt": b"synthetic notice",
         "org/example/notices/third-party.txt": b"synthetic third party notice",
+        "META-INF/maven/example/pom.properties": b"artifactId=synthetic",
         "org/example/LicenseException.class": b"not a notice",
     })
     jar.write_bytes(jar_bytes if valid else b"altered validator")
@@ -79,18 +96,25 @@ def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path,
         }},
     })
     monkeypatch.setattr(sys, "argv", ["package_app.py", "--resources", str(tmp_path)])
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", platform)
     commands = []
     captured_notices = []
+    copied_inventory = []
 
     def run(command, **kwargs):
         commands.append(command)
-        if valid:
+        if "inventory_bundle.py" in command[1]:
+            Path(command[-1]).write_bytes(_zip({"inventory.json": b"{}"}))
+        elif valid:
             entry = next(arg for arg in command if "verapdf-notices.zip" in arg)
             with ZipFile(Path(entry.rsplit(os.pathsep, 1)[0])) as archive:
                 captured_notices.append({name: archive.read(name) for name in archive.namelist()})
 
     monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(
+        "shutil.copyfile",
+        lambda source, target: copied_inventory.append((source.read_bytes(), target)),
+    )
     path = Path(__file__).resolve().parents[1] / "scripts" / "package_app.py"
     if not valid:
         with pytest.raises(SystemExit, match="hash mismatch"):
@@ -105,7 +129,13 @@ def test_packaging_requires_and_includes_verified_verapdf(monkeypatch, tmp_path,
         "META-INF/LICENSE.txt": b"synthetic license",
         "META-INF/NOTICE.txt": b"synthetic notice",
         "org/example/notices/third-party.txt": b"synthetic third party notice",
+        "META-INF/maven/example/pom.properties": b"artifactId=synthetic",
     }]
+    assert copied_inventory[0][1] == (
+        path.parents[1] / "dist" / resources / "licenses" / "bundle-inventory.zip"
+    )
+    with ZipFile(BytesIO(copied_inventory[0][0])) as inventory:
+        assert inventory.read("inventory.json") == b"{}"
 
 
 @pytest.mark.parametrize("entries", [

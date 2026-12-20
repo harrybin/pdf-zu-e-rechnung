@@ -1,0 +1,5 @@
+iso4217 1.16.20260101
+Author: Hong Minhee
+License: Public Domain (as stated in the source distribution metadata)
+Source: https://pypi.org/project/iso4217/1.16.20260101/#files
+Source archive SHA-256: 6a5afba6acb01cad8045f81e2b96f6adbea04f0c524ae21f317ac4ca11c3bdd6
