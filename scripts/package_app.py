@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import runpy
 import subprocess
 import sys
 from hashlib import sha256
@@ -10,6 +11,10 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from e_rechnung.cii import manifest
+
+collect_python_notices = runpy.run_path(
+    str(Path(__file__).with_name("create_python_notices.py"))
+)["collect_notices"]
 
 
 def collect_verapdf_notices(jar: Path, output: Path) -> None:
@@ -81,9 +86,13 @@ def main() -> None:
     destination = Path(".runtime") / Path(tool["local_path"]).parent
     command.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
     with TemporaryDirectory() as temporary:
-        notices = Path(temporary) / "verapdf-notices.zip"
+        temporary_path = Path(temporary)
+        notices = temporary_path / "verapdf-notices.zip"
+        package_notices = temporary_path / "python-package-notices.zip"
         collect_verapdf_notices(source, notices)
+        collect_python_notices(root, package_notices)
         command.extend(["--add-data", f"{notices}{os.pathsep}licenses"])
+        command.extend(["--add-data", f"{package_notices}{os.pathsep}licenses"])
         command.append(str(root / "scripts" / "desktop_entry.py"))
         subprocess.run(command, cwd=root, check=True)
 

@@ -21,6 +21,8 @@ def check_license_texts(bundle: Path) -> None:
         Path("licenses") / "copilot-sdk-MIT.txt",
         Path("licenses") / "iso4217.txt",
         Path("licenses") / "verapdf-notices.zip",
+        Path("licenses") / "python-package-notices.zip",
+        Path("licenses") / "saxonche-13.1.1-source.zip",
         Path("licenses") / "qtbase-6.10.1-attributions.zip",
         Path("licenses") / "qtsvg-6.10.1-attributions.zip",
         Path("licenses") / "qtimageformats-6.10.1-attributions.zip",
@@ -33,6 +35,29 @@ def check_license_texts(bundle: Path) -> None:
             raise RuntimeError("Bundled veraPDF notices are incomplete")
         if notices.testzip() is not None:
             raise RuntimeError("Bundled veraPDF notices are corrupt")
+    with ZipFile(bundle / "licenses" / "saxonche-13.1.1-source.zip") as sources:
+        required_sources = {
+            "SOURCE-INDEX.txt",
+            "Saxon-HE/source/saxon13-1source.zip",
+            "Saxon-HE/notices/LICENSE.txt",
+            "SaxonC-Python-Windows/saxonc/saxonc.cpp",
+            "SaxonC-Python-macOS-ARM64/saxonc/saxonc.cpp",
+        }
+        if not required_sources.issubset(sources.namelist()):
+            raise RuntimeError("Bundled SaxonC source evidence is incomplete")
+        if sources.testzip() is not None:
+            raise RuntimeError("Bundled SaxonC source evidence is corrupt")
+    with ZipFile(bundle / "licenses" / "python-package-notices.zip") as notices:
+        required_metadata = {
+            "python/lxml/6.1.1/lxml-6.1.1.dist-info/METADATA",
+            "python/pypdfium2/5.15.2/pypdfium2-5.15.2.dist-info/METADATA",
+            "python/saxonche/13.1.1/saxonche-13.1.1.dist-info/METADATA",
+            "INDEX.txt",
+        }
+        if not required_metadata.issubset(notices.namelist()):
+            raise RuntimeError("Bundled Python dependency notices are incomplete")
+        if notices.testzip() is not None:
+            raise RuntimeError("Bundled Python dependency notices are corrupt")
     for component, attribution in (
         ("qtbase", "src/3rdparty/harfbuzz-ng/qt_attribution.json"),
         ("qtsvg", "src/svg/qt_attribution.json"),
