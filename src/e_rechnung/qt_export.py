@@ -9,7 +9,7 @@ from threading import Event
 from .batch import Canceled, Document, State, check_canceled
 from .cii import XmlValidator
 from .invoice import InvoiceError
-from .pdf import PdfTools, VisualReview, export
+from .pdf import ChooseOutputName, OutputNameCanceled, PdfTools, VisualReview, export
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ def export_documents(
     cancel: Event,
     notify: Callable[[int], None],
     review: VisualReview,
+    choose_name: ChooseOutputName | None = None,
 ) -> ExportSummary:
     """Run the existing fail-closed export separately for each approved document."""
     succeeded = failed = canceled = 0
@@ -59,7 +60,7 @@ def export_documents(
             result = export(
                 doc.source, doc.draft, destination, validator, tools=tools,
                 xml_only=xml_only, work_directory=work, progress=progress,
-                check_cancel=lambda: check_canceled(cancel), review=review,
+                check_cancel=lambda: check_canceled(cancel), review=review, choose_name=choose_name,
             )
             doc.state = State.EXPORTED
             succeeded += 1
@@ -68,7 +69,7 @@ def export_documents(
             if warnings:
                 doc.xml = "bestanden mit Warnungen"
                 doc.message += f" · Warnungen: {', '.join(warnings[:8])}"
-        except Canceled:
+        except (Canceled, OutputNameCanceled):
             doc.state, doc.message = State.CANCELED, "Abgebrochen; keine neue Datei."
             canceled += 1
         except InvoiceError as exc:

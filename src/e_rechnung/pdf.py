@@ -19,7 +19,7 @@ from threading import Lock
 import pypdfium2 as pdfium
 import pdfplumber
 from facturx import generate_from_file
-from PIL import Image
+from PIL import Image, ImageChops
 from pdfminer.pdfparser import PDFSyntaxError
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
@@ -34,6 +34,15 @@ MAX_RENDER_PIXELS = 18_000_000
 _PDFIUM = Lock()
 Progress = Callable[[str], None]
 VisualReview = Callable[[Path, Path, int], bool]
+ChooseOutputName = Callable[[Path], str | None]
+
+
+class OutputExists(InvoiceError):
+    """The output name collides with an existing file."""
+
+
+class OutputNameCanceled(InvoiceError):
+    """The user declined to choose an alternative output name."""
 
 # Vendor diagnostics can contain paths, invoice fields and PDF content.
 for _logger in ("factur-x", "facturx", "pypdf", "pdfminer"):
@@ -417,7 +426,7 @@ def check_attachment(path: Path, expected: bytes) -> None:
         raise InvoiceError("Hybrid: PDF-Anlage oder Metadaten fehlen oder sind ungültig.") from exc
 
 
-def _pages(path: Path) -> Iterator[tuple[str, tuple[int, int, str]]]:
+def _pages(path: Path) -> Iterator[tuple[str, Image.Image]]:
     with pdfplumber.open(path, strict_metadata=False) as text_document, pdfium.PdfDocument(path) as document:
         if not 1 <= len(document) <= MAX_PAGES or len(text_document.pages) != len(document):
             raise InvoiceError("Hybrid: Unerwartete Seitenzahl.")
@@ -428,13 +437,34 @@ def _pages(path: Path) -> Iterator[tuple[str, tuple[int, int, str]]]:
                 if width <= 0 or height <= 0 or width * height * 4 > MAX_RENDER_PIXELS:
                     raise InvoiceError("Hybrid: Seite zu groß für den 144-DPI-Vergleich.")
                 with closing(page.render(scale=2, rev_byteorder=True)) as bitmap:
-                    image = bitmap.to_pil()
-                    yield normalized, (*image.size, sha256(image.tobytes()).hexdigest())
+                    with bitmap.to_pil().convert("RGB") as image:
+                        yield normalized, image
 
 
-def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tuple[bool, int]:
+def _compare_images(first: Image.Image, second: Image.Image) -> str:
+    if first.size != second.size or first.mode != "RGB" or second.mode != "RGB":
+        return "abweichend"
+    with ImageChops.difference(first, second) as difference:
+        extrema = difference.getextrema()
+        if not any(high for _, high in extrema):
+            return "gleich"
+        if any(high > 96 for _, high in extrema):
+            return "abweichend"
+        histogram = difference.histogram()
+    channels = first.width * first.height * 3
+    changed = sum(sum(histogram[offset + 2:offset + 256]) for offset in (0, 256, 512))
+    magnitude = sum(
+        (value - 1) * histogram[offset + value]
+        for offset in (0, 256, 512) for value in range(2, 256)
+    )
+    if changed * 200 > channels or magnitude * 2000 > channels * 255:
+        return "abweichend"
+    return "Bildtoleranz"
+
+
+def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tuple[str, int]:
     first, second = _pages(source), _pages(final)
-    equal, count = True, 0
+    verdict, count = "gleich", 0
     try:
         with _PDFIUM:
             for old, new in zip(first, second, strict=True):
@@ -442,7 +472,9 @@ def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tup
                 count += 1
                 if old[0] != new[0]:
                     raise InvoiceError(f"Inhaltstreue fehlgeschlagen: Text unterscheidet sich auf Seite {count}.")
-                equal = equal and old[1] == new[1]
+                comparison = _compare_images(old[1], new[1])
+                if comparison == "abweichend" or (comparison == "Bildtoleranz" and verdict == "gleich"):
+                    verdict = comparison
     except (PDFSyntaxError, ValueError, pdfium.PdfiumError) as exc:
         if isinstance(exc, InvoiceError):
             raise
@@ -451,7 +483,7 @@ def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tup
         with _PDFIUM:
             first.close()
             second.close()
-    return equal, count
+    return verdict, count
 
 
 def preview_page(
@@ -521,11 +553,11 @@ def publish(
             os.fsync(stream.fileno())
         check_cancel()
         if any(child.name.casefold() == target.name.casefold() for child in directory.iterdir()):
-            raise InvoiceError("Dateiname bereits vorhanden (auch bei anderer Schreibweise).")
+            raise OutputExists("Dateiname bereits vorhanden (auch bei anderer Schreibweise).")
         check_cancel()
         os.link(temporary, target)
     except FileExistsError as exc:
-        raise InvoiceError("Dateiname bereits vorhanden; nichts überschrieben.") from exc
+        raise OutputExists("Dateiname bereits vorhanden; nichts überschrieben.") from exc
     except OSError as exc:
         raise InvoiceError("Ausgabe nicht veröffentlicht: Lokale Hardlinks und Schreibrechte nötig.") from exc
     finally:
@@ -537,6 +569,38 @@ def publish(
                 entry.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def alternate_output_target(target: Path, name: str) -> Path:
+    """Restrict an alternative to a filename of the same output type and directory."""
+    suffix = ".cii.xml" if target.name.casefold().endswith(".cii.xml") else ".pdf"
+    if (not name or name != name.strip() or name.endswith(".")
+            or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name)
+            or re.match(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", name)
+            or not name.casefold().endswith(suffix)
+            or len(name) <= len(suffix) or len(name) > 255):
+        raise InvoiceError(f"Bitte einen gültigen Dateinamen mit {suffix} angeben, ohne Ordnerpfad.")
+    return target.with_name(name)
+
+
+def _publish_output(
+    payload: bytes, target: Path, source: PdfSource, check_cancel: Callable[[], None],
+    journal: Path, choose_name: ChooseOutputName | None,
+) -> Path:
+    while True:
+        check_cancel()
+        source.unchanged()
+        try:
+            publish(payload, target, source.path, check_cancel, journal)
+            return target
+        except OutputExists:
+            if choose_name is None:
+                raise
+            name = choose_name(target)
+            check_cancel()
+            if name is None:
+                raise OutputNameCanceled("Speichern für diesen Beleg abgebrochen.")
+            target = alternate_output_target(target, name)
 
 
 @dataclass(frozen=True)
@@ -572,6 +636,7 @@ def export(
     source: PdfSource, draft: Draft, destination: Path, validator: XmlValidator, *,
     tools: PdfTools | None, xml_only: bool, work_directory: Path,
     check_cancel: Callable[[], None], progress: Progress, review: VisualReview | None = None,
+    choose_name: ChooseOutputName | None = None,
 ) -> ExportResult:
     """Export CII explicitly, or publish a complete locally verified hybrid document."""
     check_cancel()
@@ -581,8 +646,7 @@ def export(
     progress("CII geprüft: Profil-XSD, Profil-Schematron und CEN")
     if xml_only:
         target = destination / f"{source.path.stem}.cii.xml"
-        source.unchanged()
-        publish(payload, target, source.path, check_cancel, work_directory)
+        target = _publish_output(payload, target, source, check_cancel, work_directory, choose_name)
         return ExportResult(target, report, None, "ungeprüft")
     if tools is None:
         raise InvoiceError("Hybrid nicht verfügbar: Lokale Prüfwerkzeuge fehlen.")
@@ -607,19 +671,20 @@ def export(
             raise InvoiceError("PDF/A-3b: Finale Datei hat die veraPDF-Prüfung nicht bestanden.")
         progress("PDF/A-3b: bestanden")
         try:
-            equal, pages = _compare(original_path, final, check_cancel)
+            comparison, pages = _compare(original_path, final, check_cancel)
         except InvoiceError as exc:
             if str(exc).startswith("Inhaltstreue fehlgeschlagen:"):
                 progress("Inhaltstreue: Text abweichend")
             raise
-        if not equal and (review is None or not review(original_path, final, pages)):
+        if comparison not in {"gleich", "Bildtoleranz"} and (
+            review is None or not review(original_path, final, pages)
+        ):
             progress("Inhaltstreue: Bild abweichend")
             raise InvoiceError("Bild abweichend: Ohne visuellen Abgleich kein Hybridexport.")
-        fidelity = "gleich" if equal else "visuell bestätigt"
+        fidelity = "visuell bestätigt" if comparison == "abweichend" else comparison
         progress(f"Inhaltstreue: {fidelity}")
-        source.unchanged()
         if final.read_bytes() != verified:
             raise InvoiceError("Hybrid wurde nach der Prüfung verändert; nichts veröffentlicht.")
         target = destination / f"{source.path.stem}.zugferd.pdf"
-        publish(verified, target, source.path, check_cancel, work_directory)
+        target = _publish_output(verified, target, source, check_cancel, work_directory, choose_name)
         return ExportResult(target, report, True, fidelity)

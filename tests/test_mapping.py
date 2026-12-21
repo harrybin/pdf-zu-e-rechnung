@@ -6,11 +6,12 @@ import zipfile
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
 from reportlab.pdfgen import canvas
 
-from e_rechnung.batch import Document, chosen
+from e_rechnung.batch import Document, chosen, inspect_batch
 from e_rechnung.extract import (
     Candidate, FieldReview, Review, Row, Word, apply_line_defaults, geometry, improves_rule, learn,
     learn_defaults, learn_selected, map_region, proposals, rule_gaps,
@@ -34,6 +35,92 @@ def test_exchange_bundle_roundtrip_stages_rules_without_trusting_them(tmp_path):
     assert pending == mapping
     store.remove_pending(key)
     assert store.pending() == []
+
+
+def test_rule_preference_is_field_scoped_persistent_and_unconfirmed(conflicting_rules, tmp_path):
+    rows, first, second = conflicting_rules
+    store = RuleStore(tmp_path / "rules.sqlite")
+    first_id, second_id = store.remember(first), store.remember(second)
+    assert proposals(rows, [first, second]).header["BT-1"].state == Status.AMBIGUOUS
+    store.prefer("BT-1", first_id, {second_id})
+    preferences = RuleStore(store.path).preferences()
+    review = proposals(rows, [first, second], preferences=preferences)
+    assert review.header["BT-1"].state == Status.SUGGESTED
+    assert review.header["BT-1"].candidates[0].text == "PREFIX SYN-1"
+    assert review.header["BT-10"].state == Status.AMBIGUOUS
+    assert b"SYN-1" not in store.path.read_bytes()
+    store.prefer("BT-1", second_id, {first_id})
+    assert proposals(rows, [first, second], preferences=store.preferences()).header[
+        "BT-1"
+    ].candidates[0].text == "SYN-1"
+
+
+def test_preference_does_not_hide_new_rule_or_internal_ambiguity(conflicting_rules, tmp_path):
+    rows, first, second = conflicting_rules
+    store = RuleStore(tmp_path / "rules.sqlite")
+    first_id, second_id = store.remember(first), store.remember(second)
+    store.prefer("BT-1", first_id, {second_id})
+    third = deepcopy(second)
+    third["fields"]["BT-1"]["box"] = [.19, .1, .29, .15]
+    review = proposals(rows, [first, second, third], preferences=store.preferences())
+    assert review.header["BT-1"].state == Status.AMBIGUOUS
+    assert {candidate.text for candidate in review.header["BT-1"].candidates} == {
+        "PREFIX SYN-1", "PREFIX"
+    }
+    duplicated = (*rows, replace(rows[1], words=tuple(
+        replace(word, box=(word.box[0], .16, word.box[2], .18)) for word in rows[1].words
+    )))
+    broad = deepcopy(first)
+    broad["fields"]["BT-1"]["box"] = [.01, .1, .5, .19]
+    broad_id = store.remember(broad)
+    store.prefer("BT-1", broad_id, {second_id})
+    assert proposals(duplicated, [broad, second], preferences=store.preferences()).header[
+        "BT-1"
+    ].state == Status.AMBIGUOUS
+
+
+def test_imported_preference_remains_untrusted(conflicting_rules, tmp_path):
+    rows, first, imported = conflicting_rules
+    store = RuleStore(tmp_path / "rules.sqlite")
+    first_id = store.remember(first)
+    store.stage([imported])
+    imported_id = store.pending()[0][0]
+    store.prefer("BT-1", imported_id, {first_id})
+    field = proposals(rows, [first], imported, store.preferences()).header["BT-1"]
+    assert field.state == Status.SUGGESTED
+    assert field.candidates[0].source.kind == "imported"
+
+
+def test_priorities_do_not_infer_uncompared_rule_order(conflicting_rules, tmp_path):
+    rows, first, second = conflicting_rules
+    store = RuleStore(tmp_path / "rules.sqlite")
+    first_id, second_id = store.remember(first), store.remember(second)
+    third = deepcopy(second)
+    third["fields"]["BT-1"]["box"] = [.19, .1, .29, .15]
+    third_id = store.remember(third)
+    store.prefer("BT-1", first_id, {second_id})
+    store.prefer("BT-1", third_id, {first_id})
+    field = proposals(rows, [first, second, third], preferences=store.preferences()).header["BT-1"]
+    assert field.state == Status.AMBIGUOUS
+    assert {candidate.text for candidate in field.candidates} == {"PREFIX", "SYN-1"}
+
+
+def test_batch_reuses_saved_priority_without_confirming_value(
+    sample, conflicting_rules, tmp_path, monkeypatch
+):
+    rows, first, second = conflicting_rules
+    store = RuleStore(tmp_path / "rules.sqlite")
+    first_id, second_id = store.remember(first), store.remember(second)
+    store.prefer("BT-1", first_id, {second_id})
+    monkeypatch.setattr("e_rechnung.batch.geometry", lambda _data: rows)
+    doc = Document(sample)
+    inspect_batch(
+        [doc], [first, second], Event(), lambda *_args: None,
+        preferences=RuleStore(store.path).preferences(),
+    )
+    assert doc.review.header["BT-1"].state == Status.SUGGESTED
+    assert doc.review.header["BT-10"].state == Status.AMBIGUOUS
+    assert "BT-1" not in doc.draft.header
 
 
 @pytest.mark.parametrize("name,content", [
@@ -99,6 +186,28 @@ def test_manually_confirmed_pdf_value_can_become_a_value_free_rule(sample):
     with pytest.raises(InvoiceError, match="eindeutig im PDF-Text"):
         learn_selected((*rows, number_row), proposals((*rows, number_row)), draft, None,
                        [(-1, "BT-1")])
+
+
+def test_manual_value_that_does_not_match_detected_rule_fails_without_recursion(
+    conflicting_rules, monkeypatch,
+):
+    rows, mismatched_rule, _ = conflicting_rules
+    draft = Draft({
+        "BT-1": Value("SYN-1", Origin("manual"), Status.CONFIRMED),
+        "BT-27": Value("Example Seller", Origin("manual"), Status.CONFIRMED),
+    }, ())
+    calls = []
+
+    def detect(*_args):
+        calls.append(1)
+        if len(calls) > 1:
+            pytest.fail("A failed rule must not be detected repeatedly")
+        return mismatched_rule
+
+    monkeypatch.setattr("e_rechnung.extract.map_region", detect)
+    with pytest.raises(InvoiceError, match="nicht eindeutig zugeordnet"):
+        learn_selected(rows, proposals(rows), draft, None, [(-1, "BT-1")])
+    assert len(calls) == 1
 
 
 def test_learned_amount_table_replays_changed_rows_without_ai(tmp_path):
@@ -331,6 +440,11 @@ def test_issuer_scoped_tax_default_is_saved_and_proposed_without_confirmation(sa
     for line in conflicting.lines:
         assert line["BT-152"].state == Status.AMBIGUOUS
         assert {candidate.text for candidate in line["BT-152"].candidates} == {"7", "19"}
+    preferred = proposals(missing_rates, [rule, conflict], preferences={
+        "BT-152": {(store.remember(rule), store.remember(conflict))},
+    })
+    assert all(line["BT-152"].state == Status.SUGGESTED
+               and line["BT-152"].candidates[0].text == "19" for line in preferred.lines)
 
     other_issuer = tuple(replace(row, words=tuple(
         replace(word, text="Anderswerk GmbH") if word.text == "Musterwerk" else word

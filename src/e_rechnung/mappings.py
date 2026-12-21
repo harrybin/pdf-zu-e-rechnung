@@ -336,6 +336,11 @@ class RuleStore:
                 "(id TEXT PRIMARY KEY, body BLOB NOT NULL)"
             )
             connection.execute(
+                "CREATE TABLE IF NOT EXISTS rule_preferences "
+                "(field TEXT NOT NULL, winner TEXT NOT NULL, loser TEXT NOT NULL, "
+                "PRIMARY KEY (field, winner, loser), CHECK (winner != loser))"
+            )
+            connection.execute(
                 "INSERT OR IGNORE INTO mapping_settings VALUES ('retention', '10')"
             )
             connection.execute(
@@ -474,6 +479,58 @@ class RuleStore:
         except sqlite3.Error as exc:
             raise InvoiceError("Lokaler Regelspeicher nicht lesbar.") from exc
         return [(key, parse_mapping(body)) for key, body in rows]
+
+    def preferences(self) -> dict[str, set[tuple[str, str]]]:
+        """Return explicit field-specific comparisons without invoice values."""
+        try:
+            with closing(self._connect()) as connection:
+                rows = connection.execute(
+                    "SELECT field, winner, loser FROM rule_preferences"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise InvoiceError("Regelprioritäten konnten nicht gelesen werden.") from exc
+        result: dict[str, set[tuple[str, str]]] = {}
+        for field, winner, loser in rows:
+            if field not in HEADER and field not in LINE or not all(
+                re.fullmatch(r"[0-9a-f]{64}", item) for item in (winner, loser)
+            ) or winner == loser:
+                raise InvoiceError("Regelprioritäten sind beschädigt.")
+            result.setdefault(field, set()).add((winner, loser))
+        return result
+
+    def prefer(self, field: str, winner: str, losers: set[str]) -> None:
+        """Store only comparisons explicitly made for one field."""
+        self.prefer_many(field, {winner}, losers)
+
+    def prefer_many(self, field: str, winners: set[str], losers: set[str]) -> None:
+        """Store all comparisons made by choosing a value as one transaction."""
+        if (field not in HEADER and field not in LINE or not winners or not losers or winners & losers
+                or not all(re.fullmatch(r"[0-9a-f]{64}", item) for item in winners | losers)):
+            raise InvoiceError("Ungültige Regelpriorität.")
+        try:
+            with closing(self._connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                for winner in winners:
+                    for loser in losers:
+                        connection.execute(
+                            "DELETE FROM rule_preferences WHERE field=? AND winner=? AND loser=?",
+                            (field, loser, winner),
+                        )
+                        connection.execute(
+                            "INSERT OR IGNORE INTO rule_preferences VALUES (?, ?, ?)",
+                            (field, winner, loser),
+                        )
+        except sqlite3.Error as exc:
+            raise InvoiceError("Regelpriorität konnte nicht gespeichert werden.") from exc
+
+    def clear_preferences(self, field: str) -> None:
+        if field not in HEADER and field not in LINE:
+            raise InvoiceError("Ungültiges Feld für Regelpriorität.")
+        try:
+            with closing(self._connect()) as connection, connection:
+                connection.execute("DELETE FROM rule_preferences WHERE field=?", (field,))
+        except sqlite3.Error as exc:
+            raise InvoiceError("Regelpriorität konnte nicht zurückgesetzt werden.") from exc
 
     def remove(self, key: str) -> None:
         """Remove a rule and its complete local version history."""

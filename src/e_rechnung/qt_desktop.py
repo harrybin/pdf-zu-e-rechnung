@@ -14,7 +14,9 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -33,7 +35,7 @@ from .extract import matches
 from .invoice import HEADER, LINE
 from .invoice import FieldValidationError, InvoiceError
 from .mappings import RuleStore
-from .pdf import PdfTools, app_directory, local_directory, recover_work
+from .pdf import PdfTools, alternate_output_target, app_directory, local_directory, recover_work
 from .qt_export import ExportSummary, export_documents
 from .runtime import runtime, set_windows_app_id
 
@@ -48,7 +50,7 @@ QLabel#workflowPdf, QLabel#workflowAssignment, QLabel#workflowExport {
 }
 QLabel#workflowPdf { background: #dff3fa; color: #163545; }
 QLabel#workflowAssignment { background: #bce7f5; color: #163545; }
-QLabel#workflowExport { background: #41454c; color: #ffffff; }
+QLabel#workflowExport { background: #686e78; color: #ffffff; }
 QMenuBar { background: #1a1b24; color: #ffffff; padding: 4px; }
 QMenu { background: #ffffff; color: #1a1b24; padding: 4px; }
 QMenuBar::item, QMenu::item { padding: 7px 12px; border-radius: 5px; }
@@ -87,6 +89,8 @@ QListWidget, QTreeView, QTableView, QTextEdit, QPlainTextEdit, QLineEdit, QCombo
 }
 QComboBox, QSpinBox { min-height: 24px; padding: 3px 6px; }
 QListWidget::item, QTreeView::item, QTableView::item { padding: 6px; }
+QTableWidget#invoiceFields::item { padding: 0 6px; }
+QTableWidget#invoiceFields QComboBox { min-height: 0px; padding: 0px 6px; }
 QHeaderView::section {
     background: #e9eef3; color: #1a1b24; border: none; border-bottom: 1px solid #c7d1dc;
     padding: 8px; font-weight: 600;
@@ -437,6 +441,7 @@ class DesktopWindow(QMainWindow):
         documents = queue_documents(paths)
         learned = [mapping for _, mapping in self.store.list()]
         imports = [mapping for _, mapping in self.store.pending()]
+        preferences = self.store.preferences()
         if self.documents and not self.editor.discard_pending_edit():
             return
         self.documents = documents
@@ -447,7 +452,7 @@ class DesktopWindow(QMainWindow):
         self._run(lambda: inspect_batch(
             documents, learned, self.cancel,
             lambda index, _doc: self.jobs.put(lambda i=index: self._update_document(i)),
-            imports,
+            imports, preferences,
         ))
 
     def _refresh_documents(self, selected: int | None = None) -> None:
@@ -695,11 +700,50 @@ class DesktopWindow(QMainWindow):
             summary = export_documents(
                 ready, destination, self.validator, tools, xml_only, self.work, self.cancel,
                 lambda index: self.jobs.put(lambda i=index: self._update_document(i)),
-                self._visual_review,
+                self._visual_review, self._choose_output_name,
             )
             self.jobs.put(lambda: self._report_export(summary))
 
         self._run(task)
+
+    def _choose_output_name(self, target: Path) -> str | None:
+        answer: Queue[tuple[str | None, bool]] = Queue()
+        self.jobs.put(lambda: self._output_name_dialog(target, answer))
+        while True:
+            try:
+                name, failed = answer.get(timeout=.2)
+                break
+            except Empty:
+                check_canceled(self.cancel)
+        check_canceled(self.cancel)
+        if failed:
+            raise InvoiceError("Die Auswahl eines anderen Dateinamens ist fehlgeschlagen.")
+        return name
+
+    def _output_name_dialog(self, target: Path, answer: Queue[tuple[str | None, bool]]) -> None:
+        suffix = ".cii.xml" if target.name.casefold().endswith(".cii.xml") else ".pdf"
+        suggested = f"{target.name[:-len(suffix)][:255 - len(suffix) - 4]} (1){suffix}"
+        try:
+            while True:
+                name, accepted = QInputDialog.getText(
+                    self, "Dateiname bereits vorhanden",
+                    f"Die Datei „{target.name}“ existiert bereits. Anderen Dateinamen wählen:",
+                    QLineEdit.EchoMode.Normal, suggested,
+                )
+                if not accepted:
+                    answer.put((None, False))
+                    return
+                try:
+                    alternate_output_target(target, name)
+                except InvoiceError as exc:
+                    QMessageBox.warning(self, "Ungültiger Dateiname", str(exc))
+                    suggested = name
+                    continue
+                answer.put((name, False))
+                return
+        except Exception as exc:
+            logger.error("document_error stage=output_name type=%s", type(exc).__name__)
+            answer.put((None, True))
 
     def _visual_review(self, before: Path, after: Path, pages: int) -> bool:
         answer: Queue[bool] = Queue()

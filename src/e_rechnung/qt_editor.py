@@ -2,18 +2,21 @@
 
 import json
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 from iso4217 import Currency
 from PySide6.QtCore import (
     QItemSelectionModel, QMimeData, QRect, QSignalBlocker, QSize, QTimer, Qt, Signal,
 )
-from PySide6.QtGui import QColor, QDrag, QFont, QKeySequence
+from PySide6.QtGui import QColor, QDrag, QFont, QFontMetrics, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
+    QInputDialog,
     QLabel,
     QLayout,
     QMenu,
@@ -22,11 +25,14 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
-from .batch import Document, chosen
+from .batch import Document, State, chosen
 from .extract import (
     Box,
     Candidate,
@@ -39,6 +45,7 @@ from .extract import (
     learn_selected,
     map_region as extract_map_region,
     matches,
+    preserve_independent_evidence,
     proposals,
 )
 from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, Value, canonical
@@ -79,6 +86,10 @@ def _field(doc: Document, index: int, key: str) -> FieldReview:
         return field
     line = doc.review.lines[index] if index < len(doc.review.lines) else {}
     field = line.get(key, EMPTY)
+    if key == "BT-129" and field.state == Status.MISSING and not field.candidates:
+        return FieldReview(Status.SUGGESTED, (
+            Candidate("1", Origin("default"), 0, "Standardannahme, fachlich prüfen"),
+        ))
     if key == "BT-126" and field.state == Status.MISSING:
         if index < len(doc.draft.lines) and key in doc.draft.lines[index]:
             return field
@@ -172,6 +183,54 @@ class _FieldTable(QTableWidget):
 class _StatusItem(QTableWidgetItem):
     def __lt__(self, other: QTableWidgetItem) -> bool:
         return self.data(Qt.ItemDataRole.UserRole) < other.data(Qt.ItemDataRole.UserRole)
+
+
+class _FieldNameDelegate(QStyledItemDelegate):
+    @staticmethod
+    def parts(text: str, ref: tuple[int, str]) -> tuple[str, str]:
+        index, key = ref
+        prefix = f"{key} " if index < 0 else f"Pos. {index + 1}: "
+        return (prefix, text[len(prefix):]) if text.startswith(prefix) else ("", text)
+
+    def paint(self, painter, option, index) -> None:
+        styled = QStyleOptionViewItem(option)
+        self.initStyleOption(styled, index)
+        text = styled.text
+        ref = index.data(Qt.ItemDataRole.UserRole)
+        if not ref:
+            super().paint(painter, option, index)
+            return
+        prefix, bold = self.parts(text, tuple(ref))
+        style = styled.widget.style() if styled.widget else QApplication.style()
+        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, styled, styled.widget)
+        styled.text = ""
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, styled, painter, styled.widget)
+        painter.save()
+        painter.setClipRect(text_rect)
+        role = (QPalette.ColorRole.HighlightedText if styled.state & QStyle.StateFlag.State_Selected
+                else QPalette.ColorRole.Text)
+        group = (QPalette.ColorGroup.Normal if styled.state & QStyle.StateFlag.State_Enabled
+                 else QPalette.ColorGroup.Disabled)
+        painter.setPen(styled.palette.color(group, role))
+        normal_font = QFont(styled.font)
+        normal_font.setBold(False)
+        painter.setFont(normal_font)
+        metrics = QFontMetrics(normal_font)
+        prefix_width = metrics.horizontalAdvance(prefix)
+        flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
+        if prefix_width >= text_rect.width():
+            painter.drawText(text_rect, flags, metrics.elidedText(prefix, styled.textElideMode, text_rect.width()))
+        else:
+            painter.drawText(text_rect, flags, prefix)
+            bold_rect = QRect(text_rect)
+            bold_rect.setLeft(bold_rect.left() + prefix_width)
+            bold_font = QFont(normal_font)
+            bold_font.setBold(True)
+            painter.setFont(bold_font)
+            painter.drawText(
+                bold_rect, flags, QFontMetrics(bold_font).elidedText(bold, styled.textElideMode, bold_rect.width())
+            )
+        painter.restore()
 
 
 class _WideActionButton(QPushButton):
@@ -301,6 +360,8 @@ class InvoiceEditor(QWidget):
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.fields = _FieldTable(0, 5)
+        self.fields.setObjectName("invoiceFields")
+        self.fields.setItemDelegateForColumn(0, _FieldNameDelegate(self.fields))
         self.fields.setHorizontalHeaderLabels(("Feld", "Wert", "Status", "Herkunft", "Zuordnung"))
         self.fields.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.fields.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -328,6 +389,10 @@ class InvoiceEditor(QWidget):
         self.value.activated.connect(self._mark_editing)
         self.value.lineEdit().returnPressed.connect(lambda: self._action(self.confirm_field))
         layout.addWidget(self.value)
+        self.prefer_rule_button = QPushButton("Regel für dieses Feld bevorzugen…")
+        self.prefer_rule_button.clicked.connect(lambda: self._action(self.prefer_rule))
+        self.prefer_rule_button.hide()
+        layout.addWidget(self.prefer_rule_button)
         layout.addWidget(self.fields, 1)
         self.action_bar = QWidget()
         self.action_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -352,6 +417,7 @@ class InvoiceEditor(QWidget):
             ("Position hinzufügen", self.add_line),
             ("Position entfernen", self.remove_line),
             ("Mapping laden", self.load_mapping),
+            ("Regelpriorität für Feld zurücksetzen", self.reset_rule_priority),
             ("Ausgewählte Regeln merken", self.remember_field),
             ("Alle Regeln merken", self.remember),
         ):
@@ -446,6 +512,7 @@ class InvoiceEditor(QWidget):
         self.fields.setSortingEnabled(False)
         self.fields.setRowCount(0)
         self.value.clear()
+        self.prefer_rule_button.hide()
         self.summary.setText(doc.message if doc else "Kein Beleg ausgewählt.")
         if doc and doc.review:
             if not doc.draft.lines:
@@ -473,7 +540,9 @@ class InvoiceEditor(QWidget):
                     elif (index, key) in doc.invalid_fields:
                         status = "prüfen"
                     elif value:
-                        status = "automatisch (gelernt)" if value.source.kind == "learned" else "bestätigt"
+                        status = ("automatisch (gelernt)"
+                                  if value.source.kind == "learned" and field.state == Status.CONFIRMED
+                                  else "bestätigt")
                     elif index < 0 and key in doc.ignored:
                         status = "ausgelassen (Regel)" if key in doc.learned_ignored else "ausgelassen"
                     else:
@@ -511,7 +580,7 @@ class InvoiceEditor(QWidget):
                             item.setForeground(QColor("#17644f"))
                         if column == 2 and status in {"fehlt", "prüfen", "mehrdeutig"}:
                             item.setForeground(QColor("#a52c32"))
-                        if column in {0, 1} or (
+                        if column == 1 or (
                             column == 2 and status in {"fehlt", "prüfen", "mehrdeutig"}
                         ):
                             font = QFont(item.font())
@@ -520,6 +589,22 @@ class InvoiceEditor(QWidget):
                         if column == 0:
                             item.setData(Qt.ItemDataRole.UserRole, (index, key))
                         self.fields.setItem(row, column, item)
+                    if ambiguous and field.candidates:
+                        choices = QComboBox()
+                        choices.setAccessibleName(f"Mehrdeutigen Wert auswählen: {name}")
+                        choices.setToolTip("Auswahl bestätigt den Wert und priorisiert eindeutige Regeln für dieses Feld.")
+                        choices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                        choices.addItems(list(dict.fromkeys(candidate.text for candidate in field.candidates)))
+                        choices.setPlaceholderText("Vorschlag auswählen…")
+                        choices.setCurrentIndex(-1)
+                        choices.activated.connect(
+                            lambda position, widget=choices, document=doc, ref=(index, key):
+                            QTimer.singleShot(
+                                0, lambda text=widget.itemText(position):
+                                self._choose_table_value(document, ref, text)
+                            )
+                        )
+                        self.fields.setCellWidget(row, 1, choices)
                     has_confirmable_value = (
                         value is not None
                         or field.state == Status.SUGGESTED and len(field.candidates) == 1
@@ -532,7 +617,7 @@ class InvoiceEditor(QWidget):
                         )
                         confirm.setStyleSheet(
                             "color: #a52c32; font-weight: 600; text-align: left; "
-                            "padding: 3px 6px;"
+                            "min-height: 0px; padding: 0px 6px;"
                         )
                         confirm.clicked.connect(
                             lambda _checked=False, field=(index, key): self._confirm_status_value(field)
@@ -558,6 +643,7 @@ class InvoiceEditor(QWidget):
             self.document is not None and self.document.review is not None and len(selected) == 1
         )
         self.value.clear()
+        self.prefer_rule_button.hide()
         self.value.lineEdit().setPlaceholderText("")
         if not selected or self.document is None:
             self.details.setText("Feld auswählen.")
@@ -576,6 +662,8 @@ class InvoiceEditor(QWidget):
             self.details.setText("Gemeinsamen Wert eingeben oder eindeutige Vorschläge bestätigen.")
             return
         field = _field(doc, index, key)
+        rule_ids = {rule for candidate in field.candidates for rule in candidate.rule_ids}
+        self.prefer_rule_button.setVisible(field.state == Status.AMBIGUOUS and len(rule_ids) > 1)
         self.value.addItems(list(dict.fromkeys([*(c.text for c in field.candidates),
                                                *OPTIONS.get(key, ())])))
         value = (doc.draft.header if index < 0 else doc.draft.lines[index]).get(key)
@@ -612,6 +700,9 @@ class InvoiceEditor(QWidget):
         remember = menu.addAction("Ausgewählte Regeln merken")
         remember.setEnabled(bool(selected))
         remember.triggered.connect(lambda: self._action(self.remember_field))
+        reset_priority = menu.addAction("Regelpriorität für Feld zurücksetzen")
+        reset_priority.setEnabled(len(selected) == 1)
+        reset_priority.triggered.connect(lambda: self._action(self.reset_rule_priority))
         menu.addSeparator()
         add_line = menu.addAction("Position hinzufügen")
         add_line.triggered.connect(lambda: self._action(self.add_line))
@@ -626,6 +717,157 @@ class InvoiceEditor(QWidget):
     def _confirm_status_value(self, field: tuple[int, str]) -> None:
         self.select_fields([field])
         self._action(self.confirm_field)
+
+    def _choose_table_value(self, document: Document, ref: tuple[int, str], text: str) -> None:
+        if self.document is not document:
+            return
+        if not self.discard_pending_edit():
+            self._reset_table_choice(ref)
+            return
+        try:
+            self._confirm_table_value(document, ref, text)
+        except (InvoiceError, OSError, ValueError) as exc:
+            self._reset_table_choice(ref)
+            self.toast.show_message(str(exc))
+
+    def _reset_table_choice(self, ref: tuple[int, str]) -> None:
+        for row in range(self.fields.rowCount()):
+            if tuple(self.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == ref:
+                choice = self.fields.cellWidget(row, 1)
+                if isinstance(choice, QComboBox):
+                    choice.setCurrentIndex(-1)
+                return
+
+    def _confirm_table_value(self, doc: Document, ref: tuple[int, str], text: str) -> None:
+        index, key = ref
+        field = _field(doc, index, key)
+        values = doc.draft.header if index < 0 else doc.draft.lines[index]
+        if (field.state != Status.AMBIGUOUS or key in values
+                or not any(candidate.text == text for candidate in field.candidates)):
+            raise InvoiceError("Der Vorschlag ist nicht mehr aktuell; bitte erneut auswählen.")
+        try:
+            normalized = canonical(text, (HEADER if index < 0 else LINE)[key].parser)
+        except ValueError as exc:
+            raise InvoiceError(f"{key}: Eingabeformat prüfen.") from exc
+        value = Value(normalized, chosen(text, field).source, Status.CONFIRMED)
+        matching = {rule for candidate in field.candidates if candidate.text == text
+                    for rule in candidate.rule_ids}
+        competing = {rule for candidate in field.candidates if candidate.text != text
+                     for rule in candidate.rule_ids}
+        winners = {rule for rule in matching - competing
+                   if sum(rule in candidate.rule_ids for candidate in field.candidates) == 1}
+        losers = competing - matching
+        priority_saved = False
+        if winners and losers:
+            available = dict(self.store.list())
+            learned = list(available.values())
+            if doc.imported is not None:
+                available[sha256(mapping_bytes(doc.imported)).hexdigest()] = doc.imported
+            if not (winners | losers) <= available.keys():
+                raise InvoiceError("Eine beteiligte Regel ist nicht mehr verfügbar. Beleg erneut laden.")
+            if doc.source is not None:
+                doc.source.unchanged()
+            preferences = self.store.preferences()
+            comparisons = preferences.setdefault(key, set())
+            for winner in winners:
+                for loser in losers:
+                    comparisons.discard((loser, winner))
+                    comparisons.add((winner, loser))
+            review = self._priority_review(doc, index, key, learned, preferences)
+            self.store.prefer_many(key, winners, losers)
+            doc.update_review(review)
+            priority_saved = True
+        values[key] = value
+        if index < 0:
+            doc.ignored.discard(key)
+            doc.learned_ignored.discard(key)
+            doc.empty_ignored.discard(key)
+        self._changed([ref])
+        self._learn_confirmed_edits(doc, [ref])
+        self.toast.show_message(
+            "Wert bestätigt und Regelpriorität für dieses Feld gespeichert."
+            if priority_saved else "Wert bestätigt; keine eindeutige Regelpriorität gespeichert."
+        )
+
+    def prefer_rule(self) -> None:
+        doc = self._document()
+        selected = self._selection()
+        if len(selected) != 1:
+            raise InvoiceError("Für die Regelpriorität genau ein Feld auswählen.")
+        index, key = selected[0]
+        field = _field(doc, index, key)
+        candidates = field.candidates
+        ids = sorted({rule for candidate in candidates for rule in candidate.rule_ids})
+        if field.state != Status.AMBIGUOUS or len(ids) < 2:
+            raise InvoiceError("Für dieses Feld gibt es keinen Konflikt zwischen Regeln.")
+        available = dict(self.store.list())
+        learned = list(available.values())
+        learned_ids = set(available)
+        if doc.imported is not None:
+            available[sha256(mapping_bytes(doc.imported)).hexdigest()] = doc.imported
+        if any(rule not in available for rule in ids):
+            raise InvoiceError("Eine beteiligte Regel ist nicht mehr verfügbar. Beleg erneut laden.")
+        labels = []
+        for number, rule in enumerate(ids, 1):
+            values = list(dict.fromkeys(candidate.text for candidate in candidates
+                                        if rule in candidate.rule_ids))
+            kind = "gespeichert" if rule in learned_ids else "importiert"
+            labels.append(f"Regel {number}: {kind} · {rule[:10]} · {' / '.join(values)}")
+        label, accepted = QInputDialog.getItem(
+            self, "Regel bevorzugen", f"Regel für {key} auswählen:", labels, 0, False
+        )
+        if not accepted:
+            return
+        winner = ids[labels.index(label)]
+        if len([candidate for candidate in candidates if winner in candidate.rule_ids]) != 1:
+            raise InvoiceError("Die gewählte Regel ist selbst nicht eindeutig; zuerst im PDF prüfen.")
+        if doc.source is not None:
+            doc.source.unchanged()
+        preferences = self.store.preferences()
+        comparisons = preferences.setdefault(key, set())
+        for loser in set(ids) - {winner}:
+            comparisons.discard((loser, winner))
+            comparisons.add((winner, loser))
+        review = self._priority_review(doc, index, key, learned, preferences)
+        self.store.prefer(key, winner, set(ids) - {winner})
+        doc.update_review(review)
+        self._changed(selected)
+        self.toast.show_message("Regelpriorität für dieses Feld gespeichert; Wert prüfen.")
+
+    def _priority_review(self, doc, index, key, learned, preferences):
+        review = proposals(doc.rows, learned, doc.imported, preferences)
+        if len(review.lines) != len(doc.review.lines):
+            raise InvoiceError("Die Positionen haben sich geändert; Beleg zuerst erneut laden.")
+        if index < 0:
+            field = preserve_independent_evidence(review.header[key], doc.review.header.get(key, EMPTY))
+            review = Review({**doc.review.header, key: field},
+                            doc.review.lines, doc.review.notes)
+        else:
+            review = Review(doc.review.header, tuple(
+                {**old, key: preserve_independent_evidence(new[key], old.get(key, EMPTY))}
+                for old, new in zip(doc.review.lines, review.lines, strict=True)
+            ), doc.review.notes)
+        return review
+
+    def reset_rule_priority(self) -> None:
+        doc = self._document()
+        selected = self._selection()
+        if len(selected) != 1:
+            raise InvoiceError("Zum Zurücksetzen genau ein Feld auswählen.")
+        index, key = selected[0]
+        preferences = self.store.preferences()
+        if key not in preferences:
+            raise InvoiceError("Für dieses Feld ist keine Regelpriorität gespeichert.")
+        if doc.source is not None:
+            doc.source.unchanged()
+        preferences.pop(key)
+        review = self._priority_review(
+            doc, index, key, [rule for _, rule in self.store.list()], preferences
+        )
+        self.store.clear_preferences(key)
+        doc.update_review(review)
+        self._changed(selected)
+        self.toast.show_message("Regelpriorität für dieses Feld zurückgesetzt.")
 
     def _changed(self, selected=None) -> None:
         doc = self._document()
@@ -744,7 +986,10 @@ class InvoiceEditor(QWidget):
                         and len(field.candidates) == 1 and not (index < 0 and key in doc.ignored)):
                     updates.append((index, key, chosen(field.candidates[0].text, field)))
         if not updates:
-            self.toast.show_message("Keine offenen eindeutigen Vorschläge.")
+            message = "Keine offenen eindeutigen Vorschläge."
+            if doc.state == State.REVIEW:
+                message += " Weitere Prüfungen sind erforderlich."
+            self.toast.show_message(message)
             return
         for index, key, value in updates:
             (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
@@ -762,7 +1007,7 @@ class InvoiceEditor(QWidget):
         review = Review(doc.review.header, (*doc.review.lines, *(
             {} for _ in range(len(doc.draft.lines) + 1 - len(doc.review.lines)))),
             doc.review.notes)
-        doc.update_review(apply_line_defaults(review, doc.rows, rules))
+        doc.update_review(apply_line_defaults(review, doc.rows, rules, self.store.preferences()))
         doc.draft = Draft(doc.draft.header, (*doc.draft.lines, {}))
         self._changed([(len(doc.draft.lines) - 1, "BT-126")])
 
@@ -791,7 +1036,8 @@ class InvoiceEditor(QWidget):
         rules = [rule for _, rule in self.store.list()]
         base = doc.imported or next((rule for rule in rules if matches(doc.rows, rule)), None)
         mapping = extract_map_region(doc.rows, doc.draft, base, key, page, box)
-        review = apply_line_defaults(proposals(doc.rows, imported=mapping), doc.rows, rules)
+        review = apply_line_defaults(proposals(doc.rows, imported=mapping), doc.rows, rules,
+                                     self.store.preferences())
         if index < 0 and not review.header[key].candidates:
             raise InvoiceError("Mapping liefert keinen Wert; Bereich und Format prüfen.")
         manual = deepcopy(mapping)
@@ -840,7 +1086,7 @@ class InvoiceEditor(QWidget):
         ):
             return
         learned = [rule for _, rule in self.store.list()]
-        review = proposals(doc.rows, learned, mapping)
+        review = proposals(doc.rows, learned, mapping, self.store.preferences())
         doc.imported = mapping
         doc.apply_review(review)
         doc.apply_omission_rules(learned)

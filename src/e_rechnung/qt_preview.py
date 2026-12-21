@@ -537,7 +537,10 @@ class QtPdfPreview(QWidget):
         scale = min(fit * self.zoom, sqrt(
             MAX_PREVIEW_PIXELS / (self.image.width * self.image.height)))
         self.zoom = scale / fit
-        target = min(3600, int((max(self.image.size) * scale + 399) // 400) * 400)
+        longest, shortest = max(self.image.size), min(self.image.size)
+        pixel_ratio = max(1.0, self.view.viewport().devicePixelRatioF())
+        budget_limit = int(sqrt(MAX_PREVIEW_PIXELS * longest / shortest)) - 1
+        target = min(3600, budget_limit, int((longest * scale * pixel_ratio + 399) // 400) * 400)
         if self.source is not None and target > max(self.image.size) and target > self.render_limit:
             try:
                 self.image, self.count = preview_page(self.source, self.page, max_dimension=target)
@@ -553,7 +556,8 @@ class QtPdfPreview(QWidget):
         self.scene.clear()
         self.selection_item = None
         self.overlay_items = []
-        self.scene.addPixmap(_pixmap(self.image))
+        page = self.scene.addPixmap(_pixmap(self.image))
+        page.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.page_rect = QRectF(0, 0, self.image.width, self.image.height)
         self.view.setSceneRect(self.page_rect)
         self.view.resetTransform()
@@ -799,7 +803,7 @@ class QtFidelityDialog(QDialog):
     def _controls(self) -> None:
         ready = not self.loading and len(self.pair_items) == 2
         self.mark_button.setEnabled(ready)
-        self.accept_button.setEnabled(ready and len(self.confirmed) == self.pages)
+        self.accept_button.setEnabled(ready and len(self.confirmed | {self.page}) == self.pages)
         self.previous_button.setEnabled(self.page > 0)
         self.next_button.setEnabled(self.page + 1 < self.pages)
         state = "Darstellung l\u00e4dt" if self.loading else (
@@ -815,6 +819,11 @@ class QtFidelityDialog(QDialog):
             self._controls()
 
     def accept(self) -> None:
+        if (self.loading or len(self.pair_items) != 2
+                or len(self.confirmed | {self.page}) != self.pages
+                or self.cancel is not None and self.cancel.is_set()):
+            return
+        self.confirmed.add(self.page)
         self.done(QDialog.DialogCode.Accepted)
 
     def done(self, result: int) -> None:
@@ -840,7 +849,7 @@ def confirm_pdf_fidelity(
     before: Path, after: Path, pages: int, parent: QWidget | None = None,
     *, cancel: Event | None = None,
 ) -> bool:
-    """Return True only after all pages and the final approval; close/error/cancel is False.
+    """Return True only after explicit page review and final approval; close/error/cancel is False.
 
     Generated PDFs may contain the expected XML attachment. This visual gate does
     not replace independent XML, PDF/A, attachment or automated fidelity checks.

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from e_rechnung.batch import Document, State
 from e_rechnung.invoice import InvoiceError
-from e_rechnung.pdf import PdfSource
+from e_rechnung.pdf import OutputNameCanceled, PdfSource
 from e_rechnung.qt_export import export_documents
 
 
@@ -77,3 +77,26 @@ def test_visual_review_rejection_does_not_report_success(sample, draft, tmp_path
     assert (summary.succeeded, summary.failed) == (0, 1)
     assert document.state == State.FAILED
     assert summary.failures == ((sample.name, "Inhaltstreue nicht freigegeben."),)
+
+
+def test_canceling_alternative_name_only_cancels_current_batch_document(sample, draft, tmp_path, monkeypatch):
+    source, _ = PdfSource.open(sample)
+    documents = [Document(sample, source=source, draft=draft) for _ in range(2)]
+    calls = 0
+
+    def fake_export(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OutputNameCanceled("Speichern abgebrochen.")
+        return SimpleNamespace(
+            path=Path("result.pdf"), xml=SimpleNamespace(profile_warnings=(), cen_warnings=()),
+        )
+
+    monkeypatch.setattr("e_rechnung.qt_export.export", fake_export)
+    summary = export_documents(
+        list(enumerate(documents)), tmp_path, None, None, False, tmp_path, Event(),
+        lambda _index: None, lambda *_: False, lambda _: None,
+    )
+    assert (summary.succeeded, summary.failed, summary.canceled) == (1, 0, 1)
+    assert [doc.state for doc in documents] == [State.CANCELED, State.EXPORTED]

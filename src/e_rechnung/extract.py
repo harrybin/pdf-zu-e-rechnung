@@ -3,9 +3,10 @@
 import re
 from copy import deepcopy
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
+from hashlib import sha256
 from io import BytesIO
 from typing import Literal
 
@@ -91,6 +92,8 @@ class Candidate:
     score: int
     reason: str
     anchor: str | None = None
+    rule_ids: tuple[str, ...] = ()
+    independent: bool = False
 
 
 @dataclass(frozen=True)
@@ -219,13 +222,78 @@ def _rank(candidates: Iterable[Candidate]) -> FieldReview:
     ordered = sorted(candidates, key=lambda c: (-c.score, c.source.page or 0, c.source.box or (), c.text))
     distinct: dict[tuple, Candidate] = {}
     for candidate in ordered:
-        distinct.setdefault((candidate.text, candidate.source.page, candidate.source.box), candidate)
+        key = (candidate.text, candidate.source.page, candidate.source.box)
+        if key in distinct:
+            previous = distinct[key]
+            distinct[key] = replace(
+                previous,
+                rule_ids=tuple(sorted(set(previous.rule_ids) | set(candidate.rule_ids))),
+                independent=(previous.independent or not previous.rule_ids
+                             or candidate.independent or not candidate.rule_ids),
+            )
+        else:
+            distinct[key] = candidate
     values = tuple(distinct.values())
     if not values:
         return FieldReview(Status.MISSING)
     if len(values) != 1:
         return FieldReview(Status.AMBIGUOUS, values[:12])
     return FieldReview(Status.CONFIRMED if values[0].source.kind == "learned" else Status.SUGGESTED, values)
+
+
+def _preferred(field: FieldReview, comparisons: set[tuple[str, str]]) -> FieldReview:
+    if field.state != Status.AMBIGUOUS or not comparisons or len(field.candidates) >= 12:
+        return field
+    candidates = field.candidates
+    supported = {
+        rule: [candidate for candidate in candidates if rule in candidate.rule_ids]
+        for candidate in candidates for rule in candidate.rule_ids
+    }
+    valid = set()
+    for winner, loser in comparisons:
+        winners = supported.get(winner, [])
+        if len(winners) != 1 or not supported.get(loser):
+            continue
+        if (loser, winner) in comparisons:
+            continue
+        valid.add((winner, loser))
+    defeated = {loser for _, loser in valid}
+    removable = {loser for winner, loser in valid if winner not in defeated}
+    remaining = [
+        candidate for candidate in candidates
+        if candidate.independent or not candidate.rule_ids
+        or not all(rule in removable for rule in candidate.rule_ids)
+    ]
+    if not remaining or len(remaining) == len(candidates):
+        return field
+    result = _rank(remaining)
+    if result.state == Status.CONFIRMED:
+        return FieldReview(Status.SUGGESTED, result.candidates)
+    return result
+
+
+def preserve_independent_evidence(field: FieldReview, previous: FieldReview) -> FieldReview:
+    """Keep non-rule evidence when recomputing a single field."""
+    present = {(c.text, c.source.page, c.source.box) for c in field.candidates}
+    independent = {
+        (c.text, c.source.page, c.source.box) for c in previous.candidates
+        if c.independent or not c.rule_ids
+    }
+    field = FieldReview(field.state, tuple(
+        replace(c, independent=True) if (c.text, c.source.page, c.source.box) in independent else c
+        for c in field.candidates
+    ))
+    extra = [
+        replace(c, rule_ids=(), independent=True) for c in previous.candidates
+        if (c.independent or not c.rule_ids)
+        and (c.text, c.source.page, c.source.box) not in present
+    ]
+    if not extra:
+        return field
+    result = _rank((*field.candidates, *extra))
+    if result.state == Status.CONFIRMED:
+        return FieldReview(Status.SUGGESTED, result.candidates)
+    return result
 
 
 def merge_ai_suggestions(
@@ -503,7 +571,7 @@ def _title_type(text: str) -> bool:
 
 
 def _apply_line_defaults(
-    lines: Iterable[dict[str, FieldReview]], defaults: dict[str, list[str]],
+    lines: Iterable[dict[str, FieldReview]], defaults: dict[str, list[Candidate]],
 ) -> tuple[dict[str, FieldReview], ...]:
     result = []
     for line in lines:
@@ -512,9 +580,7 @@ def _apply_line_defaults(
             existing = updated.get(key, FieldReview(Status.MISSING)).candidates
             if not existing or all(candidate.source.kind == "default" for candidate in existing):
                 updated[key] = _rank(
-                    (*existing, *(Candidate(value, Origin("default"), 0,
-                                            "Regel-Standardwert; bitte fachlich prüfen")
-                                  for value in values))
+                    (*existing, *values)
                 )
         rate = updated.get("BT-152", FieldReview(Status.MISSING))
         if (len(rate.candidates) == 1 and rate.candidates[0].source.kind == "default"
@@ -528,19 +594,28 @@ def _apply_line_defaults(
 
 def apply_line_defaults(
     review: Review, rows: tuple[Row, ...], mappings: Iterable[Mapping],
+    preferences: dict[str, set[tuple[str, str]]] | None = None,
 ) -> Review:
     """Apply matching rule defaults to positions created after initial extraction."""
-    defaults: dict[str, list[str]] = {}
+    defaults: dict[str, list[Candidate]] = {}
     for mapping in mappings:
         if matches(rows, mapping):
             for key, value in mapping.get("defaults", {}).items():
                 if key in LINE:
-                    defaults.setdefault(key, []).append(value)
-    return Review(review.header, _apply_line_defaults(review.lines, defaults), review.notes)
+                    defaults.setdefault(key, []).append(Candidate(
+                        value, Origin("default"), 0, "Regel-Standardwert; bitte fachlich prüfen",
+                        rule_ids=(sha256(mapping_bytes(mapping)).hexdigest(),),
+                    ))
+    preferences = preferences or {}
+    return Review(review.header, tuple(
+        {key: _preferred(field, preferences.get(key, set())) for key, field in line.items()}
+        for line in _apply_line_defaults(review.lines, defaults)
+    ), review.notes)
 
 
 def proposals(
     rows: tuple[Row, ...], learned: Iterable[Mapping] = (), imported: Mapping | None = None,
+    preferences: dict[str, set[tuple[str, str]]] | None = None,
 ) -> Review:
     """Rank local proposals and preserve conflicts instead of choosing a plausible value."""
     head: dict[str, list[Candidate]] = {key: [] for key in HEADER}
@@ -562,16 +637,20 @@ def proposals(
         rules.append(("imported", imported))
     notes: list[str] = []
     table_views: list[tuple[list[Table], list[dict[str, FieldReview]]]] = []
-    header_defaults: dict[str, list[str]] = {}
-    line_defaults: dict[str, list[str]] = {}
+    header_defaults: dict[str, list[Candidate]] = {}
+    line_defaults: dict[str, list[Candidate]] = {}
     for kind, mapping in rules:
         if not matches(rows, mapping):
             if kind == "imported":
                 notes.append("Import passt nicht: Aussteller oder Layoutanker fehlen bzw. sind mehrdeutig.")
             continue
         notes.append(f"{'Gelernte Regel' if kind == 'learned' else 'Import'}: Aussteller + {len(mapping['selector']['anchors'])} Layoutanker eindeutig.")
+        rule_id = sha256(mapping_bytes(mapping)).hexdigest()
         for key, value in mapping.get("defaults", {}).items():
-            (header_defaults if key in HEADER else line_defaults).setdefault(key, []).append(value)
+            (header_defaults if key in HEADER else line_defaults).setdefault(key, []).append(
+                Candidate(value, Origin("default"), 0, "Regel-Standardwert; bitte fachlich prüfen",
+                          rule_ids=(rule_id,))
+            )
         for key, rule in mapping["fields"].items():
             crops = [(row, crop) for row in rows
                      if rule["page"] <= row.page <= rule.get("page_end", rule["page"])
@@ -602,7 +681,7 @@ def proposals(
                     c.source.kind == "label" and c.source.page == hit.source.page
                     and c.source.box == hit.source.box and c.anchor == hit.anchor
                 )]
-            head[key].extend(hits)
+            head[key].extend(replace(hit, rule_ids=(rule_id,)) for hit in hits)
         if mapping["lines"]:
             mapped_lines = []
             for table in mapping["lines"]:
@@ -610,6 +689,11 @@ def proposals(
                 if view is None:
                     notes.append("Tabelle passt nicht: Spalten, Zeilen und Seitenende prüfen.")
                     break
+                view = [
+                    {key: FieldReview(field.state, tuple(
+                        replace(candidate, rule_ids=(rule_id,)) for candidate in field.candidates
+                    )) for key, field in line.items()} for line in view
+                ]
                 mapped_lines.extend(view)
             else:
                 table_views.append((mapping["lines"], mapped_lines))
@@ -659,19 +743,15 @@ def proposals(
         notes.append("Mehrere Tabellenregeln widersprechen sich; Positionen prüfen.")
         count = max(len(view) for view in [heuristics, *line_views])
         lines = [
-            {key: _rank(Candidate(c.text, Origin("imported", c.source.page, c.source.box),
-                                  c.score, "Widersprechende Tabelle", c.anchor)
+            {key: _rank(replace(c, source=Origin("imported", c.source.page, c.source.box),
+                                reason="Widersprechende Tabelle")
                         for view in [heuristics, *line_views] if index < len(view)
                         for c in view[index][key].candidates) for key in LINE}
             for index in range(count)
         ]
     for key, values in header_defaults.items():
         if not head[key] and (key != "BT-81" or len(_rank(head["BT-84"]).candidates) == 1):
-            head[key].extend(
-                Candidate(value, Origin("default"), 0,
-                          "Regel-Standardwert; bitte fachlich prüfen")
-                for value in values
-            )
+            head[key].extend(values)
     lines = list(_apply_line_defaults(lines, line_defaults))
     if not lines:
         notes.append("Keine sicher segmentierte Tabelle. Positionen anhand des PDF-Texts anlegen.")
@@ -683,7 +763,15 @@ def proposals(
         if covered and uncovered:
             notes.append(f"Seite(n) {', '.join(map(str, uncovered))} ohne Tabellenkopf: "
                          "dort stehende Positionen wurden nicht übernommen – prüfen.")
-    return Review({key: _rank(value) for key, value in head.items()}, tuple(lines), tuple(notes))
+    preferences = preferences or {}
+    same_line_count = len({len(view) for view in [heuristics, *line_views] if view}) <= 1
+    return Review(
+        {key: _preferred(_rank(value), preferences.get(key, set())) for key, value in head.items()},
+        tuple({key: _preferred(field, preferences.get(key, set())) if same_line_count else field
+               for key, field in line.items()}
+              for line in lines),
+        tuple(notes),
+    )
 
 
 def rule_gaps(rows: tuple[Row, ...], mapping: Mapping) -> int | None:
@@ -921,7 +1009,7 @@ def learn(
 
 def learn_field(
     rows: tuple[Row, ...], review: Review, draft: Draft, imported: Mapping | None,
-    index: int, key: str,
+    index: int, key: str, *, _detected: bool = False,
 ) -> Mapping:
     """Build one field rule without learning unconfirmed neighboring fields."""
     definitions = HEADER if index < 0 else LINE
@@ -958,6 +1046,11 @@ def learn_field(
                     return learn(rows, review, draft, subset)
             else:
                 return learn(rows, review, draft, subset)
+    if _detected:
+        raise InvoiceError(
+            f"{key}: Der bestätigte Wert konnte nicht eindeutig zugeordnet werden; "
+            "Feld erneut im PDF zuordnen und bestätigen."
+        )
     if values[key].source.kind == "manual":
         needle = re.compile(r"(?<!\w)" + re.escape(values[key].text) + r"(?!\w)", re.IGNORECASE)
         locations = []
@@ -988,7 +1081,7 @@ def learn_field(
         page, box = locations[0]
         base = imported if imported is not None and matches(rows, imported) else None
         detected = map_region(rows, draft, base, key, page, box)
-        return learn_field(rows, review, draft, detected, index, key)
+        return learn_field(rows, review, draft, detected, index, key, _detected=True)
     if index >= 0:
         field = review.lines[index].get(key, FieldReview(Status.MISSING))
         candidates = [
@@ -1000,7 +1093,7 @@ def learn_field(
         source = candidates[0].source
         assert source.page is not None and source.box is not None
         detected = map_region(rows, draft, None, key, source.page, source.box)
-        return learn_field(rows, review, draft, detected, index, key)
+        return learn_field(rows, review, draft, detected, index, key, _detected=True)
     selected_header = {name: draft.header[name] for name in {"BT-27", key} if name in draft.header}
     candidate = learn(rows, review, Draft(selected_header, ()), None)
     if key not in candidate["fields"]:
