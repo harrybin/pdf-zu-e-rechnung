@@ -76,3 +76,4 @@ def test_visual_review_rejection_does_not_report_success(sample, draft, tmp_path
     )
     assert (summary.succeeded, summary.failed) == (0, 1)
     assert document.state == State.FAILED
+    assert summary.failures == ((sample.name, "Inhaltstreue nicht freigegeben."),)

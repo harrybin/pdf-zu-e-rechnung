@@ -20,6 +20,7 @@ class ExportSummary:
     failed: int
     canceled: int
     text_mismatch: bool
+    failures: tuple[tuple[str, str], ...] = ()
 
 
 def export_documents(
@@ -35,10 +36,12 @@ def export_documents(
 ) -> ExportSummary:
     """Run the existing fail-closed export separately for each approved document."""
     succeeded = failed = canceled = 0
+    failures: list[tuple[str, str]] = []
     for index, doc in ready:
         if doc.source is None:
             doc.state, doc.message = State.FAILED, "Original nicht mehr verfügbar; neu laden."
             failed += 1
+            failures.append((doc.path.name, doc.message))
             notify(index)
             continue
 
@@ -71,14 +74,16 @@ def export_documents(
         except InvoiceError as exc:
             doc.state, doc.message = State.FAILED, str(exc)
             failed += 1
+            failures.append((doc.path.name, doc.message))
         except Exception as exc:
             logger.error("document_error stage=export type=%s", type(exc).__name__)
             doc.state, doc.message = State.FAILED, "Prüfung fehlgeschlagen; keine neue Datei."
             failed += 1
+            failures.append((doc.path.name, doc.message))
         notify(index)
     text_mismatch = any(
         doc.state == State.FAILED
         and doc.message.startswith("Inhaltstreue fehlgeschlagen: Text unterscheidet sich")
         for _, doc in ready
     )
-    return ExportSummary(succeeded, failed, canceled, text_mismatch)
+    return ExportSummary(succeeded, failed, canceled, text_mismatch, tuple(failures))
