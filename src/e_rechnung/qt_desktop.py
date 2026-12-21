@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -450,7 +451,19 @@ class DesktopWindow(QMainWindow):
         self.listing.blockSignals(True)
         self.listing.clear()
         for doc in self.documents:
-            self.listing.addItem(f"{doc.path.name}\n{doc.state}")
+            name = f"✓ {doc.path.name}" if doc.state == State.EXPORTED else doc.path.name
+            item = QListWidgetItem(f"{name}\n{doc.state}")
+            color = {
+                State.EXPORTED: ("#1b5e20", "#e8f5e9"),
+                State.REVIEW: ("#8a4b08", "#fff3e0"),
+                State.FAILED: ("#b71c1c", "#ffebee"),
+            }.get(doc.state)
+            if color:
+                item.setForeground(QColor(color[0]))
+                item.setBackground(QColor(color[1]))
+            if doc.message:
+                item.setToolTip(doc.message)
+            self.listing.addItem(item)
         if self.documents:
             self.listing.setCurrentRow(max(0, min(current, len(self.documents) - 1)))
         self.listing.blockSignals(False)
@@ -710,7 +723,12 @@ class DesktopWindow(QMainWindow):
         if summary.failed:
             if summary.text_mismatch:
                 message += "\nBeim Inhaltsvergleich wurde eine Textabweichung festgestellt."
-            QMessageBox.warning(self, "Export nicht vollständig", message + "\nDetails stehen beim Beleg.")
+            details = "\n".join(
+                f"{name}: {error}" for name, error in summary.failures
+            )
+            if details:
+                message += "\n\nFehlgeschlagene Belege:\n" + details
+            QMessageBox.warning(self, "Export nicht vollständig", message)
         else:
             QMessageBox.information(self, "Export abgeschlossen", message)
 

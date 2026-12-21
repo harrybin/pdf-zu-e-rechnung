@@ -65,6 +65,28 @@ def test_selecting_read_document_shows_preview(window, sample):
     assert window.preview.image is not None
 
 
+@pytest.mark.parametrize(
+    ("state", "message", "color", "background", "checkmark"),
+    [
+        (State.EXPORTED, "Hybrid geprüft: result.pdf", "#1b5e20", "#e8f5e9", True),
+        (State.REVIEW, "Pflichtangabe fehlt.", "#8a4b08", "#fff3e0", False),
+        (State.FAILED, "PDF/A-3b-Prüfung fehlgeschlagen.", "#b71c1c", "#ffebee", False),
+    ],
+)
+def test_document_list_uses_state_colors_and_error_tooltip(
+    window, sample, state, message, color, background, checkmark,
+):
+    doc = Document(sample, state=state, message=message)
+    window.documents = [doc]
+    window._refresh_documents(0)
+
+    item = window.listing.item(0)
+    assert item.foreground().color().name() == color
+    assert item.background().color().name() == background
+    assert item.toolTip() == message
+    assert item.text().startswith("✓ ") is checkmark
+
+
 @pytest.mark.parametrize("width", [750, 1440])
 def test_main_actions_and_value_editor_remain_visible_above_fields(window, app, width):
     window.show()

@@ -2257,10 +2257,12 @@ class Desktop:
     def _export_all(self, ready: list[tuple[int, Document]], destination: Path,
                     tools: PdfTools | None, xml_only: bool) -> None:
         succeeded = failed = canceled = 0
+        failures: list[tuple[str, str]] = []
         for index, doc in ready:
             if doc.source is None:
                 doc.state, doc.message = State.FAILED, "Original nicht mehr verfügbar; neu laden."
                 failed += 1
+                failures.append((doc.path.name, doc.message))
                 self.jobs.put(lambda i=index: self._update_row(i, "Export"))
                 continue
 
@@ -2293,30 +2295,39 @@ class Desktop:
                 doc.state = State.FAILED
                 doc.message = str(exc)
                 failed += 1
+                failures.append((doc.path.name, doc.message))
             except Exception as exc:
                 logger.error("document_error stage=export type=%s", type(exc).__name__)
                 doc.state, doc.message = State.FAILED, "Prüfung fehlgeschlagen; keine neue Datei."
                 failed += 1
+                failures.append((doc.path.name, doc.message))
             self.jobs.put(lambda i=index: self._update_row(i, "Export"))
         text_mismatch = any(
             doc.state == State.FAILED
             and doc.message.startswith("Inhaltstreue fehlgeschlagen: Text unterscheidet sich")
             for _, doc in ready
         )
-        self.jobs.put(lambda: self._report_export(succeeded, failed, canceled, text_mismatch))
+        self.jobs.put(lambda: self._report_export(
+            succeeded, failed, canceled, text_mismatch, tuple(failures),
+        ))
 
-    def _report_export(self, succeeded: int, failed: int, canceled: int, text_mismatch: bool) -> None:
+    def _report_export(
+        self, succeeded: int, failed: int, canceled: int, text_mismatch: bool,
+        failures: tuple[tuple[str, str], ...] = (),
+    ) -> None:
         summary = f"{succeeded} erstellt · {failed} fehlgeschlagen · {canceled} abgebrochen."
         if failed:
-            messagebox.showwarning(
-                "Export nicht vollständig",
-                summary + (
+            message = summary
+            if text_mismatch:
+                message += (
                     "\nBeim Inhaltsvergleich wurde eine Textabweichung festgestellt; "
                     "dafür wurde kein PDF ausgegeben."
-                    if text_mismatch else ""
-                ) + "\nEinzelheiten stehen beim jeweiligen Beleg in der Spalte Hinweis.",
-                parent=self.root,
-            )
+                )
+            if failures:
+                message += "\n\nFehlgeschlagene Belege:\n" + "\n".join(
+                    f"{name}: {error}" for name, error in failures
+                )
+            messagebox.showwarning("Export nicht vollständig", message, parent=self.root)
         else:
             messagebox.showinfo("Export abgeschlossen", summary, parent=self.root)
 
