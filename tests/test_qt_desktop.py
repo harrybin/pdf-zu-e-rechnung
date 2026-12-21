@@ -71,10 +71,18 @@ def test_main_actions_and_value_editor_remain_visible_above_fields(window, app, 
     window.resize(width, 700)
     app.processEvents()
     bar = window.editor.action_bar
-    buttons = [*window.editor.common_buttons, window.editor.confirm_all_button, window.save_button]
-    assert all(button.isVisible() and bar.rect().contains(button.geometry()) for button in buttons)
-    assert all(not first.geometry().intersects(second.geometry())
-               for index, first in enumerate(buttons) for second in buttons[index + 1:])
+    assignment_buttons = [*window.editor.common_buttons, window.editor.confirm_all_button]
+    assert all(button.isVisible() and bar.rect().contains(button.geometry())
+               for button in assignment_buttons)
+    assert window.open_button.isVisible()
+    assert window.save_button.isVisible()
+    assert window.import_rules_button.isVisible()
+    assert window.export_rules_button.isVisible()
+    open_x = window.open_button.mapTo(window, window.open_button.rect().center()).x()
+    assignment_x = min(button.mapTo(window, button.rect().center()).x()
+                       for button in assignment_buttons)
+    export_x = window.save_button.mapTo(window, window.save_button.rect().center()).x()
+    assert open_x < assignment_x < export_x
     assert bar.mapTo(window, bar.rect().bottomLeft()).y() < window.splitter.mapTo(
         window, window.splitter.rect().topLeft()
     ).y()
@@ -97,8 +105,8 @@ def test_actions_disable_during_work_but_cancel_remains_available(window, app):
     app.processEvents()
     assert window.cancel_button.parentWidget().rect().contains(window.cancel_button.geometry())
     assert all(window.editor.action_bar.rect().contains(button.geometry())
-               for button in (*window.editor.common_buttons, window.editor.confirm_all_button,
-                              window.save_button))
+               for button in (*window.editor.common_buttons, window.editor.confirm_all_button))
+    assert window.save_button.parentWidget().rect().contains(window.save_button.geometry())
     window.editor.pick_button.setEnabled(True)
     assert not window.editor.pick_button.isEnabled()
     window.editor.pick_button.setEnabled(before[1])

@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from e_rechnung.batch import Document
 from e_rechnung.extract import Candidate, FieldReview, Review, geometry, proposals
@@ -90,8 +90,7 @@ def test_bulk_confirmation_is_directly_accessible_and_keeps_ambiguous_values_ope
     doc.review.header["BT-27"] = FieldReview(Status.AMBIGUOUS, (candidate("A"), candidate("B")))
     editor.refresh()
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    button = next(button for button in editor.findChildren(QPushButton)
-                  if button.text() == "Alle eindeutigen Vorschläge bestätigen…")
+    button = editor.confirm_all_button
     button.click()
     assert doc.draft.header["BT-1"].status == Status.CONFIRMED
     assert "BT-27" not in doc.draft.header
@@ -119,14 +118,14 @@ def test_confirmed_rows_are_green_but_invalid_fields_remain_distinct(editor):
     editor.refresh()
     row = next(row for row in range(editor.fields.rowCount())
                if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
-    assert editor.fields.item(row, 1).background().color().name() == "#e4f5ef"
-    assert editor.fields.item(row, 1).foreground().color().name() == "#17644f"
+    assert editor.fields.item(row, 2).background().color().name() == "#e4f5ef"
+    assert editor.fields.item(row, 2).foreground().color().name() == "#17644f"
     doc.invalid_fields = ((-1, "BT-1"),)
     editor.refresh()
     row = next(row for row in range(editor.fields.rowCount())
                if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
-    assert editor.fields.item(row, 1).background().color().name() != "#e4f5ef"
-    assert editor.fields.item(row, 1).text() == "prüfen"
+    assert editor.fields.item(row, 2).background().color().name() != "#e4f5ef"
+    assert editor.fields.item(row, 2).text() == "prüfen"
 
 
 def test_selected_ambiguous_proposal_does_not_partially_confirm(editor):

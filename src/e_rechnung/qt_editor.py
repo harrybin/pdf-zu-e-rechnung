@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFileDialog,
+    QHBoxLayout,
     QLabel,
     QLayout,
     QMenu,
@@ -255,7 +256,7 @@ class InvoiceEditor(QWidget):
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.fields = _FieldTable(0, 5)
-        self.fields.setHorizontalHeaderLabels(("Feld", "Status", "Wert", "Herkunft", "Zuordnung"))
+        self.fields.setHorizontalHeaderLabels(("Feld", "Wert", "Status", "Herkunft", "Zuordnung"))
         self.fields.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.fields.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.fields.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -263,9 +264,11 @@ class InvoiceEditor(QWidget):
         self.fields.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.fields.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.fields.setAccessibleName("Rechnungsfelder")
+        self.fields.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.fields.customContextMenuRequested.connect(self._field_context_menu)
         self.fields.horizontalHeader().setStretchLastSection(True)
         self.fields.setSortingEnabled(True)
-        self.fields.sortByColumn(1, Qt.SortOrder.AscendingOrder)
+        self.fields.sortByColumn(2, Qt.SortOrder.AscendingOrder)
         self.fields.itemSelectionChanged.connect(self._selection_changed)
         self.fields.editRequested.connect(self._type_into_field)
         self.fields.confirmRequested.connect(lambda: self._action(self.confirm_field))
@@ -284,7 +287,6 @@ class InvoiceEditor(QWidget):
         self.action_bar = QWidget()
         self.action_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.action_layout = _ActionLayout(self.action_bar)
-        layout.insertWidget(0, self.action_bar)
         button = QPushButton("Bestätigen")
         button.clicked.connect(lambda: self._action(self.confirm_field))
         self.action_layout.addWidget(button)
@@ -434,21 +436,37 @@ class InvoiceEditor(QWidget):
                         location += f", S. {origin.page}"
                     row = self.fields.rowCount()
                     self.fields.insertRow(row)
-                    for column, text in enumerate((name, status, value.text if value else
-                                                   candidate.text if candidate else "", location,
+                    for column, text in enumerate((name, value.text if value else
+                                                   candidate.text if candidate else "", status, location,
                                                    "zugeordnet" if mapped else "nicht zugeordnet")):
-                        item = _StatusItem(text) if column == 1 else QTableWidgetItem(text)
-                        if column == 1:
+                        item = _StatusItem(text) if column == 2 else QTableWidgetItem(text)
+                        if column == 2:
                             item.setData(Qt.ItemDataRole.UserRole, priority)
-                        if (value is not None and value.status == Status.CONFIRMED
+                        if (column == 2 and value is not None and value.status == Status.CONFIRMED
                                 and (index, key) not in doc.invalid_fields):
                             item.setBackground(QColor("#e4f5ef"))
                             item.setForeground(QColor("#17644f"))
-                        if column == 1 and status in {"fehlt", "prüfen", "mehrdeutig"}:
+                        if column == 2 and status in {"fehlt", "prüfen", "mehrdeutig"}:
                             item.setForeground(QColor("#a52c32"))
                         if column == 0:
                             item.setData(Qt.ItemDataRole.UserRole, (index, key))
                         self.fields.setItem(row, column, item)
+                    if status == "prüfen" and value is not None:
+                        status_widget = QWidget()
+                        status_layout = QHBoxLayout(status_widget)
+                        status_layout.setContentsMargins(4, 2, 4, 2)
+                        status_layout.setSpacing(4)
+                        status_layout.addWidget(QLabel("prüfen"))
+                        confirm = QPushButton("Wert bestätigen")
+                        confirm.setAccessibleName(
+                            f"Wert bestätigen: {name}"
+                        )
+                        confirm.clicked.connect(
+                            lambda _checked=False, field=(index, key): self._confirm_status_value(field)
+                        )
+                        status_layout.addWidget(confirm)
+                        status_layout.addStretch()
+                        self.fields.setCellWidget(row, 2, status_widget)
         self.fields.setSortingEnabled(True)
         self._refreshing = False
         self.select_fields(selected)
@@ -497,6 +515,39 @@ class InvoiceEditor(QWidget):
             f" {c.source.box or ''} / {c.score}: {c.reason}"
             for c in field.candidates[:4]
         ) or "Manuell prüfen. Datum JJJJ-MM-TT, Zahlen mit Dezimalpunkt.")
+
+    def _field_context_menu(self, position) -> None:
+        selected = self._selection()
+        menu = QMenu(self.fields)
+        confirm = menu.addAction("Feld bestätigen")
+        confirm.setEnabled(bool(selected))
+        confirm.triggered.connect(lambda: self._action(self.confirm_field))
+        confirm_all = menu.addAction("Alle eindeutigen Vorschläge bestätigen…")
+        confirm_all.triggered.connect(lambda: self._action(self.confirm_unique))
+        menu.addSeparator()
+        assign = menu.addAction("Feld im PDF zuordnen")
+        assign.setEnabled(len(selected) == 1)
+        assign.triggered.connect(lambda: self._action(self._request_pick))
+        clear = menu.addAction("Weglassen / löschen")
+        clear.setEnabled(bool(selected))
+        clear.triggered.connect(lambda: self._action(self.clear_field))
+        remember = menu.addAction("Ausgewählte Regeln merken")
+        remember.setEnabled(bool(selected))
+        remember.triggered.connect(lambda: self._action(self.remember_field))
+        menu.addSeparator()
+        add_line = menu.addAction("Position hinzufügen")
+        add_line.triggered.connect(lambda: self._action(self.add_line))
+        remove_line = menu.addAction("Position entfernen")
+        remove_line.setEnabled(bool(selected))
+        remove_line.triggered.connect(lambda: self._action(self.remove_line))
+        menu.addSeparator()
+        mapping = menu.addAction("Mapping laden")
+        mapping.triggered.connect(lambda: self._action(self.load_mapping))
+        menu.exec(self.fields.viewport().mapToGlobal(position))
+
+    def _confirm_status_value(self, field: tuple[int, str]) -> None:
+        self.select_fields([field])
+        self._action(self.confirm_field)
 
     def _changed(self, selected=None) -> None:
         doc = self._document()
