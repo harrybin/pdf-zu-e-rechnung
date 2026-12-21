@@ -1,16 +1,44 @@
 """Synthetic, shareable fixtures. Never reference workspace invoices here."""
 
 from pathlib import Path
+from copy import deepcopy
+import json
 
 import pytest
 from reportlab.pdfgen import canvas
 
 from e_rechnung.invoice import Draft, Origin, Status, Value
+from e_rechnung.extract import Row, Word
+from e_rechnung.mappings import parse_mapping
 
 
 def confirmed(values: dict[str, str]) -> dict[str, Value]:
     """Make synthetic values explicitly confirmed."""
     return {key: Value(value, Origin("manual"), Status.CONFIRMED) for key, value in values.items()}
+
+
+@pytest.fixture
+def conflicting_rules():
+    rows = (
+        Row(1, (Word("Example Seller", (.05, .05, .30, .07)),)),
+        Row(1, (Word("Number:", (.05, .12, .19, .14)),
+                Word("PREFIX", (.20, .12, .28, .14)), Word("SYN-1", (.30, .12, .39, .14)))),
+    )
+    rule = {
+        "version": 1,
+        "selector": {"issuer": {"page": 1, "box": [.01, .01, .5, .1],
+                                "text": "Example Seller"}, "anchors": []},
+        "fields": {
+            key: {"page": 1, "box": [.01, .1, .5, .15], "anchor": "Number", "parser": "text"}
+            for key in ("BT-1", "BT-10")
+        },
+        "lines": [],
+    }
+    other = deepcopy(rule)
+    for field in other["fields"].values():
+        field.pop("anchor")
+        field["box"] = [.29, .1, .5, .15]
+    return rows, parse_mapping(json.dumps(rule).encode()), parse_mapping(json.dumps(other).encode())
 
 
 @pytest.fixture

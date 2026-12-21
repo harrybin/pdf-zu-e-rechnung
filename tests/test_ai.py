@@ -122,6 +122,21 @@ def test_copilot_client_uses_app_managed_runtime_storage(monkeypatch, tmp_path):
     assert os.environ["COPILOT_SKIP_CLI_DOWNLOAD"] == "0"
 
 
+def test_copilot_authentication_status_comes_from_sdk(monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def get_auth_status(self):
+            return SimpleNamespace(is_authenticated=True)
+
+    monkeypatch.setattr(ai, "_copilot_client", FakeClient)
+    assert ai.copilot_is_authenticated() is True
+
+
 def test_copilot_uses_toolless_sdk_and_validates_response(monkeypatch, mapping):
     captured = {}
     answer = json.dumps({"mapping": mapping, "notes": ["Sicherer Hinweis."]})
@@ -284,6 +299,19 @@ def test_visual_batch_keeps_every_document_and_uses_text_when_images_do_not_fit(
     assert all(attachment["mimeType"] == "image/png" and
                base64.b64decode(attachment["data"]).startswith(b"\x89PNG\r\n\x1a\n")
                for attachment in attachments)
+
+
+def test_visual_batch_reports_context_limit_before_contacting_provider(sample, monkeypatch):
+    from e_rechnung.extract import geometry
+
+    source, raw = PdfSource.open(sample)
+    document = ai.VisualInput(source, geometry(raw), ())
+    monkeypatch.setattr(ai, "MAX_CONTEXT_BYTES", 1)
+    monkeypatch.setattr(ai, "_copilot_client", lambda: pytest.fail("unexpected provider request"))
+    phases = []
+    with pytest.raises(ai.CopilotContextLimit):
+        ai.suggest_visual_batch((document,), Event(), phases.append)
+    assert phases == ["PDF-Text und Layoutregeln werden vorbereitet: 1/1…"]
 
 
 @pytest.mark.parametrize("opening", ["```json", "```JSON", "```"])

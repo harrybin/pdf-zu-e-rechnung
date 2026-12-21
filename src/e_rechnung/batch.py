@@ -147,6 +147,7 @@ def _matching_import(rows: tuple[Row, ...], imports: Iterable[Mapping]) -> Mappi
 def inspect_batch(
     documents: list[Document], learned: list[Mapping], cancel: Event,
     notify: Callable[[int, Document], None], imports: Iterable[Mapping] = (),
+    preferences: dict[str, set[tuple[str, str]]] | None = None,
 ) -> None:
     """Read each document independently and report progress, even after a bad PDF.
 
@@ -162,7 +163,7 @@ def inspect_batch(
                 document.source, raw = PdfSource.open(document.path)
                 document.rows = geometry(raw)
                 document.imported = _matching_import(document.rows, imports)
-                document.apply_review(proposals(document.rows, learned, document.imported))
+                document.apply_review(proposals(document.rows, learned, document.imported, preferences))
                 document.apply_omission_rules(learned)
             except InvoiceError as exc:
                 document.state, document.message = State.FAILED, str(exc)

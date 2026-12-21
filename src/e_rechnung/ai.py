@@ -254,6 +254,14 @@ class CopilotAbortError(InvoiceError):
     """The SDK could not stop a Copilot request after cancellation was requested."""
 
 
+class CopilotContextLimit(InvoiceError):
+    """The selected batch is too large to send safely."""
+
+
+class CopilotResponseError(InvoiceError):
+    """The SDK response cannot be interpreted as a complete batch."""
+
+
 async def _send_and_wait_cancellable(session, content: str, cancel: Event, **kwargs):
     request = asyncio.create_task(session.send_and_wait(content, **kwargs))
     while not request.done():
@@ -374,6 +382,7 @@ def suggest_visual_batch(
     hints: dict[bytes, int] = {}
     context = _rule_context_schema()
     for index, document in enumerate(documents, 1):
+        on_progress(f"PDF-Text und Layoutregeln werden vorbereitet: {index}/{len(documents)}…")
         if cancel.is_set():
             raise InvoiceError("KI-Mapping abgebrochen.")
         if not document.rows:
@@ -388,7 +397,7 @@ def suggest_visual_batch(
         **context, "documents": inputs, "rules_by_id": {i: json.loads(body) for body, i in hints.items()},
     }, ensure_ascii=False, separators=(",", ":"))
     if len(content.encode("utf-8")) > MAX_CONTEXT_BYTES:
-        raise InvoiceError("KI-Stapel überschreitet 192 KiB Textkontext; weniger PDFs auswählen.")
+        raise CopilotContextLimit("KI-Stapel überschreitet 192 KiB Textkontext; weniger PDFs auswählen.")
 
     async def fetch() -> str:
         async with _copilot_client() as client:
@@ -416,6 +425,7 @@ def suggest_visual_batch(
                 budget = MAX_VISION_BYTES
                 try:
                     for index, document in enumerate(documents, 1):
+                        on_progress(f"PDF-Seitenbilder werden vorbereitet: {index}/{len(documents)}…")
                         for page, data in enumerate(_render_invoice(document.source, cancel, budget), 1):
                             images.append((f"Dokument {index} - Seite {page}.png", data))
                             budget -= len(data)
@@ -444,7 +454,7 @@ def suggest_visual_batch(
                 enable_config_discovery=False,
             ) as session:
                 on_progress("Copilot erstellt Werte und Regeln für den Stapel…"
-                            if eligible else "Bildlimit: Copilot nutzt den Text aller geprüften PDFs…")
+                            if eligible else "Copilot verarbeitet den Text aller geprüften PDFs ohne Bilder…")
                 response = await _send_and_wait_cancellable(
                     session, content, cancel, attachments=attachments, timeout=120,
                 )
@@ -453,17 +463,16 @@ def suggest_visual_batch(
                 raise InvoiceError("GitHub Copilot lieferte keinen reinen Text-Regelvorschlag.")
             return text
 
-    on_progress("PDF-Text und Layoutregeln werden vorbereitet…")
     answer = _run_copilot(fetch())
     on_progress("KI-Mappings werden geprüft…")
     payload = _visual_json(answer)
     if not isinstance(payload, dict) or payload.keys() - {"documents", "rules"} \
             or not isinstance(results := payload.get("documents"), dict) or results.keys() - inputs.keys():
-        raise InvoiceError("KI-Stapelantwort enthält unerwartete Dokumentkennungen.")
+        raise CopilotResponseError("KI-Stapelantwort enthält unerwartete Dokumentkennungen.")
     shared = payload.get("rules", {})
     if not isinstance(shared, dict) or len(shared) > len(inputs) \
             or any(not re.fullmatch(r"R[1-9][0-9]?", key) for key in shared):
-        raise InvoiceError("KI-Stapelantwort enthält ungültige gemeinsame Regelkennungen.")
+        raise CopilotResponseError("KI-Stapelantwort enthält ungültige gemeinsame Regelkennungen.")
     suggestions: list[VisualSuggestion | InvoiceError] = []
     for index in inputs:
         try:
@@ -611,6 +620,15 @@ def copilot_device_login(
     _run_copilot(sign_in())
 
 
+def copilot_is_authenticated() -> bool:
+    """Check the SDK's current account without exposing credentials."""
+    async def check() -> bool:
+        async with _copilot_client() as client:
+            return (await client.get_auth_status()).is_authenticated
+
+    return _run_copilot(check())
+
+
 def list_models(provider: str, api_key: str) -> list[str]:
     """Fetch a provider's available model identifiers only after the user requests it."""
     provider = _provider(provider)
@@ -729,7 +747,7 @@ def _answer(text: str) -> AISuggestion:
 def _visual_json(text: str) -> object:
     try:
         if len(text.encode("utf-8")) > MAX_API_RESPONSE:
-            raise InvoiceError("KI-Antwort überschreitet 2 MiB.")
+            raise CopilotResponseError("KI-Antwort überschreitet 2 MiB.")
         fenced = re.fullmatch(
             r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
             text.strip(), flags=re.IGNORECASE | re.DOTALL,
@@ -740,7 +758,7 @@ def _visual_json(text: str) -> object:
     except (UnicodeError, ValueError, RecursionError) as exc:
         if isinstance(exc, InvoiceError):
             raise
-        raise InvoiceError(
+        raise CopilotResponseError(
             "KI-Antwort ist kein eindeutiges JSON-Objekt. Bitte erneut versuchen."
         ) from exc
 

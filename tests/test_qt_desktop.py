@@ -3,6 +3,7 @@
 import os
 from copy import deepcopy
 from pathlib import Path
+from queue import Queue
 from threading import Event
 
 import pytest
@@ -12,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPointF, QSettings, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDropEvent, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMessageBox, QPushButton, QScrollArea,
+    QApplication, QCheckBox, QDialog, QFileDialog, QInputDialog, QLineEdit, QMessageBox, QPushButton, QScrollArea,
     QStatusBar,
 )
 
@@ -131,14 +132,14 @@ def test_main_actions_and_value_editor_remain_visible_above_fields(window, app, 
     assert not window.findChildren(QStatusBar)
 
 
-def test_export_stage_is_dark_grey_and_bulk_button_is_double_width(window, app):
+def test_export_stage_is_grey_and_bulk_button_is_double_width(window, app):
     previous_style = app.styleSheet()
     try:
         app.setStyleSheet(STYLE)
         window.resize(1440, 700)
         window.show()
         app.processEvents()
-        assert window.export_stage.palette().color(QPalette.ColorRole.Window).name() == "#41454c"
+        assert window.export_stage.palette().color(QPalette.ColorRole.Window).name() == "#686e78"
         button = window.editor.confirm_all_button
         assert button.width() == 2 * QPushButton.sizeHint(button).width()
         assert window.editor.action_bar.rect().contains(button.geometry())
@@ -394,6 +395,19 @@ def test_save_cancel_does_not_confirm_suggestions(window, sample, draft, monkeyp
     window._save_selected()
     assert doc.draft == before
     assert doc.state != State.EXPORTED
+
+
+def test_output_name_dialog_retries_invalid_name_and_accepts_cancel(window, tmp_path, monkeypatch):
+    choices = iter([("../outside.pdf", True), ("other.pdf", True), ("", False)])
+    warnings = []
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: next(choices))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: warnings.append(True))
+    answer = Queue()
+    window._output_name_dialog(tmp_path / "output.pdf", answer)
+    assert answer.get_nowait() == ("other.pdf", False)
+    assert warnings == [True]
+    window._output_name_dialog(tmp_path / "output.pdf", answer)
+    assert answer.get_nowait() == (None, False)
 
 
 def test_confirmed_preview_still_runs_export_gates(window, sample, draft, tmp_path, monkeypatch):

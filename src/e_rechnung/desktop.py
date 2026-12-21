@@ -765,12 +765,13 @@ class Desktop:
         documents = queue_documents(paths)
         learned = [mapping for _, mapping in self.store.list()]
         imports = [mapping for _, mapping in self.store.pending()]
+        preferences = self.store.preferences()
         self.documents = documents
         self._render_batch(0)
         self._run(lambda: inspect_batch(
             documents, learned, self.cancel,
             lambda index, _doc: self.jobs.put(lambda i=index: self._update_row(i, "Einlesen")),
-            imports,
+            imports, preferences,
         ))
 
     def remove_document(self) -> None:
@@ -1054,7 +1055,9 @@ class Desktop:
             base = next((rule for _, rule in self.store.list() if matches(doc.rows, rule)), None)
         mapping = map_region(doc.rows, doc.draft, base, key, page, box)
         review = proposals(doc.rows, imported=mapping)
-        review = apply_line_defaults(review, doc.rows, (rule for _, rule in self.store.list()))
+        review = apply_line_defaults(
+            review, doc.rows, (rule for _, rule in self.store.list()), self.store.preferences()
+        )
         if index < 0 and not review.header[key].candidates:
             raise InvoiceError("Mapping liefert keinen Wert; Bereich und Format prüfen.")
         doc.imported = mapping
@@ -1414,7 +1417,7 @@ class Desktop:
                 (*doc.review.lines, *({} for _ in range(len(doc.draft.lines) + 1 - len(doc.review.lines)))),
                 doc.review.notes,
             )
-            doc.update_review(apply_line_defaults(review, doc.rows, rules))
+            doc.update_review(apply_line_defaults(review, doc.rows, rules, self.store.preferences()))
         doc.draft = Draft(doc.draft.header, (*doc.draft.lines, {}))
         self._draft_changed(doc, f"{len(doc.draft.lines) - 1}:BT-126")
 
@@ -1492,7 +1495,7 @@ class Desktop:
                                       parent=self.root):
                 return
         learned = [rule for _, rule in self.store.list()]
-        review = proposals(doc.rows, learned, mapping)
+        review = proposals(doc.rows, learned, mapping, self.store.preferences())
         doc.imported = mapping
         doc.apply_review(review)
         doc.apply_omission_rules(learned)
@@ -1863,7 +1866,7 @@ class Desktop:
                         if (gaps := rule_gaps(doc.rows, candidate)) is not None
                     )
                     mapping = scored[0][3] if scored else doc.imported
-                    review = proposals(doc.rows, relevant, mapping)
+                    review = proposals(doc.rows, relevant, mapping, self.store.preferences())
                     notes = list(review.notes)
                     if not scored:
                         notes.append("KI-Mapping passt nicht eindeutig und wurde nicht übernommen."
@@ -1884,6 +1887,7 @@ class Desktop:
                     )
                     review = apply_line_defaults(
                         review, doc.rows, [*relevant, *([mapping] if mapping is not None else [])],
+                        self.store.preferences(),
                     )
                 except InvoiceError as exc:
                     failures.append(f"Stapelbeleg {index}: {exc}")

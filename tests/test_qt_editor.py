@@ -12,14 +12,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QInputDialog, QMessageBox, QPushButton
 
 from e_rechnung.batch import Document
 from e_rechnung.extract import Candidate, FieldReview, Review, geometry, proposals
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import RuleStore, import_mapping
 from e_rechnung.pdf import PdfSource
-from e_rechnung.qt_editor import FIELD_MIME_TYPE, InvoiceEditor, save_preview
+from e_rechnung.qt_editor import FIELD_MIME_TYPE, InvoiceEditor, _FieldNameDelegate, save_preview
 from e_rechnung.qt_preview import QtPdfPreview
 
 
@@ -39,6 +39,98 @@ def editor(app, tmp_path):
 
 def candidate(text, kind="label"):
     return Candidate(text, Origin(kind, 1), 1, "synthetic")
+
+
+def test_field_column_emphasizes_only_name_or_position_field(editor, app):
+    delegate = editor.fields.itemDelegateForColumn(0)
+    assert isinstance(delegate, _FieldNameDelegate)
+    assert delegate.parts("BT-1 Rechnungsnummer", (-1, "BT-1")) == ("BT-1 ", "Rechnungsnummer")
+    assert delegate.parts("Pos. 1: BT-126 Positionsnummer", (0, "BT-126")) == (
+        "Pos. 1: ", "BT-126 Positionsnummer",
+    )
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert not editor.fields.item(row, 0).font().bold()
+    editor.show()
+    app.processEvents()
+    assert not editor.fields.grab().isNull()
+
+
+def test_choose_rule_for_one_field_preserves_other_review_and_draft(
+    editor, conflicting_rules, monkeypatch
+):
+    rows, first, second = conflicting_rules
+    store = editor.store
+    first_id, second_id = store.remember(first), store.remember(second)
+    doc = editor.document
+    doc.rows = rows
+    doc.apply_review(proposals(rows, [first, second]))
+    doc.draft.header["BT-27"] = Value("Example Seller", Origin("manual"), Status.CONFIRMED)
+    other_field = doc.review.header["BT-10"]
+    editor.refresh()
+    editor.select_fields([(-1, "BT-1")])
+    assert not editor.prefer_rule_button.isHidden()
+    monkeypatch.setattr(
+        QInputDialog, "getItem",
+        lambda _parent, _title, _label, items, *_args: (
+            next(item for item in items if first_id[:10] in item), True
+        ),
+    )
+    editor.prefer_rule_button.click()
+    assert store.preferences()["BT-1"] == {(first_id, second_id)}
+    assert doc.review.header["BT-1"].state == Status.SUGGESTED
+    assert doc.review.header["BT-10"] == other_field
+    assert doc.draft.header["BT-27"].text == "Example Seller"
+    assert "BT-1" not in doc.draft.header
+    assert editor.toast.message.text() == "Regelpriorität für dieses Feld gespeichert; Wert prüfen."
+    editor.confirm_field()
+    confirmed = doc.draft.header["BT-1"]
+    editor.reset_rule_priority()
+    assert not store.preferences()
+    assert doc.review.header["BT-1"].state == Status.AMBIGUOUS
+    assert doc.review.header["BT-10"] == other_field
+    assert doc.draft.header["BT-27"].text == "Example Seller"
+    assert doc.draft.header["BT-1"] == confirmed
+
+
+def test_cancel_rule_selection_does_not_change_review(editor, conflicting_rules, monkeypatch):
+    rows, first, second = conflicting_rules
+    editor.store.remember(first)
+    editor.store.remember(second)
+    doc = editor.document
+    doc.rows = rows
+    doc.apply_review(proposals(rows, [first, second]))
+    editor.refresh()
+    editor.select_fields([(-1, "BT-1")])
+    before = deepcopy(doc.review)
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *_args: ("", False))
+    editor.prefer_rule_button.click()
+    assert doc.review == before
+    assert not editor.store.preferences()
+
+
+def test_choose_rule_keeps_independent_ai_proposal(editor, conflicting_rules, monkeypatch):
+    rows, first, second = conflicting_rules
+    first_id = editor.store.remember(first)
+    editor.store.remember(second)
+    doc = editor.document
+    doc.rows = rows
+    doc.apply_review(proposals(rows, [first, second]))
+    field = doc.review.header["BT-1"]
+    doc.review.header["BT-1"] = FieldReview(
+        Status.AMBIGUOUS, (*field.candidates, candidate("AI-SYN", "ai"))
+    )
+    editor.refresh()
+    editor.select_fields([(-1, "BT-1")])
+    monkeypatch.setattr(
+        QInputDialog, "getItem",
+        lambda _parent, _title, _label, items, *_args: (
+            next(item for item in items if first_id[:10] in item), True
+        ),
+    )
+    editor.prefer_rule_button.click()
+    assert doc.review.header["BT-1"].state == Status.AMBIGUOUS
+    assert {c.text for c in doc.review.header["BT-1"].candidates} == {"PREFIX SYN-1", "AI-SYN"}
 
 
 def test_preview_is_nonmutating_and_marks_ambiguity_and_omission(editor):
@@ -124,7 +216,7 @@ def test_confirmed_rows_are_green_but_invalid_fields_remain_distinct(editor):
     editor.refresh()
     row = next(row for row in range(editor.fields.rowCount())
                if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
-    assert editor.fields.item(row, 0).font().bold()
+    assert not editor.fields.item(row, 0).font().bold()
     assert editor.fields.item(row, 1).font().bold()
     assert editor.fields.item(row, 2).background().color().name() == "#e4f5ef"
     assert editor.fields.item(row, 2).foreground().color().name() == "#17644f"
@@ -187,6 +279,10 @@ def test_ambiguous_invalid_field_requires_explicit_choice(editor):
                if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
     assert editor.fields.item(row, 1).text() == "Mehrere Vorschläge – bitte auswählen"
     assert editor.fields.item(row, 2).text() == "mehrdeutig"
+    choices = editor.fields.cellWidget(row, 1)
+    assert isinstance(choices, QComboBox)
+    assert choices.currentIndex() == -1
+    assert [choices.itemText(i) for i in range(choices.count())] == ["SYN-001", "SYN-002"]
     assert editor.fields.item(row, 3).text() == ""
     assert editor.fields.cellWidget(row, 2) is None
     editor.select_fields([(-1, "BT-1")])
@@ -202,6 +298,109 @@ def test_ambiguous_invalid_field_requires_explicit_choice(editor):
     assert doc.draft.header["BT-1"].text == "SYN-001"
     assert doc.draft.header["BT-1"].source.kind == "imported"
     assert editor.value.lineEdit().placeholderText() == ""
+
+
+def test_table_choice_confirms_value_and_prioritizes_only_its_field(editor, conflicting_rules, app):
+    rows, first, second = conflicting_rules
+    first_id, second_id = editor.store.remember(first), editor.store.remember(second)
+    editor.store.prefer("BT-1", second_id, {first_id})
+    doc = editor.document
+    doc.rows = rows
+    doc.apply_review(proposals(rows, [first, second]))
+    other = doc.review.header["BT-10"]
+    field = doc.review.header["BT-1"]
+    selected = next(c.text for c in field.candidates if first_id in c.rule_ids)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    choices = editor.fields.cellWidget(row, 1)
+    index = choices.findText(selected)
+    choices.setCurrentIndex(index)
+    choices.activated.emit(index)
+    app.processEvents()
+    assert doc.draft.header["BT-1"].text == selected
+    assert doc.draft.header["BT-1"].status == Status.CONFIRMED
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert editor.fields.item(row, 2).text() == "bestätigt"
+    assert editor.store.preferences() == {"BT-1": {(first_id, second_id)}}
+    assert doc.review.header["BT-10"] == other
+    assert "BT-10" not in doc.draft.header
+    assert proposals(rows, [first, second], preferences=editor.store.preferences()).header["BT-1"].state \
+        == Status.SUGGESTED
+
+
+def test_table_choice_without_competing_rules_confirms_without_priority(editor, app):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(Status.AMBIGUOUS, (candidate("A"), candidate("B")))
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    choices = editor.fields.cellWidget(row, 1)
+    choices.setCurrentIndex(1)
+    choices.activated.emit(1)
+    app.processEvents()
+    assert doc.draft.header["BT-1"].text == "B"
+    assert not editor.store.preferences()
+    assert "keine eindeutige Regelpriorität" in editor.toast.message.text()
+
+
+def test_table_choice_prioritizes_all_rules_supporting_the_selected_value(editor, conflicting_rules, app):
+    rows, first, second = conflicting_rules
+    same_value = deepcopy(first)
+    same_value["fields"]["BT-10"] = deepcopy(second["fields"]["BT-10"])
+    winners = {editor.store.remember(rule) for rule in (first, same_value)}
+    loser = editor.store.remember(second)
+    doc = editor.document
+    doc.rows = rows
+    doc.apply_review(proposals(rows, [first, same_value, second]))
+    selected = next(c.text for c in doc.review.header["BT-1"].candidates
+                    if set(c.rule_ids) & winners)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    choices = editor.fields.cellWidget(row, 1)
+    index = choices.findText(selected)
+    choices.activated.emit(index)
+    app.processEvents()
+    assert doc.draft.header["BT-1"].text == selected
+    assert editor.store.preferences()["BT-1"] == {(winner, loser) for winner in winners}
+
+
+def test_table_choice_does_not_prioritize_a_rule_proposing_multiple_values(editor, app):
+    doc = editor.document
+    rule = "a" * 64
+    doc.review.header["BT-1"] = FieldReview(Status.AMBIGUOUS, (
+        Candidate("A", Origin("learned", 1), 1, "synthetic", rule_ids=(rule,)),
+        Candidate("B", Origin("learned", 1), 1, "synthetic", rule_ids=(rule,)),
+    ))
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    choices = editor.fields.cellWidget(row, 1)
+    choices.activated.emit(0)
+    app.processEvents()
+    assert doc.draft.header["BT-1"].text == "A"
+    assert not editor.store.preferences()
+
+
+def test_table_choice_respects_rejected_discard_of_pending_edit(editor, app, monkeypatch):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(Status.AMBIGUOUS, (candidate("A"), candidate("B")))
+    editor.refresh()
+    editor.select_fields([(-1, "BT-1")])
+    editor.value.setEditText("pending")
+    editor._mark_editing()
+    monkeypatch.setattr(editor, "_confirm", lambda *_: False)
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    choices = editor.fields.cellWidget(row, 1)
+    choices.setCurrentIndex(1)
+    choices.activated.emit(1)
+    app.processEvents()
+    assert "BT-1" not in doc.draft.header
+    assert editor.value.currentText() == "pending"
+    assert editor._editing and choices.currentIndex() == -1
 
 
 def test_confirmed_ambiguous_field_shows_confirmed_value(editor):
@@ -587,6 +786,7 @@ def test_action_menu_preserves_rare_actions_and_position_addition(editor):
     assert {action.text() for action in menu.actions()} == {
         "Weglassen / löschen",
         "Position hinzufügen", "Position entfernen", "Mapping laden",
+        "Regelpriorität für Feld zurücksetzen",
         "Ausgew\u00e4hlte Regeln merken", "Alle Regeln merken",
     }
     assert all(button.text() != "Position hinzufügen" for button in editor.common_buttons)

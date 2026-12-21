@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen import canvas
 
@@ -13,7 +14,8 @@ from e_rechnung.cii import XmlValidator, cii_bytes
 from e_rechnung.invoice import InvoiceError, reconcile
 from e_rechnung.extract import geometry
 from e_rechnung.pdf import (
-    PdfSource, PdfTools, _compare, _compatible_xmp, check_attachment, export, pdfa_valid, preview_page, publish,
+    OutputNameCanceled, PdfSource, PdfTools, _compare, _compare_images, _compatible_xmp, _publish_output,
+    alternate_output_target, check_attachment, export, pdfa_valid, preview_page, publish,
     recover_work,
 )
 
@@ -54,9 +56,56 @@ def test_fidelity_text_comparison_ignores_pdf_content_stream_order(tmp_path):
     write_pdf(reordered, reversed(rows))
     write_pdf(changed, (*rows[:-1], (380, 660, "Tax 20.00")))
 
-    assert _compare(original, reordered, lambda: None) == (True, 1)
+    assert _compare(original, reordered, lambda: None) == ("gleich", 1)
     with pytest.raises(InvoiceError, match="Text unterscheidet sich"):
         _compare(original, changed, lambda: None)
+
+
+def test_fidelity_image_tolerance_is_bounded():
+    original = Image.new("RGB", (100, 100), "white")
+    adjusted = original.copy()
+    adjusted.putpixel((1, 1), (159, 159, 159))
+    assert _compare_images(original, adjusted) == "Bildtoleranz"
+
+    adjusted.putpixel((1, 1), (158, 159, 159))
+    assert _compare_images(original, adjusted) == "abweichend"
+    assert _compare_images(original, Image.new("RGB", (99, 100), "white")) == "abweichend"
+
+    adjusted = original.copy()
+    for x in range(15):
+        adjusted.putpixel((x, 0), (159, 159, 159))
+    assert _compare_images(original, adjusted) == "abweichend"
+
+    adjusted = Image.new("RGB", (100, 100), (254, 254, 254))
+    assert _compare_images(original, adjusted) == "abweichend"
+
+
+def test_fidelity_tolerance_limits_include_the_boundary():
+    original = Image.new("RGB", (100, 100), "white")
+    adjusted = original.copy()
+    for x in range(50):
+        adjusted.putpixel((x, 0), (254, 254, 254))
+    assert _compare_images(original, adjusted) == "Bildtoleranz"
+    adjusted.putpixel((50, 0), (254, 254, 254))
+    assert _compare_images(original, adjusted) == "abweichend"
+
+    adjusted = original.copy()
+    for x in range(25):
+        adjusted.putpixel((x, 0), (204, 204, 204))
+    assert _compare_images(original, adjusted) == "Bildtoleranz"
+    adjusted.putpixel((25, 0), (204, 204, 204))
+    assert _compare_images(original, adjusted) == "abweichend"
+
+
+def test_fidelity_detects_graphical_changes_even_when_text_matches(tmp_path):
+    original, changed = (tmp_path / name for name in ("original.pdf", "changed.pdf"))
+    for path, rectangle in ((original, True), (changed, False)):
+        pdf = canvas.Canvas(str(path), pagesize=(600, 800))
+        pdf.drawString(40, 740, "Invoice SYN-001")
+        if rectangle:
+            pdf.rect(40, 650, 50, 20, fill=1)
+        pdf.save()
+    assert _compare(original, changed, lambda: None) == ("abweichend", 1)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
@@ -106,6 +155,78 @@ def test_exclusive_publication(tmp_path):
     assert {file.name for file in tmp_path.iterdir()} == {source.name, target.name}
     assert target.read_bytes() == b"complete"
     assert source.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize(("filename", "valid"), [
+    ("andere.pdf", True), ("../andere.pdf", False), ("C:\\andere.pdf", False),
+    ("CON.pdf", False), ("andere.txt", False), (".pdf", False), ("andere.pdf ", False),
+])
+def test_alternate_output_name_stays_in_directory_and_keeps_type(tmp_path, filename, valid):
+    target = tmp_path / "output.pdf"
+    if valid:
+        assert alternate_output_target(target, filename) == tmp_path / filename
+    else:
+        with pytest.raises(InvoiceError, match="gültigen Dateinamen"):
+            alternate_output_target(target, filename)
+    with pytest.raises(InvoiceError, match="cii.xml"):
+        alternate_output_target(tmp_path / "output.cii.xml", "andere.xml")
+
+
+@pytest.mark.parametrize("suffix", [".zugferd.pdf", ".cii.xml"])
+def test_collision_offers_another_name_without_overwriting(sample, tmp_path, suffix):
+    source, original = PdfSource.open(sample)
+    target = tmp_path / ("export" + suffix)
+    first = tmp_path / ("export (1)" + suffix)
+    target.write_bytes(b"existing")
+    first.write_bytes(b"another existing")
+    names = iter((first.name, "export (2)" + suffix))
+    offered = []
+
+    def choose(path):
+        offered.append(path.name)
+        return next(names)
+
+    result = _publish_output(b"new output", target, source, lambda: None, tmp_path, choose)
+    assert result.name == "export (2)" + suffix and result.read_bytes() == b"new output"
+    assert offered == [target.name, first.name]
+    assert target.read_bytes() == b"existing" and first.read_bytes() == b"another existing"
+    assert sample.read_bytes() == original
+
+
+def test_collision_cancel_or_changed_original_never_publishes(sample, tmp_path):
+    source, _ = PdfSource.open(sample)
+    target = tmp_path / "output.pdf"
+    target.write_bytes(b"existing")
+    with pytest.raises(OutputNameCanceled):
+        _publish_output(b"new", target, source, lambda: None, tmp_path, lambda _: None)
+
+    def change_source(_target):
+        sample.write_bytes(b"%PDF-changed synthetic fixture")
+        return "other.pdf"
+
+    with pytest.raises(InvoiceError):
+        _publish_output(b"new", target, source, lambda: None, tmp_path, change_source)
+    assert target.read_bytes() == b"existing"
+    assert not (tmp_path / "other.pdf").exists()
+
+
+def test_collision_during_atomic_publication_offers_another_name(sample, tmp_path, monkeypatch):
+    source, _ = PdfSource.open(sample)
+    link = os.link
+    attempts = 0
+
+    def race(first, second):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise FileExistsError
+        link(first, second)
+
+    monkeypatch.setattr("e_rechnung.pdf.os.link", race)
+    target = tmp_path / "output.pdf"
+    result = _publish_output(b"new", target, source, lambda: None, tmp_path, lambda _: "other.pdf")
+    assert result.name == "other.pdf" and result.read_bytes() == b"new"
+    assert not target.exists()
 
 
 @pytest.mark.parametrize("kind", ["encrypted", "attachment", "signed", "inherited-signature", "file-annotation"])
@@ -176,6 +297,9 @@ def test_verified_hybrid_and_cii(draft, sample, tmp_path):
     assert not pdfa_valid(sample, tools)
     cii = export(source, draft, tmp_path, validator, xml_only=True, **options)
     assert cii.path.read_bytes() == cii_bytes(reconcile(draft)) and cii.pdfa is None
+    cii_copy = export(source, draft, tmp_path, validator, xml_only=True,
+                      choose_name=lambda _: "alternate.cii.xml", **options)
+    assert cii_copy.path.read_bytes() == cii.path.read_bytes()
 
     def synthetic_visual_check(before, after, count):
         assert count == len(PdfReader(before).pages) == len(PdfReader(after).pages) == 1
@@ -185,6 +309,10 @@ def test_verified_hybrid_and_cii(draft, sample, tmp_path):
     hybrid = export(source, draft, tmp_path, validator, xml_only=False,
                     review=synthetic_visual_check, **options)
     assert hybrid.pdfa is True and pdfa_valid(hybrid.path, tools)
+    first_hybrid = hybrid.path.read_bytes()
+    hybrid_copy = export(source, draft, tmp_path, validator, xml_only=False,
+                         review=synthetic_visual_check, choose_name=lambda _: "alternate.pdf", **options)
+    assert hybrid_copy.path.name == "alternate.pdf" and hybrid.path.read_bytes() == first_hybrid
     metadata = PdfReader(hybrid.path).trailer["/Root"]["/Metadata"].get_object().get_data()
     assert b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' in metadata
     check_attachment(hybrid.path, cii.path.read_bytes())
@@ -195,7 +323,7 @@ def test_verified_hybrid_and_cii(draft, sample, tmp_path):
 
 
 @pytest.mark.norm
-def test_failed_gates_publish_nothing(draft, sample, tmp_path):
+def test_failed_gates_publish_nothing(draft, sample, tmp_path, monkeypatch):
     source, _ = PdfSource.open(sample)
     tools = PdfTools.discover(RUNTIME)
     options = dict(work_directory=tmp_path, check_cancel=lambda: None, progress=lambda _: None,
@@ -203,6 +331,7 @@ def test_failed_gates_publish_nothing(draft, sample, tmp_path):
     validator = XmlValidator(RUNTIME)
     with pytest.raises(InvoiceError, match="Ghostscript"):
         export(source, draft, tmp_path, validator, tools=PdfTools(tools.java, tools.verapdf), **options)
+    monkeypatch.setattr("e_rechnung.pdf._compare", lambda *_: ("abweichend", 1))
     with pytest.raises(InvoiceError, match="Bild abweichend"):
         export(source, draft, tmp_path, validator, tools=tools, review=lambda *_: False, **options)
     assert not list(tmp_path.glob("*.zugferd.pdf")) and not list(tmp_path.glob(".e-rechnung-*"))

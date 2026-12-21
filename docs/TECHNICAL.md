@@ -42,7 +42,7 @@ XMP declares the RDF namespace on the RDF element for compatibility with older P
 
 ## Validation and tests
 
-Three XML gates check the same bytes: profile XSD, profile Schematron with CodeDB and CEN CII D16B Schematron 1.3.17. The finished hybrid PDF must then pass veraPDF PDF/A-3b validation. The app checks page and text fidelity, compares 144-DPI renders, and reads back the byte-identical `factur-x.xml` and its attachment relationship. XML, PDF/A, attachment and fidelity are separate fail-closed gates. If rendered images differ despite matching text, the user must complete a local page-by-page comparison; differing text blocks publication.
+Three XML gates check the same bytes: profile XSD, profile Schematron with CodeDB and CEN CII D16B Schematron 1.3.17. The finished hybrid PDF must then pass veraPDF PDF/A-3b validation. The app checks page and text fidelity, compares 144-DPI RGB renders, and reads back the byte-identical `factur-x.xml` and its attachment relationship. XML, PDF/A, attachment and fidelity are separate fail-closed gates. Matching-size renders may pass with a maximum per-channel difference of 96/255, at most 0.5% changed color channels and total absolute deviation at most 0.05% of the maximum across all channels. All limits apply to each page; this can permit small real visual changes as well as rendering differences. Larger image differences require a local page-by-page comparison; differing extracted text blocks publication.
 
 Run local regression tests with the required resources and tools installed:
 
