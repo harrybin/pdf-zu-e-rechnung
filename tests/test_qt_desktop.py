@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPointF, QSettings, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDropEvent, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMessageBox, QScrollArea,
+    QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QMessageBox, QPushButton, QScrollArea,
     QStatusBar,
 )
 
@@ -61,6 +61,7 @@ def test_selecting_read_document_shows_preview(window, sample):
     window._refresh_documents(0)
     window._select_document(0)
     assert window.editor.document is doc
+    assert window.drop_hint.isHidden()
     assert window.preview.source == doc.source
     assert window.preview.image is not None
 
@@ -92,26 +93,60 @@ def test_main_actions_and_value_editor_remain_visible_above_fields(window, app, 
     window.show()
     window.resize(width, 700)
     app.processEvents()
+    assert window.pdf_stage.text() == "1  PDFs  →"
+    assert window.assignment_stage.text() == "→  2  Zuweisungen  →"
+    assert window.export_stage.text() == "→  3  Export"
+    assert window.pdf_stage.objectName() == "workflowPdf"
+    assert window.assignment_stage.objectName() == "workflowAssignment"
+    assert window.export_stage.objectName() == "workflowExport"
     bar = window.editor.action_bar
     assignment_buttons = [*window.editor.common_buttons, window.editor.confirm_all_button]
     assert all(button.isVisible() and bar.rect().contains(button.geometry())
                for button in assignment_buttons)
     assert window.open_button.isVisible()
+    assert window.open_button.objectName() == "primaryAction"
+    assert window.drop_hint.text() == "PDFs hier rein ziehen"
+    assert window.drop_hint.isVisible()
     assert window.save_button.isVisible()
-    assert window.import_rules_button.isVisible()
-    assert window.export_rules_button.isVisible()
-    open_x = window.open_button.mapTo(window, window.open_button.rect().center()).x()
-    assignment_x = min(button.mapTo(window, button.rect().center()).x()
-                       for button in assignment_buttons)
-    export_x = window.save_button.mapTo(window, window.save_button.rect().center()).x()
-    assert open_x < assignment_x < export_x
-    assert bar.mapTo(window, bar.rect().bottomLeft()).y() < window.splitter.mapTo(
-        window, window.splitter.rect().topLeft()
-    ).y()
+    assert window.open_button.parentWidget() is window.pdf_segment
+    assert bar.parentWidget() is window.assignment_segment
+    assert window.editor.parentWidget() is window.assignment_segment
+    assert window.save_button.parentWidget() is window.export_segment
+    assert window.preview.parentWidget() is window.export_segment
+    assert window.pdf_stage.geometry().bottom() < window.open_button.geometry().top()
+    assert window.assignment_stage.geometry().bottom() < bar.geometry().top()
+    assert window.export_stage.geometry().bottom() < window.save_button.geometry().top()
+    assert window.pdf_segment.width() == window.listing.width()
+    assert window.assignment_segment.width() == window.editor.width()
+    assert window.export_segment.width() == window.preview.width()
+    assert window.open_button.geometry().bottom() < window.document_area.geometry().top()
+    assert bar.geometry().bottom() < window.editor.geometry().top()
+    assert window.save_button.geometry().bottom() < window.preview.geometry().top()
+    rule_actions = {action.text() for action in window.rules_menu.actions()}
+    assert "Regeln importieren…" in rule_actions
+    assert "Regeln exportieren…" in rule_actions
     assert window.editor.value.geometry().bottom() < window.editor.fields.geometry().top()
     assert window.editor.confirm_all_button.objectName() == "primaryAction"
     assert window.save_button.objectName() == "primaryAction"
     assert not window.findChildren(QStatusBar)
+
+
+def test_export_stage_is_dark_grey_and_bulk_button_is_double_width(window, app):
+    previous_style = app.styleSheet()
+    try:
+        app.setStyleSheet(STYLE)
+        window.resize(1440, 700)
+        window.show()
+        app.processEvents()
+        assert window.export_stage.palette().color(QPalette.ColorRole.Window).name() == "#41454c"
+        button = window.editor.confirm_all_button
+        assert button.width() == 2 * QPushButton.sizeHint(button).width()
+        assert window.editor.action_bar.rect().contains(button.geometry())
+        window.resize(750, 700)
+        app.processEvents()
+        assert window.editor.action_bar.rect().contains(button.geometry())
+    finally:
+        app.setStyleSheet(previous_style)
 
 
 def test_actions_disable_during_work_but_cancel_remains_available(window, app):
@@ -227,6 +262,27 @@ def test_window_splitter_and_field_columns_persist_in_user_profile(app, tmp_path
         header = second.editor.fields.horizontalHeader()
         assert header.sortIndicatorSection() == 0
         assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    finally:
+        second.close()
+
+
+def test_legacy_column_sort_defaults_to_status_but_preserves_widths(app, tmp_path, sample, draft):
+    first = DesktopWindow(tmp_path, tmp_path)
+    first.editor.fields.setColumnWidth(0, 240)
+    first.editor.fields.sortByColumn(1, Qt.SortOrder.AscendingOrder)
+    assert first.close()
+    settings = QSettings(str(tmp_path / "ui-settings.ini"), QSettings.Format.IniFormat)
+    settings.remove("editor/columns_version")
+    settings.sync()
+
+    second = DesktopWindow(tmp_path, tmp_path)
+    try:
+        load_document(second, sample, draft)
+        header = second.editor.fields.horizontalHeader()
+        assert header.sortIndicatorSection() == 2
+        assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+        assert second.editor.fields.columnWidth(0) == 240
+        assert second.editor.fields.item(0, 2).text() == "prüfen"
     finally:
         second.close()
 

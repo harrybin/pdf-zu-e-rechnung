@@ -22,7 +22,7 @@ from threading import Event
 
 from PIL import Image
 from pypdf import PdfReader
-from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
@@ -67,7 +67,7 @@ def _button(text: str, callback: Callable, layout: QHBoxLayout) -> QPushButton:
 
 
 def _tool_button(
-    text: str, name: str, callback: Callable, layout: QHBoxLayout,
+    text: str, name: str, callback: Callable, layout: QHBoxLayout | QGridLayout,
 ) -> QToolButton:
     button = QToolButton()
     button.setText(text)
@@ -76,6 +76,21 @@ def _tool_button(
     button.clicked.connect(callback)
     layout.addWidget(button)
     return button
+
+
+def _tool_group(name: str) -> tuple[QWidget, QHBoxLayout]:
+    group = QWidget()
+    group.setObjectName("toolbarGroup")
+    group.setAccessibleName(name)
+    group.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+    group.setStyleSheet(
+        "QWidget#toolbarGroup { background: #dff3fa; border: 1px solid #81b9cd; "
+        "border-radius: 8px; } QLabel { background: transparent; border: none; }"
+    )
+    layout = QHBoxLayout(group)
+    layout.setContentsMargins(2, 2, 2, 2)
+    layout.setSpacing(2)
+    return group, layout
 
 
 def _unique_object(pairs):
@@ -227,7 +242,7 @@ class QtPdfPreview(QWidget):
         super().__init__(parent)
         self.source: PdfSource | None = None
         self.page = self.count = self.render_limit = 0
-        self.zoom = 1.0
+        self.zoom = 1.5
         self.rows: tuple[Row, ...] = ()
         self.overlays: tuple[Overlay, ...] = ()
         self.focused = self.pick_field = ""
@@ -248,47 +263,68 @@ class QtPdfPreview(QWidget):
         self.toolbar_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.toolbar_layout.setContentsMargins(0, 0, 0, 0)
         self.toolbar_layout.setSpacing(2)
+        self.toolbar_layout.setColumnStretch(2, 1)
         self.navigation_toolbar = QWidget()
+        self.navigation_toolbar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.zoom_toolbar = QWidget()
-        controls = QHBoxLayout(self.navigation_toolbar)
+        self.zoom_toolbar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        controls = self.navigation_layout = QGridLayout(self.navigation_toolbar)
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(2)
         zoom_controls = QHBoxLayout(self.zoom_toolbar)
         zoom_controls.setContentsMargins(0, 0, 0, 0)
-        zoom_controls.setSpacing(2)
+        zoom_controls.setSpacing(14)
         self.toolbar_layout.addWidget(self.navigation_toolbar, 0, 0)
         self.toolbar_layout.addWidget(self.zoom_toolbar, 1, 0)
         layout.addWidget(self.toolbar)
+        self.page_group, page_controls = _tool_group("Seitennavigation")
+        controls.addWidget(self.page_group, 0, 0)
         self.previous_button = _tool_button("<", "Vorherige Seite", lambda: self._action(
-            lambda: self.turn(-1)), controls)
+            lambda: self.turn(-1)), page_controls)
         self.caption = QLabel("-/-")
-        controls.addWidget(self.caption)
+        self.caption.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.caption.setMinimumWidth(self.caption.fontMetrics().horizontalAdvance("100/100") + 4)
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        page_controls.addWidget(self.caption)
         self.next_button = _tool_button(">", "N\u00e4chste Seite", lambda: self._action(
-            lambda: self.turn(1)), controls)
+            lambda: self.turn(1)), page_controls)
+        self.zoom_group, zoom_group_layout = _tool_group("Vorschau-Zoom")
+        zoom_controls.addWidget(self.zoom_group)
         self.zoom_out_button = _tool_button("-", "Verkleinern", lambda: self._action(
-            lambda: self.change_zoom(-1)), zoom_controls)
-        self.zoom_label = QLabel("100 %")
-        zoom_controls.addWidget(self.zoom_label)
+            lambda: self.change_zoom(-1)), zoom_group_layout)
+        self.zoom_label = QLabel("150 %")
+        self.zoom_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.zoom_label.setMinimumWidth(44)
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        zoom_group_layout.addWidget(self.zoom_label)
         self.zoom_in_button = _tool_button("+", "Vergr\u00f6\u00dfern", lambda: self._action(
-            lambda: self.change_zoom(1)), zoom_controls)
+            lambda: self.change_zoom(1)), zoom_group_layout)
         self.fit_button = _tool_button("Einpassen", "Einpassen", lambda: self._action(
             self.fit), controls)
-        self.legend_button = _tool_button("Legende", "Legende ausblenden",
+        self.legend_button = _tool_button("Legende", "Legende anzeigen",
                                          lambda: self.set_legend_visible(
             self.legend.isHidden()), zoom_controls)
         self.legend_button.setCheckable(True)
-        self.legend_button.setChecked(True)
         self.legend = QLabel(
-            "Blau durchgezogen: zugeordnet | Orange gestrichelt: ohne Regel | "
-            "Rot gepunktet: Text ohne Zuordnung | Dick: ausgew\u00e4hltes Feld\n"
+            "Blau durchgezogen: zugeordnet\nOrange gestrichelt: ohne Regel\n"
+            "Rot gepunktet: Text ohne Zuordnung\nDick: ausgew\u00e4hltes Feld\n\n"
             "Feld auf Text ziehen oder Feld w\u00e4hlen und Bereich markieren. "
-            "Doppelklick auf Markierung: Feld w\u00e4hlen."
+            "Doppelklick auf Markierung: Feld w\u00e4hlen.",
+            self.view.viewport(),
         )
         self.legend.setWordWrap(True)
+        self.legend.setAccessibleName("Legende zur PDF-Vorschau")
+        self.legend.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
+        self.legend.setContentsMargins(10, 8, 10, 8)
+        self.legend.setStyleSheet(
+            "background: #ffffff; color: #1a1b24; border: 1px solid #81b9cd; "
+            "border-radius: 8px;"
+        )
+        self.legend.hide()
+        self.view.viewport().installEventFilter(self)
         self.pick_hint = QLabel()
         self.pick_hint.setWordWrap(True)
         self.pick_hint.hide()
-        layout.addWidget(self.legend)
         layout.addWidget(self.pick_hint)
         layout.addWidget(self.view, 1)
         self._controls()
@@ -298,15 +334,34 @@ class QtPdfPreview(QWidget):
         super().resizeEvent(event)
         self._arrange_toolbar()
 
+    def eventFilter(self, watched, event):
+        if watched is self.view.viewport() and event.type() == QEvent.Type.Resize:
+            self._position_legend()
+        return super().eventFilter(watched, event)
+
+    def _position_legend(self) -> None:
+        viewport = self.view.viewport()
+        width = max(1, min(320, viewport.width() - 16))
+        height = max(1, min(self.legend.heightForWidth(width), viewport.height() - 16))
+        self.legend.setGeometry(max(0, viewport.width() - width - 8), 8, width, height)
+
     def _arrange_toolbar(self) -> None:
         margins = self.layout().contentsMargins()
         available = self.width() - margins.left() - margins.right()
-        required = (self.navigation_toolbar.minimumSizeHint().width()
-                    + self.zoom_toolbar.minimumSizeHint().width()
+        navigation_width = (self.page_group.minimumSizeHint().width()
+                            + self.fit_button.minimumSizeHint().width()
+                            + self.navigation_layout.horizontalSpacing())
+        navigation_fits = available >= navigation_width
+        self.navigation_layout.addWidget(self.fit_button, 0 if navigation_fits else 1,
+                                         1 if navigation_fits else 0)
+        self.navigation_layout.setAlignment(self.fit_button, Qt.AlignmentFlag.AlignLeft)
+        required = (navigation_width + self.zoom_toolbar.minimumSizeHint().width()
                     + self.toolbar_layout.horizontalSpacing())
-        single_row = available >= max(required, 360)
+        single_row = navigation_fits and available >= max(required, 360)
+        self.toolbar_layout.setAlignment(self.navigation_toolbar, Qt.AlignmentFlag.AlignLeft)
         self.toolbar_layout.addWidget(self.zoom_toolbar, 0 if single_row else 1,
                                       1 if single_row else 0)
+        self.toolbar_layout.setAlignment(self.zoom_toolbar, Qt.AlignmentFlag.AlignLeft)
 
     def _action(self, callback: Callable[[], None]) -> None:
         try:
@@ -350,7 +405,7 @@ class QtPdfPreview(QWidget):
         self.scene.clear()
         self.source = self.image = None
         self.page = self.count = self.render_limit = 0
-        self.zoom = 1.0
+        self.zoom = 1.5
         self.rows = self.overlays = ()
         self.focused = ""
         self.overlay_items = []
@@ -388,7 +443,11 @@ class QtPdfPreview(QWidget):
         self._draw_overlays()
 
     def set_legend_visible(self, visible: bool) -> None:
+        if visible:
+            self._position_legend()
         self.legend.setVisible(visible)
+        if visible:
+            self.legend.raise_()
         name = "Legende ausblenden" if visible else "Legende anzeigen"
         self.legend_button.setAccessibleName(name)
         self.legend_button.setToolTip(name)

@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
-    QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QStackedLayout,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -43,6 +43,12 @@ STYLE = """
 QMainWindow, QDialog { background: #f1f3f6; color: #1a1b24; }
 QWidget { color: #1a1b24; font-size: 13px; }
 QLabel#sectionTitle { color: #1a1b24; font-size: 16px; font-weight: 600; }
+QLabel#workflowPdf, QLabel#workflowAssignment, QLabel#workflowExport {
+    border-radius: 5px; font-weight: 600; padding-left: 6px; padding-right: 6px;
+}
+QLabel#workflowPdf { background: #dff3fa; color: #163545; }
+QLabel#workflowAssignment { background: #bce7f5; color: #163545; }
+QLabel#workflowExport { background: #41454c; color: #ffffff; }
 QMenuBar { background: #1a1b24; color: #ffffff; padding: 4px; }
 QMenu { background: #ffffff; color: #1a1b24; padding: 4px; }
 QMenuBar::item, QMenu::item { padding: 7px 12px; border-radius: 5px; }
@@ -176,69 +182,66 @@ class DesktopWindow(QMainWindow):
         self.cancel_button.clicked.connect(self._cancel)
         self.cancel_button.hide()
 
-        toolbar = QSplitter(Qt.Orientation.Horizontal)
-        toolbar.setHandleWidth(8)
-        pdf_segment = QWidget()
-        pdf_layout = QVBoxLayout(pdf_segment)
+        content = QSplitter(Qt.Orientation.Horizontal)
+        content.setHandleWidth(8)
+        self.splitter = content
+
+        self.pdf_segment = QWidget()
+        pdf_layout = QVBoxLayout(self.pdf_segment)
         pdf_layout.setContentsMargins(0, 0, 0, 0)
-        pdf_layout.addWidget(QLabel("PDFs"))
+        pdf_layout.setSpacing(6)
+        self.pdf_stage = QLabel("1  PDFs  →")
+        self.pdf_stage.setObjectName("workflowPdf")
+        pdf_layout.addWidget(self.pdf_stage)
         self.open_button = QPushButton("PDFs auswählen…")
+        self.open_button.setObjectName("primaryAction")
         self.open_button.clicked.connect(self.open_batch)
         pdf_layout.addWidget(self.open_button)
-        pdf_layout.addStretch()
-        toolbar.addWidget(pdf_segment)
-
-        assignment_segment = QWidget()
-        assignment_layout = QVBoxLayout(assignment_segment)
-        assignment_layout.setContentsMargins(0, 0, 0, 0)
-        assignment_layout.addWidget(QLabel("Zuweisungen"))
-        assignment_layout.addWidget(self.editor.action_bar, 1)
-        rule_buttons = QWidget()
-        rule_layout = QHBoxLayout(rule_buttons)
-        rule_layout.setContentsMargins(0, 0, 0, 0)
-        rule_layout.setSpacing(6)
-        self.import_rules_button = QPushButton("Regeln importieren…")
-        self.import_rules_button.clicked.connect(self.import_rules)
-        rule_layout.addWidget(self.import_rules_button)
-        self.export_rules_button = QPushButton("Regeln exportieren…")
-        self.export_rules_button.clicked.connect(self.export_rules)
-        rule_layout.addWidget(self.export_rules_button)
-        rule_layout.addStretch()
-        assignment_layout.addWidget(rule_buttons)
-        toolbar.addWidget(assignment_segment)
-
-        export_segment = QWidget()
-        export_layout = QVBoxLayout(export_segment)
-        export_layout.setContentsMargins(0, 0, 0, 0)
-        export_layout.addWidget(QLabel("Export"))
-        export_layout.addWidget(self.save_button)
-        export_layout.addWidget(self.cancel_button)
-        export_layout.addStretch()
-        toolbar.addWidget(export_segment)
-        toolbar.setSizes([210, 670, 560])
-        self.toolbar = toolbar
-        self.pdf_segment = pdf_segment
-        self.assignment_segment = assignment_segment
-        self.export_segment = export_segment
-        root.addWidget(toolbar)
-
-        content = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter = content
-        sidebar = QWidget()
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(0, 0, 0, 0)
-        sidebar_layout.addWidget(QLabel("Belege"))
+        pdf_layout.addWidget(QLabel("Belege"))
         self.global_status = QLabel()
         self.global_status.setWordWrap(True)
         self.global_status.setTextFormat(Qt.TextFormat.PlainText)
-        sidebar_layout.addWidget(self.global_status)
+        pdf_layout.addWidget(self.global_status)
         self.listing = QListWidget()
         self.listing.currentRowChanged.connect(self._select_document)
-        sidebar_layout.addWidget(self.listing)
-        content.addWidget(sidebar)
-        content.addWidget(self.editor)
+        document_area = QWidget()
+        self.document_area = document_area
+        document_stack = QStackedLayout(document_area)
+        document_stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
+        document_stack.addWidget(self.listing)
+        self.drop_hint = QLabel("PDFs hier rein ziehen")
+        self.drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.drop_hint.setWordWrap(True)
+        self.drop_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.drop_hint.setStyleSheet("color: #586879; background: transparent;")
+        document_stack.addWidget(self.drop_hint)
+        pdf_layout.addWidget(document_area, 1)
+        content.addWidget(self.pdf_segment)
+
+        self.assignment_segment = QWidget()
+        assignment_layout = QVBoxLayout(self.assignment_segment)
+        assignment_layout.setContentsMargins(0, 0, 0, 0)
+        assignment_layout.setSpacing(6)
+        self.assignment_stage = QLabel("→  2  Zuweisungen  →")
+        self.assignment_stage.setObjectName("workflowAssignment")
+        assignment_layout.addWidget(self.assignment_stage)
+        assignment_layout.addWidget(self.editor.action_bar)
+        assignment_layout.addWidget(self.editor, 1)
+        content.addWidget(self.assignment_segment)
+
+        self.export_segment = QWidget()
+        export_layout = QVBoxLayout(self.export_segment)
+        export_layout.setContentsMargins(0, 0, 0, 0)
+        export_layout.setSpacing(6)
+        self.export_stage = QLabel("→  3  Export")
+        self.export_stage.setObjectName("workflowExport")
+        export_layout.addWidget(self.export_stage)
+        export_layout.addWidget(self.save_button)
+        export_layout.addWidget(self.cancel_button)
+        export_layout.addWidget(QLabel("Vorschau"))
         self.preview = QtPdfPreview()
-        content.addWidget(self.preview)
+        export_layout.addWidget(self.preview, 1)
+        content.addWidget(self.export_segment)
         self.editor.changed.connect(self._editor_changed)
         self.editor.selectionChanged.connect(self._field_selected)
         self.editor.pickRequested.connect(
@@ -280,6 +283,8 @@ class DesktopWindow(QMainWindow):
                     not isinstance(value, QByteArray) or not restore(value)
                 ):
                     invalid = True
+            if str(settings.value("editor/columns_version", "")) != "2":
+                self.editor.fields.sortByColumn(2, Qt.SortOrder.AscendingOrder)
             if invalid:
                 raise InvoiceError("Gespeicherte Einstellungen sind nicht lesbar.")
         except (InvoiceError, OSError):
@@ -294,6 +299,7 @@ class DesktopWindow(QMainWindow):
         settings.setValue("window/geometry", self.saveGeometry())
         settings.setValue("window/splitter", self.splitter.saveState())
         settings.setValue("editor/columns", self.editor.fields.horizontalHeader().saveState())
+        settings.setValue("editor/columns_version", 2)
         settings.sync()
         if settings.status() != QSettings.Status.NoError:
             raise InvoiceError("Oberflächeneinstellungen konnten nicht gespeichert werden.")
@@ -368,8 +374,6 @@ class DesktopWindow(QMainWindow):
         self.open_button.setEnabled(not busy)
         doc = self.editor.document
         self.save_button.setEnabled(not busy and doc is not None and doc.review is not None)
-        self.import_rules_button.setEnabled(not busy)
-        self.export_rules_button.setEnabled(not busy)
         self.listing.setEnabled(not busy)
         self.editor.setEnabled(not busy)
         self.editor.action_bar.setEnabled(not busy)
@@ -464,6 +468,7 @@ class DesktopWindow(QMainWindow):
             if doc.message:
                 item.setToolTip(doc.message)
             self.listing.addItem(item)
+        self.drop_hint.setVisible(not self.documents)
         if self.documents:
             self.listing.setCurrentRow(max(0, min(current, len(self.documents) - 1)))
         self.listing.blockSignals(False)

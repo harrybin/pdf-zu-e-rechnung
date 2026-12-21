@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from e_rechnung.batch import Document
 from e_rechnung.extract import Candidate, FieldReview, Review, geometry, proposals
@@ -71,17 +71,21 @@ def test_invalid_shared_input_does_not_partially_update(editor):
     assert [editor.document.draft.header[k].text for k in ("BT-109", "BT-110")] == ["12.5"] * 2
 
 
-def test_unique_confirmation_requires_consent_and_preserves_ignored(editor, monkeypatch):
+def test_unique_confirmation_skips_extra_consent_and_preserves_ignored(editor, monkeypatch):
     doc = editor.document
     doc.ignored.add("BT-81")
     doc.review.header["BT-1"] = FieldReview(Status.AMBIGUOUS, (candidate("A"), candidate("B")))
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
-    editor.confirm_unique()
-    assert not doc.draft.header
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *_args, **_kwargs: pytest.fail("Bulk confirmation should not open a dialog"),
+    )
     editor.confirm_unique()
     assert doc.draft.header["BT-3"].source.kind == "default"
     assert "BT-1" not in doc.draft.header and "BT-81" not in doc.draft.header
+    assert not editor.toast.isHidden()
+    assert editor.toast.message.text().endswith("eindeutige Vorschläge bestätigt.")
+    editor.confirm_unique()
+    assert editor.toast.message.text() == "Keine offenen eindeutigen Vorschläge."
 
 
 def test_bulk_confirmation_is_directly_accessible_and_keeps_ambiguous_values_open(editor, monkeypatch):
@@ -94,6 +98,8 @@ def test_bulk_confirmation_is_directly_accessible_and_keeps_ambiguous_values_ope
     button.click()
     assert doc.draft.header["BT-1"].status == Status.CONFIRMED
     assert "BT-27" not in doc.draft.header
+    assert not editor.toast.isHidden()
+    assert editor.toast.message.text().endswith("eindeutige Vorschläge bestätigt.")
 
 
 def test_default_sort_prioritizes_missing_required_fields_and_preserves_manual_sort(editor):
@@ -118,6 +124,8 @@ def test_confirmed_rows_are_green_but_invalid_fields_remain_distinct(editor):
     editor.refresh()
     row = next(row for row in range(editor.fields.rowCount())
                if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert editor.fields.item(row, 0).font().bold()
+    assert editor.fields.item(row, 1).font().bold()
     assert editor.fields.item(row, 2).background().color().name() == "#e4f5ef"
     assert editor.fields.item(row, 2).foreground().color().name() == "#17644f"
     doc.invalid_fields = ((-1, "BT-1"),)
@@ -126,6 +134,85 @@ def test_confirmed_rows_are_green_but_invalid_fields_remain_distinct(editor):
                if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
     assert editor.fields.item(row, 2).background().color().name() != "#e4f5ef"
     assert editor.fields.item(row, 2).text() == "prüfen"
+    confirm_button = editor.fields.cellWidget(row, 2)
+    editor.show()
+    QApplication.processEvents()
+    assert isinstance(confirm_button, QPushButton)
+    assert confirm_button.text() == "prüfen ✓"
+    assert confirm_button.toolTip() == "Wert bestätigen"
+    assert confirm_button.isVisible()
+    assert "font-weight: 600" in confirm_button.styleSheet()
+    assert "#a52c32" in confirm_button.styleSheet()
+
+
+def test_red_status_button_confirms_without_modal_warning(editor, monkeypatch):
+    doc = editor.document
+    doc.draft.header["BT-1"] = Value("SYN-001", Origin("manual"), Status.CONFIRMED)
+    doc.invalid_fields = ((-1, "BT-1"),)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    button = editor.fields.cellWidget(row, 2)
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        lambda *_args, **_kwargs: pytest.fail("Single confirmation should not open a dialog"),
+    )
+    button.click()
+    assert editor.toast.message.text() == "Wert bestätigt."
+
+
+def test_red_status_button_appears_for_unconfirmed_single_candidate(editor):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(Status.SUGGESTED, (candidate("SYN-002"),))
+    doc.invalid_fields = ((-1, "BT-1"),)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    button = editor.fields.cellWidget(row, 2)
+    assert isinstance(button, QPushButton)
+    assert editor.fields.item(row, 1).text() == "SYN-002"
+    button.click()
+    assert doc.draft.header["BT-1"].text == "SYN-002"
+    assert editor.toast.message.text() == "Wert bestätigt."
+
+
+def test_ambiguous_invalid_field_requires_explicit_choice(editor):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(
+        Status.AMBIGUOUS, (candidate("SYN-001", "imported"), candidate("SYN-002"))
+    )
+    doc.invalid_fields = ((-1, "BT-1"),)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert editor.fields.item(row, 1).text() == "Mehrere Vorschläge – bitte auswählen"
+    assert editor.fields.item(row, 2).text() == "mehrdeutig"
+    assert editor.fields.item(row, 3).text() == ""
+    assert editor.fields.cellWidget(row, 2) is None
+    editor.select_fields([(-1, "BT-1")])
+    assert editor.value.currentText() == ""
+    assert editor.value.currentIndex() == -1
+    assert editor.value.lineEdit().placeholderText() == "Vorschlag auswählen oder Wert eingeben"
+    assert editor.details.text().startswith("Mehrere Vorschläge:")
+    with pytest.raises(InvoiceError, match="Vorschlag auswählen"):
+        editor.confirm_field()
+    assert "BT-1" not in doc.draft.header
+    editor.value.setCurrentIndex(0)
+    editor.confirm_field()
+    assert doc.draft.header["BT-1"].text == "SYN-001"
+    assert doc.draft.header["BT-1"].source.kind == "imported"
+    assert editor.value.lineEdit().placeholderText() == ""
+
+
+def test_confirmed_ambiguous_field_shows_confirmed_value(editor):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(Status.AMBIGUOUS, (candidate("A"), candidate("B")))
+    doc.draft.header["BT-1"] = Value("B", Origin("manual"), Status.CONFIRMED)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert editor.fields.item(row, 1).text() == "B"
+    assert editor.fields.item(row, 2).text() == "bestätigt"
 
 
 def test_selected_ambiguous_proposal_does_not_partially_confirm(editor):
@@ -244,22 +331,35 @@ def test_mapping_import_replacement_requires_explicit_consent(editor, extracted,
     assert "BT-27" not in doc.draft.header
 
 
-def test_rule_learning_requires_consent_and_can_learn_omission(editor, extracted, monkeypatch):
+def test_rule_learning_is_direct_and_can_learn_omission(editor, extracted, monkeypatch):
     doc = extracted
     editor.select_fields([(-1, "BT-10")])
     editor.value.setEditText("")
     editor.confirm_field()
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
-    editor.remember_field()
-    assert not editor.store.list()
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **k: pytest.fail("Unexpected confirmation dialog")
+    )
     editor.remember_field()
     [(_, rule)] = editor.store.list()
     assert rule["omitted"] == ["BT-10"]
+    assert editor.toast.message.text() == "Regel für 1 ausgewähltes Feld lokal gemerkt."
     later = Document(doc.path, rows=doc.rows)
     later.apply_review(proposals(doc.rows, [rule]))
     later.apply_omission_rules([rule])
     assert "BT-10" in later.learned_ignored
+
+
+def test_remember_failure_shows_error_instead_of_success(editor, extracted, monkeypatch):
+    editor.select_fields([(-1, "BT-10")])
+    editor.value.setEditText("")
+    editor.confirm_field()
+
+    def fail_store(*args, **kwargs):
+        raise InvoiceError("Regelspeicher nicht beschreibbar.")
+
+    monkeypatch.setattr(editor.store, "remember", fail_store)
+    editor._action(editor.remember_field)
+    assert editor.toast.message.text() == "Regelspeicher nicht beschreibbar."
 
 
 def test_add_line_respects_limit_and_zero_rate_has_no_tax_category_default(editor):
@@ -293,23 +393,21 @@ def test_remember_all_never_persists_unconfirmed_values(editor, extracted, monke
     editor.map_region(1, row.box)
     editor.value.setEditText("SYN-001")
     editor.confirm_field()
-    before = len(editor.store.list())
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
-    editor.remember()
-    assert len(editor.store.list()) == before
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **k: pytest.fail("Unexpected confirmation dialog")
+    )
     editor.remember()
     assert all("SYN-001" not in str(rule) for _, rule in editor.store.list())
+    assert editor.toast.message.text() == "Layoutregel lokal gemerkt."
 
 
-def test_learning_default_needs_consent_and_remains_only_a_suggestion(editor, extracted, monkeypatch):
+def test_learning_default_is_direct_and_remains_only_a_suggestion(editor, extracted, monkeypatch):
     doc = extracted
     doc.draft.header["BT-3"] = Value("380", Origin("default"), Status.CONFIRMED)
     editor.select_fields([(-1, "BT-3")])
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
-    editor.remember_field()
-    assert not editor.store.list()
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **k: pytest.fail("Unexpected confirmation dialog")
+    )
     editor.remember_field()
     [(_, rule)] = editor.store.list()
     assert rule["defaults"]["BT-3"] == "380"

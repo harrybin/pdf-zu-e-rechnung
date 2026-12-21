@@ -15,12 +15,14 @@ The packages are not publisher-signed or notarized by Apple. SmartScreen or Gate
 
 **Hybrid PDF export** also requires Java, Ghostscript 10.08.1 and a matching local sRGB ICC profile. Validation requires the SHA-256 values specified in the [resource manifest](../src/e_rechnung/resources.json). Missing or incorrect components prevent export. For paths and building from source, see the [technical documentation](TECHNICAL.md#hybrid-pdf-tools).
 
+The installers include the verified veraPDF CLI. If it is reported missing, check any configured resource paths and reinstall the application. When running from source, set up validation resources first as described in the technical documentation.
+
 ## Convert an invoice
 
 ![Workflow: import a PDF, apply rules, review the values and save](workflow.svg)
 
 1. **Import:** Drop a text-based PDF onto the document list or PDF preview, or choose **PDFs auswählen…** (“Select PDFs”). A new batch replaces the current one; up to 50 PDFs are supported.
-2. **Review:** Select the invoice on the left. The original appears in the center and extracted fields on the right. Matching saved rules are applied automatically, but their values remain suggestions.
+2. **Review:** Select the invoice on the left. Extracted fields appear in the center and the original on the right. Matching saved rules are applied automatically, but their values remain suggestions.
 3. **Prepare to save:** Choose **E-Rechnung speichern…** (“Save e-invoice”). Compare the document and values in the preview. First fill in or correct missing and ambiguous required fields in the field list. Check the seller, buyer, date, lines, taxes and totals especially carefully.
 4. **Confirm and save:** After reviewing, confirm the displayed suggestions and choose a local, non-synchronized output folder. A hybrid PDF is created only after the required checks pass. Neither the original nor existing files are overwritten.
 
@@ -28,15 +30,15 @@ Default assumptions and line numbers not evidenced in the PDF are marked and req
 
 ## Edit and map fields
 
-Select a field, edit its value if necessary and choose **Bestätigen** (“Confirm”). Select multiple fields with Ctrl or Shift to confirm them together. Use a decimal point for numbers and `YYYY-MM-DD` for dates. **Alle eindeutigen Vorschläge bestätigen…** (“Confirm all unambiguous suggestions”) displays the outstanding unambiguous suggestions before confirmation; ambiguous values remain open.
+By default the field list is sorted by status, with red fields first. Click a column heading to change the sort order. Select a field, edit its value if necessary and choose **Bestätigen** (“Confirm”). For **mehrdeutig** (“ambiguous”), first select a suggestion in the input or enter a value; the table does not show any suggestion as selected. Select multiple fields with Ctrl or Shift to confirm them together. Use a decimal point for numbers and `YYYY-MM-DD` for dates. **Alle eindeutigen Vorschläge bestätigen…** (“Confirm all unambiguous suggestions”) confirms unambiguous suggestions directly; ambiguous values remain open.
 
-To map a field, drag it onto matching PDF text. Alternatively choose **Feld im PDF zuordnen** (“Map field in PDF”) and click or draw around the relevant text line. For invoice lines, select a cell in a recognized table with stable column headers. Zoom, page navigation, **Einpassen** (“Fit”) and **Legende** (“Legend”) help you compare the document. The legend explains the colored markings.
+To map a field, drag it onto matching PDF text. Alternatively choose **Feld im PDF zuordnen** (“Map field in PDF”) and click or draw around the relevant text line. For invoice lines, select a cell in a recognized table with stable column headers. Grouped arrows and the page count control navigation; **− / percent / +** and **Einpassen** (“Fit”) control zoom. **Legende** (“Legend”) toggles the normally hidden explanation of markings over the right side of the preview.
 
 A manually confirmed value that can be mapped unambiguously to the PDF may be saved automatically as a local layout rule. For line columns, values for all lines must be confirmed unambiguously. Values without unambiguous evidence, suggestions alone and default assumptions are not automatically learned as such rules.
 
 ## Reuse rules
 
-Under **Weitere Aktionen** (“More actions”), use **Alle Regeln merken** (“Remember all rules”) or **Ausgewählte Regeln merken** (“Remember selected rules”) to save confirmed mappings. **Zuordnungen & Regeln** (“Mappings & rules”) provides further rule management and import/export. Imported rules are unreviewed: check their suggestions against the original. Rules and versions are stored locally in your user profile.
+Under **Weitere Aktionen** (“More actions”), use **Alle Regeln merken** (“Remember all rules”) or **Ausgewählte Regeln merken** (“Remember selected rules”) to save confirmed mappings directly; a brief notification confirms the save. Invoice values and drafts are not stored; saved defaults remain suggestions. **Zuordnungen & Regeln** (“Mappings & rules”) provides further rule management and import/export. Imported rules are unreviewed: check their suggestions against the original. Rules and versions are stored locally in your user profile.
 
 ## Multiple invoices and line items
 

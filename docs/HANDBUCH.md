@@ -13,12 +13,14 @@ Die Pakete sind nicht mit einem Herausgeberzertifikat signiert und nicht von App
 
 Für den **Hybrid-PDF-Export** müssen zusätzlich Java, Ghostscript 10.08.1 und ein passendes lokales sRGB-ICC-Profil bereitstehen. Die Prüfung erwartet die im [Ressourcenmanifest](../src/e_rechnung/resources.json) vorgegebenen SHA-256-Werte. Fehlende oder fehlerhafte Komponenten verhindern den Export. Die Pfade und die Einrichtung aus dem Quellcode beschreibt die [technische Dokumentation](TECHNICAL.md#hybrid-pdf-tools).
 
+Die Installer enthalten die geprüfte veraPDF-CLI. Wird sie als fehlend gemeldet, prüfen Sie gegebenenfalls konfigurierte Ressourcenpfade und installieren Sie die App erneut. Beim Start aus dem Quellcode müssen die Validierungsressourcen vorab wie in der technischen Dokumentation eingerichtet werden.
+
 ## Eine Rechnung umwandeln
 
 ![Ablauf: PDF importieren, Regeln anwenden, Werte prüfen und speichern](workflow.svg)
 
 1. **Einlesen:** Ziehen Sie eine Text-PDF in den Belegstapel oder auf die PDF-Vorschau. Alternativ wählen Sie **PDFs auswählen…**. Ein neuer Stapel ersetzt den bisherigen; bis zu 50 PDFs sind möglich.
-2. **Prüfen:** Wählen Sie den Beleg links. In der Mitte steht das Original, rechts stehen erkannte Rechnungsfelder. Passende gespeicherte Regeln werden automatisch angewendet, ihre Werte bleiben aber Vorschläge.
+2. **Prüfen:** Wählen Sie den Beleg links. In der Mitte stehen erkannte Rechnungsfelder, rechts das Original. Passende gespeicherte Regeln werden automatisch angewendet, ihre Werte bleiben aber Vorschläge.
 3. **Speichern vorbereiten:** Klicken Sie auf **E-Rechnung speichern…**. Vergleichen Sie Beleg und erkannte Werte in der Vorschau. Ergänzen oder korrigieren Sie fehlende und mehrdeutige Pflichtfelder vorher in der Feldliste. Kontrollieren Sie insbesondere Verkäufer, Käufer, Datum, Positionen, Steuer und Summen.
 4. **Bestätigen und speichern:** Bestätigen Sie nach dem Abgleich die angezeigten Vorschläge und wählen Sie einen lokalen, nicht synchronisierten Ausgabeordner. Die Anwendung gibt ein Hybrid-PDF nur nach bestandenen Prüfungen aus. Das Original und bereits bestehende Dateien werden nicht überschrieben.
 
@@ -26,15 +28,15 @@ Standardannahmen und nicht im PDF belegte Positionsnummern sind gekennzeichnet u
 
 ## Felder bearbeiten und zuordnen
 
-Markieren Sie ein Feld, ändern Sie bei Bedarf den Wert und wählen Sie **Bestätigen**. Mehrere Felder lassen sich mit Strg oder Umschalt markieren und gemeinsam bestätigen. Für Zahlen einen Dezimalpunkt und für Daten `JJJJ-MM-TT` verwenden. **Alle eindeutigen Vorschläge bestätigen…** zeigt offene eindeutige Vorschläge vor der gemeinsamen Bestätigung; mehrdeutige Angaben bleiben offen.
+Die Feldliste ist standardmäßig nach Status sortiert: rot markierte Felder stehen oben. Ein Klick auf eine Spaltenüberschrift ändert die Sortierung. Markieren Sie ein Feld, ändern Sie bei Bedarf den Wert und wählen Sie **Bestätigen**. Bei **mehrdeutig** wählen Sie erst einen Vorschlag im Eingabefeld aus oder geben einen Wert ein; die Tabelle zeigt keinen der Vorschläge als ausgewählt. Mehrere Felder lassen sich mit Strg oder Umschalt markieren und gemeinsam bestätigen. Für Zahlen einen Dezimalpunkt und für Daten `JJJJ-MM-TT` verwenden. **Alle eindeutigen Vorschläge bestätigen…** bestätigt eindeutige Vorschläge direkt; mehrdeutige Angaben bleiben offen.
 
-Zum Zuordnen ziehen Sie ein Feld auf den passenden Text im PDF. Alternativ **Feld im PDF zuordnen** wählen und die passende Textzeile anklicken oder mit der Maus markieren. Bei Positionen eine Zelle einer erkennbaren Tabelle mit stabilen Spaltenüberschriften wählen. Zoom, Seitenwechsel, **Einpassen** und **Legende** helfen beim Vergleich. Die Legende erklärt die farbigen Markierungen.
+Zum Zuordnen ziehen Sie ein Feld auf den passenden Text im PDF. Alternativ **Feld im PDF zuordnen** wählen und die passende Textzeile anklicken oder mit der Maus markieren. Bei Positionen eine Zelle einer erkennbaren Tabelle mit stabilen Spaltenüberschriften wählen. Die gruppierten Pfeile und die Seitenzahl steuern den Seitenwechsel; **− / Prozent / +** und **Einpassen** steuern den Zoom. **Legende** blendet die standardmäßig verborgene Erklärung der Markierungen rechts über der Vorschau ein oder wieder aus.
 
 Ein eindeutig im PDF zuordenbarer, manuell bestätigter Wert kann automatisch als lokale Layoutregel gespeichert werden. Bei Positionsspalten müssen die Werte aller Positionen eindeutig bestätigt sein. Nicht eindeutig belegte Werte, reine Vorschläge und Standardannahmen werden nicht automatisch als solche Regeln gelernt.
 
 ## Regeln wiederverwenden
 
-Unter **Weitere Aktionen** können bestätigte Zuordnungen mit **Alle Regeln merken** oder **Ausgewählte Regeln merken** gespeichert werden. **Zuordnungen & Regeln** bietet weitere Regelverwaltung und Import/Export. Importierte Regeln bleiben ungeprüft; prüfen Sie deren Vorschläge anhand des Originalbelegs. Regeln und ihre Versionen liegen lokal im Benutzerprofil.
+Unter **Weitere Aktionen** können bestätigte Zuordnungen mit **Alle Regeln merken** oder **Ausgewählte Regeln merken** direkt gespeichert werden; eine kurze Meldung bestätigt das Speichern. Rechnungswerte und Entwürfe werden dabei nicht gespeichert; gespeicherte Standardwerte bleiben Vorschläge. **Zuordnungen & Regeln** bietet weitere Regelverwaltung und Import/Export. Importierte Regeln bleiben ungeprüft; prüfen Sie deren Vorschläge anhand des Originalbelegs. Regeln und ihre Versionen liegen lokal im Benutzerprofil.
 
 ## Mehrere Belege und Positionen
 

@@ -76,8 +76,11 @@ def wait_render(dialog):
 
 def test_navigation_clear_and_zoom_never_write_originals(preview, pdfs):
     before = pdfs[0].read_bytes()
+    assert preview.zoom == pytest.approx(1.5)
+    assert preview.zoom_label.text() == "150 %"
     preview.set_document(pdfs[0])
     assert (preview.page, preview.count) == (0, 2)
+    assert preview.zoom == pytest.approx(1.5)
     preview.set_zoom(2)
     assert preview.zoom == pytest.approx(2)
     preview.turn(1)
@@ -91,6 +94,8 @@ def test_navigation_clear_and_zoom_never_write_originals(preview, pdfs):
     assert preview.zoom == 1
     preview.clear()
     assert preview.image is None and preview.source is None and preview.count == 0
+    assert preview.zoom == pytest.approx(1.5)
+    assert preview.zoom_label.text() == "150 %"
     assert not preview.scene.items()
     assert pdfs[0].read_bytes() == before
 
@@ -114,6 +119,12 @@ def test_compact_toolbar_has_no_scroll_area_or_clipped_controls(preview, pdfs, a
     assert preview.next_button.text() == ">"
     assert preview.zoom_out_button.text() == "-"
     assert preview.zoom_in_button.text() == "+"
+    assert preview.zoom_out_button.mapTo(preview.zoom_toolbar, QPoint(0, 0)).x() < (
+        preview.zoom_label.mapTo(preview.zoom_toolbar, QPoint(0, 0)).x()
+    )
+    assert preview.zoom_label.mapTo(preview.zoom_toolbar, QPoint(0, 0)).x() < (
+        preview.zoom_in_button.mapTo(preview.zoom_toolbar, QPoint(0, 0)).x()
+    )
     assert preview.caption.text() == "1/2"
     assert preview.caption.accessibleName() == "Seite 1 / 2"
 
@@ -128,6 +139,46 @@ def test_toolbar_wraps_groups_instead_of_forcing_a_wider_window(preview, app):
     assert preview.zoom_toolbar.y() > preview.navigation_toolbar.y()
 
 
+@pytest.mark.parametrize("width", [320, 420, 1300])
+def test_page_controls_are_visually_grouped_in_order(preview, pdfs, app, width):
+    preview.resize(width, 600)
+    preview.set_document(pdfs[0])
+    app.processEvents()
+    previous = preview.previous_button.geometry()
+    caption = preview.caption.geometry()
+    following = preview.next_button.geometry()
+    assert preview.previous_button.parentWidget() is preview.page_group
+    assert preview.caption.parentWidget() is preview.page_group
+    assert preview.next_button.parentWidget() is preview.page_group
+    assert previous.right() < caption.left() < caption.right() < following.left()
+    assert caption.left() - previous.right() <= preview.page_group.layout().spacing() + 1
+    assert following.left() - caption.right() <= preview.page_group.layout().spacing() + 1
+    if preview.fit_button.y() == preview.page_group.y():
+        assert preview.page_group.geometry().right() < preview.fit_button.geometry().left()
+    else:
+        assert preview.fit_button.y() > preview.page_group.y()
+    assert preview.caption.text() == "1/2"
+    preview.next_button.click()
+    assert preview.caption.text() == "2/2"
+
+
+def test_zoom_controls_are_visually_grouped_in_order(preview, app):
+    preview.resize(1300, 600)
+    preview.show()
+    app.processEvents()
+    plus = preview.zoom_in_button.geometry()
+    percent = preview.zoom_label.geometry()
+    minus = preview.zoom_out_button.geometry()
+    assert preview.zoom_out_button.parentWidget() is preview.zoom_group
+    assert preview.zoom_label.parentWidget() is preview.zoom_group
+    assert preview.zoom_in_button.parentWidget() is preview.zoom_group
+    assert preview.legend_button.parentWidget() is preview.zoom_toolbar
+    assert minus.right() < percent.left() < percent.right() < plus.left()
+    assert percent.left() - minus.right() <= preview.zoom_group.layout().spacing() + 1
+    assert plus.left() - percent.right() <= preview.zoom_group.layout().spacing() + 1
+    assert preview.legend_button.geometry().left() - preview.zoom_group.geometry().right() >= 12
+
+
 def test_compact_buttons_preserve_navigation_zoom_fit_and_legend(preview, pdfs, app):
     preview.set_document(pdfs[0])
     assert preview.previous_button.accessibleName() == "Vorherige Seite"
@@ -138,10 +189,11 @@ def test_compact_buttons_preserve_navigation_zoom_fit_and_legend(preview, pdfs, 
     assert preview.page == 1 and preview.caption.text() == "2/2"
     preview.previous_button.click()
     assert preview.page == 0
+    assert preview.zoom == pytest.approx(1.5)
     preview.zoom_in_button.click()
-    assert preview.zoom == pytest.approx(1.25)
+    assert preview.zoom == pytest.approx(2.0)
     preview.zoom_out_button.click()
-    assert preview.zoom == 1
+    assert preview.zoom == pytest.approx(1.5)
     preview.set_zoom(4)
     app.processEvents()
     assert preview.view.horizontalScrollBar().maximum() > 0
@@ -150,14 +202,36 @@ def test_compact_buttons_preserve_navigation_zoom_fit_and_legend(preview, pdfs, 
     assert preview.zoom == 1
     assert preview.view.horizontalScrollBar().value() == 0
     assert preview.view.verticalScrollBar().value() == 0
-    assert preview.legend_button.isChecked()
-    preview.legend_button.click()
     assert preview.legend.isHidden() and not preview.legend_button.isChecked()
-    assert preview.legend_button.text() == "Legende"
     assert preview.legend_button.toolTip() == "Legende anzeigen"
     preview.legend_button.click()
     assert not preview.legend.isHidden() and preview.legend_button.isChecked()
     assert preview.legend_button.toolTip() == "Legende ausblenden"
+    preview.legend_button.click()
+    assert preview.legend.isHidden() and not preview.legend_button.isChecked()
+    assert preview.legend_button.text() == "Legende"
+    assert preview.legend_button.toolTip() == "Legende anzeigen"
+
+
+def test_legend_overlays_right_without_reducing_preview(preview, pdfs, app):
+    preview.set_document(pdfs[0])
+    app.processEvents()
+    viewport = preview.view.viewport()
+    original_size = viewport.size()
+    preview.legend_button.click()
+    app.processEvents()
+    assert preview.legend.parentWidget() is viewport
+    assert viewport.size() == original_size
+    assert viewport.rect().contains(preview.legend.geometry())
+    assert viewport.width() - preview.legend.geometry().right() <= 10
+    QTest.mouseClick(preview.legend, Qt.MouseButton.LeftButton, pos=preview.legend.rect().center())
+    assert preview.start is None
+    preview.resize(320, 600)
+    app.processEvents()
+    assert viewport.rect().contains(preview.legend.geometry())
+    assert viewport.width() - preview.legend.geometry().right() <= 10
+    preview.legend_button.click()
+    assert preview.legend.isHidden()
 
 
 @pytest.mark.parametrize("zoom", [0, -1, float("nan"), float("inf"), 4.1])
@@ -165,7 +239,7 @@ def test_invalid_zoom_cannot_corrupt_transform(preview, pdfs, zoom):
     preview.set_document(pdfs[0])
     with pytest.raises(InvoiceError):
         preview.set_zoom(zoom)
-    assert preview.zoom == 1
+    assert preview.zoom == pytest.approx(1.5)
 
 
 def test_overlay_refresh_does_not_render_or_retain_mutable_input(preview, pdfs, monkeypatch):
@@ -208,6 +282,7 @@ def test_invalid_overlay_is_rejected_atomically(preview, box, state):
 
 def test_reverse_drag_emits_one_based_normalized_region(preview, pdfs):
     preview.set_document(pdfs[0])
+    preview.fit()
     spy = QSignalSpy(preview.regionSelected)
     viewport = preview.view.viewport()
     QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=position(preview, .8, .7))

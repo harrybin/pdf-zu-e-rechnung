@@ -36,6 +36,40 @@ def test_frozen_resources_are_independent_of_working_directory(monkeypatch, tmp_
     assert _runtime() == override
 
 
+def test_frozen_verapdf_discovery_uses_the_bundled_runtime(monkeypatch, tmp_path):
+    from hashlib import sha256
+
+    from e_rechnung import pdf
+    from e_rechnung.cii import manifest
+    from e_rechnung.invoice import InvoiceError
+
+    bundle = tmp_path / "bundle"
+    resources = bundle / ".runtime"
+    java = tmp_path / "synthetic-java"
+    java.write_bytes(b"synthetic executable")
+    specification = manifest()
+    jar = resources / specification["tools"]["veraPDF"]["local_path"]
+    jar.parent.mkdir(parents=True)
+    jar.write_bytes(b"synthetic validator")
+    specification["tools"]["veraPDF"]["sha256"] = sha256(jar.read_bytes()).hexdigest()
+    monkeypatch.setattr(pdf, "manifest", lambda: specification)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    monkeypatch.delenv("ERECHNUNG_RESOURCES", raising=False)
+    monkeypatch.delenv("ERECHNUNG_VERAPDF_JAR", raising=False)
+    monkeypatch.delenv("ERECHNUNG_GHOSTSCRIPT", raising=False)
+    monkeypatch.delenv("ERECHNUNG_ICC", raising=False)
+    monkeypatch.setenv("ERECHNUNG_JAVA", str(java))
+    monkeypatch.chdir(tmp_path)
+    assert pdf.PdfTools.discover(_runtime()).verapdf == jar
+    jar.write_bytes(b"modified synthetic validator")
+    with pytest.raises(InvoiceError, match="SHA-256"):
+        pdf.PdfTools.discover(_runtime())
+    jar.unlink()
+    with pytest.raises(InvoiceError, match="erneut installieren.*Handbuch"):
+        pdf.PdfTools.discover(_runtime())
+
+
 def test_packaging_rejects_modified_validation_asset(monkeypatch, tmp_path):
     from e_rechnung.cii import manifest
     _, relative, _ = next(iter(manifest()["assets"].values()))

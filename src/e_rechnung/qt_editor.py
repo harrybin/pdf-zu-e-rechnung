@@ -5,13 +5,15 @@ from copy import deepcopy
 from pathlib import Path
 
 from iso4217 import Currency
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QRect, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QKeySequence
+from PySide6.QtCore import (
+    QItemSelectionModel, QMimeData, QRect, QSignalBlocker, QSize, QTimer, Qt, Signal,
+)
+from PySide6.QtGui import QColor, QDrag, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFileDialog,
-    QHBoxLayout,
+    QFrame,
     QLabel,
     QLayout,
     QMenu,
@@ -172,6 +174,13 @@ class _StatusItem(QTableWidgetItem):
         return self.data(Qt.ItemDataRole.UserRole) < other.data(Qt.ItemDataRole.UserRole)
 
 
+class _WideActionButton(QPushButton):
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setWidth(size.width() * 2)
+        return size
+
+
 class _ActionLayout(QLayout):
     """Keep actions accessible as the available width changes."""
 
@@ -219,6 +228,7 @@ class _ActionLayout(QLayout):
             if item.isEmpty():
                 continue
             size = item.sizeHint()
+            size.setWidth(min(size.width(), rect.width()))
             if height and x + size.width() > rect.x() + rect.width():
                 x, y, height = rect.x(), y + height + self.spacing(), 0
             if apply:
@@ -226,6 +236,41 @@ class _ActionLayout(QLayout):
             x += size.width() + self.spacing()
             height = max(height, size.height())
         return y + height - rect.y()
+
+
+class _Toast(QFrame):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setObjectName("toast")
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setStyleSheet(
+            "QFrame#toast { background: #1a1b24; color: #ffffff; "
+            "border: 1px solid #27bbed; border-radius: 8px; } "
+            "QFrame#toast QLabel { color: #ffffff; border: none; }"
+        )
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.addWidget(self.message)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.hide)
+        self.hide()
+
+    def show_message(self, message: str) -> None:
+        self.message.setText(message)
+        available_width = max(1, min(560, self.parentWidget().width() - 24))
+        self.setFixedWidth(min(self.sizeHint().width(), available_width))
+        self.adjustSize()
+        self.move(
+            max(12, (self.parentWidget().width() - self.width()) // 2),
+            max(12, self.parentWidget().height() - self.height() - 16),
+        )
+        self.show()
+        self.raise_()
+        self.timer.start(3500)
 
 
 class InvoiceEditor(QWidget):
@@ -290,10 +335,14 @@ class InvoiceEditor(QWidget):
         button = QPushButton("Bestätigen")
         button.clicked.connect(lambda: self._action(self.confirm_field))
         self.action_layout.addWidget(button)
-        confirm_all = self.confirm_all_button = QPushButton("Alle eindeutigen Vorschläge bestätigen…")
+        confirm_all = self.confirm_all_button = _WideActionButton("Alle eindeutigen…")
+        confirm_all.setToolTip("Alle eindeutigen Vorschläge bestätigen")
+        confirm_all.setAccessibleName("Alle eindeutigen Vorschläge bestätigen")
         confirm_all.setObjectName("primaryAction")
         confirm_all.clicked.connect(lambda: self._action(self.confirm_unique))
-        self.pick_button = QPushButton("Feld im PDF zuordnen")
+        self.pick_button = QPushButton("PDF zuordnen")
+        self.pick_button.setToolTip("Ausgewähltes Feld im PDF zuordnen")
+        self.pick_button.setAccessibleName("Feld im PDF zuordnen")
         self.pick_button.clicked.connect(lambda: self._action(self._request_pick))
         self.action_layout.addWidget(self.pick_button)
         self.more_button = QPushButton("Weitere Aktionen")
@@ -312,6 +361,7 @@ class InvoiceEditor(QWidget):
         self.action_layout.addWidget(self.more_button)
         self.common_buttons = (button, self.pick_button, self.more_button)
         self.action_layout.addWidget(confirm_all)
+        self.toast = _Toast(self)
         self.refresh()
 
     def _action(self, action):
@@ -321,7 +371,7 @@ class InvoiceEditor(QWidget):
                 return
             action()
         except (InvoiceError, OSError, ValueError) as exc:
-            QMessageBox.warning(self, "Belegeditor", str(exc))
+            self.toast.show_message(str(exc))
 
     def _document(self) -> Document:
         if self.document is None or self.document.review is None:
@@ -408,11 +458,19 @@ class InvoiceEditor(QWidget):
                     field = _field(doc, index, key)
                     value = values.get(key)
                     candidate = field.candidates[0] if field.candidates else None
-                    origin = value.source if value else candidate.source if candidate else None
+                    ambiguous = (
+                        value is None and field.state == Status.AMBIGUOUS
+                        and not (index < 0 and key in doc.ignored)
+                    )
+                    origin = value.source if value else (
+                        candidate.source if candidate and not ambiguous else None
+                    )
                     mapped = any(key in rule["fields"] if index < 0 else
                                  any(key in table["columns"] for table in rule["lines"])
                                  for rule in rules)
-                    if (index, key) in doc.invalid_fields:
+                    if ambiguous:
+                        status = "mehrdeutig"
+                    elif (index, key) in doc.invalid_fields:
                         status = "prüfen"
                     elif value:
                         status = "automatisch (gelernt)" if value.source.kind == "learned" else "bestätigt"
@@ -430,43 +488,56 @@ class InvoiceEditor(QWidget):
                     }[status]
                     if value is None and spec.required and field.state == Status.MISSING:
                         priority = 0
+                    if ambiguous and (index, key) in doc.invalid_fields:
+                        priority = 1
                     name = f"{key} {spec.label}" if index < 0 else f"Pos. {index + 1}: {key} {spec.label}"
                     location = ORIGINS[origin.kind] if origin else ""
                     if origin and origin.page:
                         location += f", S. {origin.page}"
+                    display_value = ("Mehrere Vorschläge – bitte auswählen" if ambiguous else
+                                     value.text if value else candidate.text if candidate else "")
                     row = self.fields.rowCount()
                     self.fields.insertRow(row)
-                    for column, text in enumerate((name, value.text if value else
-                                                   candidate.text if candidate else "", status, location,
+                    for column, text in enumerate((name, display_value, status, location,
                                                    "zugeordnet" if mapped else "nicht zugeordnet")):
                         item = _StatusItem(text) if column == 2 else QTableWidgetItem(text)
                         if column == 2:
                             item.setData(Qt.ItemDataRole.UserRole, priority)
+                        if ambiguous and column in {1, 2}:
+                            item.setToolTip("Vorschlag auswählen oder Wert eingeben.")
                         if (column == 2 and value is not None and value.status == Status.CONFIRMED
                                 and (index, key) not in doc.invalid_fields):
                             item.setBackground(QColor("#e4f5ef"))
                             item.setForeground(QColor("#17644f"))
                         if column == 2 and status in {"fehlt", "prüfen", "mehrdeutig"}:
                             item.setForeground(QColor("#a52c32"))
+                        if column in {0, 1} or (
+                            column == 2 and status in {"fehlt", "prüfen", "mehrdeutig"}
+                        ):
+                            font = QFont(item.font())
+                            font.setBold(True)
+                            item.setFont(font)
                         if column == 0:
                             item.setData(Qt.ItemDataRole.UserRole, (index, key))
                         self.fields.setItem(row, column, item)
-                    if status == "prüfen" and value is not None:
-                        status_widget = QWidget()
-                        status_layout = QHBoxLayout(status_widget)
-                        status_layout.setContentsMargins(4, 2, 4, 2)
-                        status_layout.setSpacing(4)
-                        status_layout.addWidget(QLabel("prüfen"))
-                        confirm = QPushButton("Wert bestätigen")
+                    has_confirmable_value = (
+                        value is not None
+                        or field.state == Status.SUGGESTED and len(field.candidates) == 1
+                    )
+                    if status == "prüfen" and has_confirmable_value:
+                        confirm = QPushButton("prüfen ✓")
+                        confirm.setToolTip("Wert bestätigen")
                         confirm.setAccessibleName(
                             f"Wert bestätigen: {name}"
+                        )
+                        confirm.setStyleSheet(
+                            "color: #a52c32; font-weight: 600; text-align: left; "
+                            "padding: 3px 6px;"
                         )
                         confirm.clicked.connect(
                             lambda _checked=False, field=(index, key): self._confirm_status_value(field)
                         )
-                        status_layout.addWidget(confirm)
-                        status_layout.addStretch()
-                        self.fields.setCellWidget(row, 2, status_widget)
+                        self.fields.setCellWidget(row, 2, confirm)
         self.fields.setSortingEnabled(True)
         self._refreshing = False
         self.select_fields(selected)
@@ -487,6 +558,7 @@ class InvoiceEditor(QWidget):
             self.document is not None and self.document.review is not None and len(selected) == 1
         )
         self.value.clear()
+        self.value.lineEdit().setPlaceholderText("")
         if not selected or self.document is None:
             self.details.setText("Feld auswählen.")
             self.value.setEnabled(False)
@@ -507,14 +579,20 @@ class InvoiceEditor(QWidget):
         self.value.addItems(list(dict.fromkeys([*(c.text for c in field.candidates),
                                                *OPTIONS.get(key, ())])))
         value = (doc.draft.header if index < 0 else doc.draft.lines[index]).get(key)
+        ambiguous = value is None and field.state == Status.AMBIGUOUS
+        if ambiguous:
+            self.value.setCurrentIndex(-1)
+            self.value.lineEdit().setPlaceholderText("Vorschlag auswählen oder Wert eingeben")
         self.value.setEditText(value.text if value else field.candidates[0].text
                                if field.state == Status.SUGGESTED and field.candidates else "")
-        self.details.setText(" | ".join(
+        details = " | ".join(
             f"{c.text} / {ORIGINS[c.source.kind]}"
             f"{', S. ' + str(c.source.page) if c.source.page else ''}"
             f" {c.source.box or ''} / {c.score}: {c.reason}"
             for c in field.candidates[:4]
-        ) or "Manuell prüfen. Datum JJJJ-MM-TT, Zahlen mit Dezimalpunkt.")
+        ) or "Manuell prüfen. Datum JJJJ-MM-TT, Zahlen mit Dezimalpunkt."
+        self.details.setText(("Mehrere Vorschläge: Bitte einen Wert auswählen oder eingeben. "
+                              if ambiguous else "") + details)
 
     def _field_context_menu(self, position) -> None:
         selected = self._selection()
@@ -576,6 +654,9 @@ class InvoiceEditor(QWidget):
         for index, key in selected:
             values = doc.draft.header if index < 0 else doc.draft.lines[index]
             field = _field(doc, index, key)
+            if (len(selected) == 1 and not entered and key not in values
+                    and field.state == Status.AMBIGUOUS):
+                raise InvoiceError(f"{key}: Vorschlag auswählen oder Wert eingeben.")
             if not entered and len(selected) > 1 and key in values:
                 continue
             if not entered and index < 0 and not HEADER[key].required and not field.candidates:
@@ -603,6 +684,13 @@ class InvoiceEditor(QWidget):
         if updates or omitted:
             self._changed(selected)
             self._learn_confirmed_edits(doc, [(i, k) for i, k, _ in updates])
+            if updates:
+                count = len(updates)
+                self.toast.show_message(
+                    "Wert bestätigt." if count == 1 else f"{count} Werte bestätigt."
+                )
+            else:
+                self.toast.show_message("Optionales Feld ausgelassen.")
 
     def _learn_confirmed_edits(self, doc: Document, updated: list[tuple[int, str]]) -> None:
         if doc.review is None or doc.source is None:
@@ -656,17 +744,13 @@ class InvoiceEditor(QWidget):
                         and len(field.candidates) == 1 and not (index < 0 and key in doc.ignored)):
                     updates.append((index, key, chosen(field.candidates[0].text, field)))
         if not updates:
-            self.summary.setText("Keine offenen eindeutigen Vorschläge vorhanden.")
-            return
-        lines = [f"{'Pos. ' + str(i + 1) + ': ' if i >= 0 else ''}{k}: {v.text}"
-                 for i, k, v in updates]
-        if not self._confirm("Eindeutige Vorschläge prüfen",
-                             "Folgende Vorschläge bestätigen?\n\n" + "\n".join(lines)):
+            self.toast.show_message("Keine offenen eindeutigen Vorschläge.")
             return
         for index, key, value in updates:
             (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
         self._changed()
         self._learn_confirmed_edits(doc, [(i, k) for i, k, _ in updates])
+        self.toast.show_message(f"{len(updates)} eindeutige Vorschläge bestätigt.")
 
     def add_line(self) -> None:
         doc = self._document()
@@ -774,7 +858,6 @@ class InvoiceEditor(QWidget):
         doc = self._document()
         mapping = learn(doc.rows, doc.review, doc.draft, doc.imported, confirmed_only=True,
                         omitted=self._learnable_omissions(doc))
-        improvement = False
         if replace is None and doc.imported is not None:
             existing = self.store.list()
             same = [(key, previous) for key, previous in existing
@@ -782,16 +865,10 @@ class InvoiceEditor(QWidget):
             if len(same) == 1 and all(previous != mapping for _, previous in existing):
                 key, previous = same[0]
                 if improves_rule(previous, mapping, (item.rows for item in self.documents if item.review)):
-                    replace, improvement = key, True
-        action = ("Geprüfte Verbesserung als neue Version speichern?" if improvement else
-                  "Gewählte Regel ersetzen?" if replace else
-                  "Bestätigte Layoutregeln und Ausstelleranker lokal speichern?")
-        if self._confirm("Zuordnung lokal merken", action + f"\n{len(mapping['fields'])} Kopffelder, "
-                         f"{sum(len(t['columns']) for t in mapping['lines'])} Positionsspalten, "
-                         f"{len(mapping.get('omitted', []))} Auslassungen. "
-                         "Rechnungswerte und Entwürfe werden nicht gespeichert."):
-            self.store.remember(mapping, replace=replace)
-            self.summary.setText("Layoutregel lokal gemerkt.")
+                    replace = key
+        self.store.remember(mapping, replace=replace)
+        self.summary.setText("Layoutregel lokal gemerkt.")
+        self.toast.show_message("Layoutregel lokal gemerkt.")
 
     def remember_field(self) -> None:
         doc, selected = self._document(), self._selection()
@@ -813,12 +890,8 @@ class InvoiceEditor(QWidget):
         else:
             mapping = learn_selected(doc.rows, doc.review, doc.draft, doc.imported, selected,
                                      self._learnable_omissions(doc))
-        names = [f"{'Pos. ' + str(i + 1) + ': ' if i >= 0 else ''}{k} "
-                 f"{(HEADER if i < 0 else LINE)[k].label}" for i, k in selected]
-        notice = ("Standardwerte nur als Vorschlag: " + str(mapping["defaults"])
-                  if mapping.get("defaults") else "Rechnungswerte werden nicht gespeichert.")
-        if self._confirm("Ausgewählte Regeln lokal merken",
-                         "Regeln und Ausstelleranker lokal speichern?\n\n" +
-                         "\n".join(names) + "\n\n" + notice):
-            self.store.remember(mapping)
-            self.summary.setText(f"Regel für {len(selected)} ausgewählte Felder lokal gemerkt.")
+        self.store.remember(mapping)
+        message = ("Regel für 1 ausgewähltes Feld lokal gemerkt." if len(selected) == 1 else
+                   f"Regel für {len(selected)} ausgewählte Felder lokal gemerkt.")
+        self.summary.setText(message)
+        self.toast.show_message(message)

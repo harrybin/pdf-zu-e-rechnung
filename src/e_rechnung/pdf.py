@@ -271,7 +271,11 @@ class PdfTools:
         specification = releases["veraPDF"]
         vera = find("ERECHNUNG_VERAPDF_JAR", runtime / specification["local_path"])
         if vera is None:
-            raise InvoiceError("Hybrid nicht verfügbar: Lokale veraPDF-CLI-JAR fehlt.")
+            raise InvoiceError(
+                "Hybrid nicht verfügbar: Lokale veraPDF-CLI-JAR fehlt. "
+                "App erneut installieren oder Validierungsressourcen laut Handbuch einrichten; "
+                "konfigurierte Ressourcenpfade prüfen."
+            )
         try:
             with vera.open("rb") as stream:
                 if file_digest(stream, "sha256").hexdigest() != specification["sha256"]:
