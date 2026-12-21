@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -34,7 +35,6 @@ MAX_RENDER_PIXELS = 18_000_000
 _PDFIUM = Lock()
 Progress = Callable[[str], None]
 VisualReview = Callable[[Path, Path, int], bool]
-ChooseOutputName = Callable[[Path], str | None]
 
 
 class OutputExists(InvoiceError):
@@ -43,6 +43,93 @@ class OutputExists(InvoiceError):
 
 class OutputNameCanceled(InvoiceError):
     """The user declined to choose an alternative output name."""
+
+
+@dataclass(frozen=True)
+class ExistingOutput:
+    path: Path
+    identity: tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class OutputOverwrite:
+    approved: ExistingOutput
+
+
+ChooseOutputName = Callable[[Path], str | OutputOverwrite | None]
+
+
+def existing_output(destination: Path) -> ExistingOutput | None:
+    """Identify a single ordinary, unlinked local output without following redirects."""
+    directory = local_directory(destination.parent)
+    matches = [path for path in directory.iterdir() if path.name.casefold() == destination.name.casefold()]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise InvoiceError("Mehrere Dateien mit diesem Namen; bitte einen anderen Namen wählen.")
+    path = matches[0]
+    try:
+        stat = path.lstat()
+        if (path.is_symlink() or not path.is_file() or stat.st_nlink != 1
+                or getattr(stat, "st_file_attributes", 0) & 0x400):
+            raise InvoiceError("Verlinkte oder umgeleitete Dateien dürfen nicht ersetzt werden.")
+        return ExistingOutput(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    except OSError as exc:
+        raise InvoiceError("Bestehende Datei konnte nicht geprüft werden.") from exc
+
+
+def _output_registry(work: Path) -> Path:
+    path = local_directory(work) / "output-history.sqlite"
+    if path.is_symlink() or path.exists() and (
+        path.stat().st_nlink != 1 or getattr(path.lstat(), "st_file_attributes", 0) & 0x400
+    ):
+        raise InvoiceError("Das Ausgabeverzeichnis ist umgeleitet.")
+    return path
+
+
+def _output_key(path: Path) -> str:
+    return sha256(str(path.absolute()).casefold().encode("utf-8")).hexdigest()
+
+
+def registered_output(target: Path, work: Path, protected: tuple[Path, ...] = ()) -> ExistingOutput | None:
+    """Return a previously published unchanged PDF only if it is not an input."""
+    existing = existing_output(target)
+    if existing is None or existing.path.suffix.casefold() != ".pdf":
+        return None
+    for source in protected:
+        if (existing.path == source or str(existing.path).casefold() == str(source.absolute()).casefold()
+                or source.exists() and existing.path.samefile(source)):
+            return None
+    database = _output_registry(work)
+    if not database.exists():
+        return None
+    try:
+        with closing(sqlite3.connect(database)) as connection:
+            row = connection.execute(
+                "SELECT digest FROM outputs WHERE path_key=?", (_output_key(existing.path),)
+            ).fetchone()
+        if row is None:
+            return None
+        with existing.path.open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        return existing if row[0] == digest and existing_output(target) == existing else None
+    except (OSError, sqlite3.Error) as exc:
+        raise InvoiceError("Registrierte Ausgabe konnte nicht geprüft werden.") from exc
+
+
+def _register_output(target: Path, payload: bytes, work: Path) -> None:
+    try:
+        with closing(sqlite3.connect(_output_registry(work))) as connection, connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS outputs (path_key TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO outputs VALUES (?, ?)",
+                (_output_key(target), sha256(payload).hexdigest()),
+            )
+    except (InvoiceError, OSError, sqlite3.Error) as exc:
+        raise InvoiceError("PDF erstellt, aber nicht für späteres Überschreiben registriert.") from exc
+
 
 # Vendor diagnostics can contain paths, invoice fields and PDF content.
 for _logger in ("factur-x", "facturx", "pypdf", "pdfminer"):
@@ -527,9 +614,9 @@ def preview_pair(before: Path, after: Path, index: int) -> list[Image.Image]:
 
 def publish(
     payload: bytes, destination: Path, source: Path | None, check_cancel: Callable[[], None],
-    journal: Path | None = None,
+    journal: Path | None = None, *, replace: ExistingOutput | None = None,
 ) -> None:
-    """Publish a complete file exclusively, including case-folded collision protection."""
+    """Publish a complete file exclusively, or replace a specifically approved output."""
     directory = local_directory(destination.parent)
     target = directory / destination.name
     try:
@@ -552,10 +639,19 @@ def publish(
             stream.flush()
             os.fsync(stream.fileno())
         check_cancel()
-        if any(child.name.casefold() == target.name.casefold() for child in directory.iterdir()):
-            raise OutputExists("Dateiname bereits vorhanden (auch bei anderer Schreibweise).")
-        check_cancel()
-        os.link(temporary, target)
+        current = existing_output(target)
+        if replace is None:
+            if current is not None:
+                raise OutputExists("Dateiname bereits vorhanden (auch bei anderer Schreibweise).")
+            check_cancel()
+            os.link(temporary, target)
+        else:
+            if current != replace:
+                raise InvoiceError("Die bestehende Datei hat sich geändert; nichts überschrieben.")
+            if source is not None and (current.path == source or current.path.samefile(source)):
+                raise InvoiceError("Ausgabe darf das Original nicht ersetzen.")
+            check_cancel()
+            os.replace(temporary, current.path)
     except FileExistsError as exc:
         raise OutputExists("Dateiname bereits vorhanden; nichts überschrieben.") from exc
     except OSError as exc:
@@ -585,13 +681,16 @@ def alternate_output_target(target: Path, name: str) -> Path:
 
 def _publish_output(
     payload: bytes, target: Path, source: PdfSource, check_cancel: Callable[[], None],
-    journal: Path, choose_name: ChooseOutputName | None,
+    journal: Path, choose_name: ChooseOutputName | None, *,
+    track_pdf: bool = False, protected: tuple[Path, ...] = (),
 ) -> Path:
     while True:
         check_cancel()
         source.unchanged()
         try:
             publish(payload, target, source.path, check_cancel, journal)
+            if track_pdf:
+                _register_output(target, payload, journal)
             return target
         except OutputExists:
             if choose_name is None:
@@ -600,6 +699,14 @@ def _publish_output(
             check_cancel()
             if name is None:
                 raise OutputNameCanceled("Speichern für diesen Beleg abgebrochen.")
+            if isinstance(name, OutputOverwrite):
+                approved = registered_output(target, journal, (*protected, source.path))
+                if approved is None or approved != name.approved:
+                    raise InvoiceError("Diese PDF ist keine unveränderte registrierte Ausgabe; nichts überschrieben.")
+                source.unchanged()
+                publish(payload, approved.path, source.path, check_cancel, journal, replace=approved)
+                _register_output(approved.path, payload, journal)
+                return approved.path
             target = alternate_output_target(target, name)
 
 
@@ -636,7 +743,7 @@ def export(
     source: PdfSource, draft: Draft, destination: Path, validator: XmlValidator, *,
     tools: PdfTools | None, xml_only: bool, work_directory: Path,
     check_cancel: Callable[[], None], progress: Progress, review: VisualReview | None = None,
-    choose_name: ChooseOutputName | None = None,
+    choose_name: ChooseOutputName | None = None, protected: tuple[Path, ...] = (),
 ) -> ExportResult:
     """Export CII explicitly, or publish a complete locally verified hybrid document."""
     check_cancel()
@@ -686,5 +793,8 @@ def export(
         if final.read_bytes() != verified:
             raise InvoiceError("Hybrid wurde nach der Prüfung verändert; nichts veröffentlicht.")
         target = destination / f"{source.path.stem}.zugferd.pdf"
-        target = _publish_output(verified, target, source, check_cancel, work_directory, choose_name)
+        target = _publish_output(
+            verified, target, source, check_cancel, work_directory, choose_name,
+            track_pdf=True, protected=protected,
+        )
         return ExportResult(target, report, True, fidelity)

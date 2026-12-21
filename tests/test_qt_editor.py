@@ -71,6 +71,69 @@ def test_table_controls_fit_their_cells_with_application_style(editor, app):
         app.setStyleSheet(previous_style)
 
 
+def test_ambiguity_popup_shows_all_options_with_application_style(editor, app):
+    previous_style = app.styleSheet()
+    app.setStyleSheet(STYLE)
+    try:
+        doc = editor.document
+        doc.review.header["BT-1"] = FieldReview(
+            Status.AMBIGUOUS, tuple(candidate(f"SYN-{i:03d}") for i in range(4))
+        )
+        editor.resize(1200, 700)
+        editor.refresh()
+        editor.show()
+        app.processEvents()
+        row = next(row for row in range(editor.fields.rowCount())
+                   if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+        choices = editor.fields.cellWidget(row, 1)
+        choices.showPopup()
+        app.processEvents()
+        view = choices.view()
+        assert view.visualRect(view.model().index(3, 0)).bottom() < view.viewport().height()
+        choices.hidePopup()
+    finally:
+        app.setStyleSheet(previous_style)
+
+
+def test_equal_values_from_different_locations_can_be_confirmed_together(editor, sample, monkeypatch):
+    doc = editor.document
+    doc.source, _ = PdfSource.open(sample)
+    learning = []
+    monkeypatch.setattr("e_rechnung.qt_editor.learn_selected", lambda *args: learning.append(args))
+    identical = FieldReview(Status.AMBIGUOUS, (
+        Candidate("synthetic", Origin("imported", 1, (.1, .1, .2, .2)), 1, "rule"),
+        Candidate("synthetic", Origin("imported", 1, (.3, .1, .4, .2)), 1, "rule"),
+    ))
+    doc.review.lines[0]["BT-153"] = identical
+    doc.review.header["BT-1"] = FieldReview(
+        Status.AMBIGUOUS, (candidate("different"), candidate("values"))
+    )
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (0, "BT-153"))
+    assert editor.fields.item(row, 2).text() == "Vorschlag"
+    assert editor.fields.cellWidget(row, 1) is None
+    _, updates = save_preview(doc)
+    assert next(value for index, key, value in updates if (index, key) == (0, "BT-153")).source.kind == "manual"
+    editor.confirm_unique()
+    assert doc.draft.lines[0]["BT-153"] == Value("synthetic", Origin("manual"), Status.CONFIRMED)
+    assert "BT-1" not in doc.draft.header
+    assert doc.review.lines[0]["BT-153"] == identical
+    assert not learning
+
+
+def test_truncated_ambiguity_is_not_treated_as_one_value(editor):
+    doc = editor.document
+    doc.review.header["BT-1"] = FieldReview(Status.AMBIGUOUS, tuple(
+        Candidate("synthetic", Origin("imported", i + 1), 1, "rule") for i in range(12)
+    ))
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+    assert editor.fields.item(row, 2).text() == "mehrdeutig"
+    assert isinstance(editor.fields.cellWidget(row, 1), QComboBox)
+
+
 def test_field_column_emphasizes_only_name_or_position_field(editor, app):
     delegate = editor.fields.itemDelegateForColumn(0)
     assert isinstance(delegate, _FieldNameDelegate)

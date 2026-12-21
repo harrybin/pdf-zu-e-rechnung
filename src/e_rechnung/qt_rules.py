@@ -30,7 +30,7 @@ from .mappings import (
     mapping_bundle,
     mapping_bytes,
 )
-from .pdf import publish
+from .pdf import existing_output, publish
 
 
 def _error(parent: QWidget | None) -> None:
@@ -80,7 +80,8 @@ def import_rules(parent: QWidget | None, store: RuleStore) -> int | None:
 
 def _export_payload(parent: QWidget | None, payload: bytes, suffix: str, work: Path) -> bool:
     path, _ = QFileDialog.getSaveFileName(
-        parent, "Zuordnung exportieren", "", f"{suffix[1:].upper()} (*{suffix})"
+        parent, "Zuordnung exportieren", "", f"{suffix[1:].upper()} (*{suffix})", "",
+        QFileDialog.Option.DontConfirmOverwrite,
     )
     if not path:
         return False
@@ -89,12 +90,27 @@ def _export_payload(parent: QWidget | None, payload: bytes, suffix: str, work: P
         destination = destination.with_suffix(suffix)
     if destination.suffix.lower() != suffix:
         raise InvoiceError(f"Bitte eine {suffix}-Datei wählen.")
-    publish(payload, destination, None, lambda: None, work)
+    existing = existing_output(destination)
+    if existing is not None:
+        if suffix == ".json":
+            import_mapping(existing.path)
+        else:
+            import_bundle(existing.path)
+        if QMessageBox.question(
+            parent, "Datei ersetzen", "Die vorhandene Regeldatei überschreiben?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return False
+    if existing is None:
+        publish(payload, destination, None, lambda: None, work)
+    else:
+        publish(payload, destination, None, lambda: None, work, replace=existing)
     return True
 
 
 def export_mapping(parent: QWidget | None, mapping: Mapping, work: Path) -> bool:
-    """Export one mapping as JSON without overwriting existing files."""
+    """Export one mapping as JSON, replacing a rule file only after consent."""
     try:
         return _export_payload(parent, mapping_bytes(mapping), ".json", work)
     except (InvoiceError, OSError):

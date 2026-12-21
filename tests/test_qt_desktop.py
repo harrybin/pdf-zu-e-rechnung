@@ -424,6 +424,17 @@ def test_output_name_dialog_retries_invalid_name_and_accepts_cancel(window, tmp_
     assert answer.get_nowait() == (None, False)
 
 
+def test_output_name_dialog_confirms_registered_replacement(window, tmp_path, monkeypatch):
+    from e_rechnung.pdf import ExistingOutput, OutputOverwrite
+
+    existing = ExistingOutput(tmp_path / "output.pdf", (1, 2, 3, 4, 5))
+    monkeypatch.setattr("e_rechnung.qt_desktop.registered_output", lambda *_args: existing)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    answer = Queue()
+    window._output_name_dialog(tmp_path / "output.pdf", answer)
+    assert answer.get_nowait() == (OutputOverwrite(existing), False)
+
+
 def test_confirmed_preview_still_runs_export_gates(window, sample, draft, tmp_path, monkeypatch):
     doc = load_document(window, sample, draft)
     calls = []

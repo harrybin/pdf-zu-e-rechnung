@@ -83,7 +83,7 @@ def _field(doc: Document, index: int, key: str) -> FieldReview:
             return FieldReview(Status.SUGGESTED, (
                 Candidate(default, Origin("default"), 0, "Standardannahme, fachlich prüfen"),
             ))
-        return field
+        return _same_value_suggestion(field)
     line = doc.review.lines[index] if index < len(doc.review.lines) else {}
     field = line.get(key, EMPTY)
     if key == "BT-129" and field.state == Status.MISSING and not field.candidates:
@@ -118,7 +118,19 @@ def _field(doc: Document, index: int, key: str) -> FieldReview:
             Candidate("HUR" if key == "BT-130" else "S", Origin("default"), 0,
                       "Standardannahme, fachlich prüfen"),
         ))
+    return _same_value_suggestion(field)
+
+
+def _same_value_suggestion(field: FieldReview) -> FieldReview:
+    if (field.state == Status.AMBIGUOUS and 1 < len(field.candidates) < 12
+            and len({candidate.text for candidate in field.candidates}) == 1):
+        return FieldReview(Status.SUGGESTED, field.candidates)
     return field
+
+
+def _single_suggestion(field: FieldReview) -> bool:
+    return (field.state == Status.SUGGESTED and bool(field.candidates)
+            and len({candidate.text for candidate in field.candidates}) == 1)
 
 
 def save_preview(doc: Document) -> tuple[list[tuple[str, str, str]], list[tuple[int, str, Value]]]:
@@ -133,10 +145,11 @@ def save_preview(doc: Document) -> tuple[list[tuple[str, str, str]], list[tuple[
                 rows.append((label, value.text, f"bestätigt · {ORIGINS[value.source.kind]}"))
             elif index < 0 and key in doc.ignored:
                 rows.append((label, "—", "ausgelassen"))
-            elif field.state == Status.SUGGESTED and len(field.candidates) == 1:
+            elif _single_suggestion(field):
                 candidate = field.candidates[0]
-                updates.append((index, key, chosen(candidate.text, field)))
-                rows.append((label, candidate.text, f"prüfen · {ORIGINS[candidate.source.kind]}"))
+                value = chosen(candidate.text, field)
+                updates.append((index, key, value))
+                rows.append((label, candidate.text, f"prüfen · {ORIGINS[value.source.kind]}"))
             elif field.state == Status.AMBIGUOUS or field.candidates:
                 rows.append((label, " / ".join(c.text for c in field.candidates),
                              "mehrdeutig · einzeln klären"))
@@ -530,7 +543,7 @@ class InvoiceEditor(QWidget):
                         and not (index < 0 and key in doc.ignored)
                     )
                     origin = value.source if value else (
-                        candidate.source if candidate and not ambiguous else None
+                        chosen(candidate.text, field).source if candidate and not ambiguous else None
                     )
                     mapped = any(key in rule["fields"] if index < 0 else
                                  any(key in table["columns"] for table in rule["lines"])
@@ -595,6 +608,18 @@ class InvoiceEditor(QWidget):
                         choices.setToolTip("Auswahl bestätigt den Wert und priorisiert eindeutige Regeln für dieses Feld.")
                         choices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
                         choices.addItems(list(dict.fromkeys(candidate.text for candidate in field.candidates)))
+                        choices.setMaxVisibleItems(choices.count())
+                        choices.view().setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                        height = sum(choices.view().sizeHintForRow(i) for i in range(choices.count()))
+                        choices.view().setMinimumHeight(min(
+                            height + choices.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent),
+                            choices.screen().availableGeometry().height() - 40,
+                        ))
+                        width = max(QFontMetrics(choices.font()).horizontalAdvance(choices.itemText(i))
+                                    for i in range(choices.count())) + 32
+                        choices.view().setMinimumWidth(min(width, choices.screen().availableGeometry().width()))
+                        for i in range(choices.count()):
+                            choices.setItemData(i, choices.itemText(i), Qt.ItemDataRole.ToolTipRole)
                         choices.setPlaceholderText("Vorschlag auswählen…")
                         choices.setCurrentIndex(-1)
                         choices.activated.connect(
@@ -607,7 +632,7 @@ class InvoiceEditor(QWidget):
                         self.fields.setCellWidget(row, 1, choices)
                     has_confirmable_value = (
                         value is not None
-                        or field.state == Status.SUGGESTED and len(field.candidates) == 1
+                        or _single_suggestion(field)
                     )
                     if status == "prüfen" and has_confirmable_value:
                         confirm = QPushButton("prüfen ✓")
@@ -906,7 +931,7 @@ class InvoiceEditor(QWidget):
                     omitted.add(key)
                     continue
             if not entered and len(selected) > 1:
-                if field.state != Status.SUGGESTED or len(field.candidates) != 1:
+                if not _single_suggestion(field):
                     raise InvoiceError(f"{key}: Nur eindeutige Vorschläge gemeinsam bestätigen.")
                 text = field.candidates[0].text
             else:
@@ -941,6 +966,10 @@ class InvoiceEditor(QWidget):
         for index, key in updated:
             value = (doc.draft.header if index < 0 else doc.draft.lines[index])[key]
             manual = doc.manual_mappings.get(key)
+            if (manual is None and value.source.kind == "manual"
+                    and len({candidate.source for candidate in _field(doc, index, key).candidates
+                             if candidate.text == value.text}) > 1):
+                continue
             if manual is not None or value.source.kind == "manual":
                 eligible.setdefault(key, (index, manual))
         if not eligible:
@@ -982,8 +1011,8 @@ class InvoiceEditor(QWidget):
         for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
             for key in HEADER if index < 0 else LINE:
                 field = _field(doc, index, key)
-                if (key not in values and field.state == Status.SUGGESTED
-                        and len(field.candidates) == 1 and not (index < 0 and key in doc.ignored)):
+                if (key not in values and _single_suggestion(field)
+                        and not (index < 0 and key in doc.ignored)):
                     updates.append((index, key, chosen(field.candidates[0].text, field)))
         if not updates:
             message = "Keine offenen eindeutigen Vorschläge."

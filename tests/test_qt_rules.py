@@ -129,6 +129,44 @@ def test_export_never_overwrites_existing_invoice_or_casefold_collision(
     assert messages
 
 
+@pytest.mark.parametrize("confirm", [True, False])
+def test_export_existing_rule_requires_explicit_confirmation(
+    app, mapping, tmp_path, work, monkeypatch, confirm
+):
+    output = tmp_path / "rule.json"
+    original = mapping_bytes(mapping)
+    output.write_bytes(original)
+    changed = deepcopy(mapping)
+    changed["selector"]["issuer"]["text"] = "Different Synthetic Seller"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(output), ""))
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: (
+            QMessageBox.StandardButton.Yes if confirm else QMessageBox.StandardButton.No
+        ),
+    )
+    assert export_mapping(None, changed, work) is confirm
+    assert output.read_bytes() == (mapping_bytes(changed) if confirm else original)
+
+
+def test_export_does_not_replace_rule_changed_during_confirmation(
+    app, mapping, tmp_path, work, monkeypatch, messages
+):
+    output = tmp_path / "rule.json"
+    output.write_bytes(mapping_bytes(mapping))
+    changed = deepcopy(mapping)
+    changed["selector"]["issuer"]["text"] = "Different Synthetic Seller"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(output), ""))
+
+    def confirm(*_args):
+        output.write_bytes(mapping_bytes(changed))
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    assert not export_mapping(None, mapping, work)
+    assert output.read_bytes() == mapping_bytes(changed)
+    assert messages
+
+
 def test_bundle_export_contains_preview_confirmed_and_pending(
     app, mapping, tmp_path, work, monkeypatch
 ):

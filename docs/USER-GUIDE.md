@@ -24,7 +24,7 @@ The installers include the verified veraPDF CLI. If it is reported missing, chec
 1. **Import:** Drop a text-based PDF onto the document list or PDF preview, or choose **PDFs auswählen…** (“Select PDFs”). A new batch replaces the current one; up to 50 PDFs are supported.
 2. **Review:** Select the invoice on the left. Extracted fields appear in the center and the original on the right. Matching saved rules are applied automatically, but their values remain suggestions.
 3. **Prepare to save:** Choose **E-Rechnung speichern…** (“Save e-invoice”). Compare the document and values in the preview. First fill in or correct missing and ambiguous required fields in the field list. Check the seller, buyer, date, lines, taxes and totals especially carefully.
-4. **Confirm and save:** After reviewing, confirm the displayed suggestions and choose a local, non-synchronized output folder. If the filename exists, enter another name with the same extension or cancel that document's export. A hybrid PDF is created only after the required checks pass. Neither the original nor existing files are overwritten.
+4. **Confirm and save:** After reviewing, confirm the displayed suggestions and choose a local, non-synchronized output folder. If the filename exists, you can confirm replacement of an unchanged PDF output registered by this version, choose another name with the same extension, or cancel. Older unregistered files and loaded originals remain protected; separately exported CII XML is not overwritten. A hybrid PDF is created only after the required checks pass.
 
 Default assumptions and line numbers not evidenced in the PDF are marked and require review. A missing line quantity is suggested as an unconfirmed default of 1; existing or ambiguous values are preserved. Technical checks are not legal approval.
 
@@ -34,6 +34,8 @@ During export, the image comparison tolerates limited color differences, includi
 
 By default the field list is sorted by status, with red fields first. Click a column heading to change the sort order. Select a field, edit its value if necessary and choose **Bestätigen** (“Confirm”). For **mehrdeutig** (“ambiguous”), selecting a suggestion in the value column immediately confirms it and prioritizes unambiguously associated rules over competing rules for that field. No priority is saved without unambiguously associated and competing rules. Alternatively, select or enter a value above and choose **Bestätigen**. Select multiple fields with Ctrl or Shift to confirm them together. Use a decimal point for numbers and `YYYY-MM-DD` for dates. **Alle eindeutigen Vorschläge bestätigen…** (“Confirm all unambiguous suggestions”) confirms unambiguous suggestions directly; ambiguous values remain open.
 
+Identical suggestions from several locations appear as one value to review and can be confirmed together. If the origin is uncertain, no single PDF location is claimed. A truncated candidate list remains ambiguous.
+
 To map a field, drag it onto matching PDF text. Alternatively choose **Feld im PDF zuordnen** (“Map field in PDF”) and click or draw around the relevant text line. For invoice lines, select a cell in a recognized table with stable column headers. Grouped arrows and the page count control navigation; **− / percent / +** and **Einpassen** (“Fit”) control zoom. Preview resolution accounts for display density within a memory limit. **Legende** (“Legend”) toggles the normally hidden explanation of markings over the right side of the preview.
 
 A manually confirmed value that can be mapped unambiguously to the PDF may be saved automatically as a local layout rule. For line columns, values for all lines must be confirmed unambiguously. Values without unambiguous evidence, suggestions alone and default assumptions are not automatically learned as such rules.
@@ -41,6 +43,8 @@ A manually confirmed value that can be mapped unambiguously to the PDF may be sa
 ## Reuse rules
 
 Under **Weitere Aktionen** (“More actions”), use **Alle Regeln merken** (“Remember all rules”) or **Ausgewählte Regeln merken** (“Remember selected rules”) to save confirmed mappings directly; a brief notification confirms the save. Invoice values and drafts are not stored; saved defaults remain suggestions. **Zuordnungen & Regeln** (“Mappings & rules”) provides further rule management and import/export. Imported rules are unreviewed: check their suggestions against the original. Rules and versions are stored locally in your user profile.
+
+When exporting rules, existing valid JSON mappings and ZIP rule archives can be replaced after confirmation. Other files are not overwritten.
 
 When rules propose different values for a field, select it and use **Regel für dieses Feld bevorzugen…** (“Prefer a rule for this field”). The dialog shows the rules and their proposals. The preference applies only to this field against the displayed rules; it is stored locally and is not included in rule exports. Changed rules count as new rules; new or unresolved conflicts remain visible. Review and confirm the preferred value. Use **Weitere Aktionen** or the context menu to reset the selected field's rule preference; already confirmed values remain unchanged.
 

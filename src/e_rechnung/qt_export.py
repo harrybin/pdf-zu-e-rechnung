@@ -34,6 +34,7 @@ def export_documents(
     notify: Callable[[int], None],
     review: VisualReview,
     choose_name: ChooseOutputName | None = None,
+    protected: tuple[Path, ...] = (),
 ) -> ExportSummary:
     """Run the existing fail-closed export separately for each approved document."""
     succeeded = failed = canceled = 0
@@ -61,6 +62,7 @@ def export_documents(
                 doc.source, doc.draft, destination, validator, tools=tools,
                 xml_only=xml_only, work_directory=work, progress=progress,
                 check_cancel=lambda: check_canceled(cancel), review=review, choose_name=choose_name,
+                protected=protected,
             )
             doc.state = State.EXPORTED
             succeeded += 1
