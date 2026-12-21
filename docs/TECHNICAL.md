@@ -38,7 +38,9 @@ Hybrid PDF export requires Java, [Ghostscript 10.08.1](https://github.com/Artife
 
 The veraPDF JAR, Ghostscript files and ICC profile must match the SHA-256 values in [`resources.json`](../src/e_rechnung/resources.json). Set absolute paths via `ERECHNUNG_VERAPDF_JAR`, `ERECHNUNG_GHOSTSCRIPT` and `ERECHNUNG_ICC` as needed; `ERECHNUNG_JAVA` is optional if Java is on `PATH`. Users are responsible for tools configured through environment variables. `.runtime` is searched in the working or project directory. `ERECHNUNG_RESOURCES` overrides the entire resource directory, including veraPDF. Finder-launched macOS apps normally do not inherit shell variables; start the app from a suitably configured terminal when using these overrides. No hybrid PDF is published if a required tool is missing or fails.
 
-XMP declares the RDF namespace on the RDF element for compatibility with older PDF/A-3 checkers. Existing files are not changed; re-export to a different directory to obtain that version.
+XMP declares the RDF namespace on the RDF element for compatibility with older PDF/A-3 checkers. Existing files are not changed automatically.
+
+New hybrid PDF outputs are registered locally by hashed output path and content digest. Only an unchanged registered PDF that is not a loaded input may be replaced after explicit confirmation; older unregistered files cannot be replaced. The complete checked output is staged before atomic replacement, and changed or linked targets are rejected. CII-XML remains exclusive. Rule exports may replace an existing valid mapping or rule archive after confirmation.
 
 ## Validation and tests
 

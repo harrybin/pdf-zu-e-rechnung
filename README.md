@@ -25,7 +25,7 @@ PDF zu E-Rechnung ist ein lokaler Desktop-**Pilot** für gewöhnliche Text-PDF-R
 2. Installieren und starten Sie die Anwendung. Unter Windows geschieht das ohne Administratorrechte; auf macOS ziehen Sie die App aus dem DMG nach „Programme“.
 3. Ziehen Sie eine Text-PDF in das Fenster oder wählen Sie **PDFs auswählen…**. Bis zu 50 Belege sind möglich.
 4. Vergleichen Sie die Werte mit der Vorschau und bestätigen Sie sie. Die Liste zeigt standardmäßig rote Status zuerst. Wählen Sie mehrdeutige Vorschläge direkt in der Tabelle; die Auswahl bestätigt den Wert und priorisiert zugehörige eindeutige Regeln für dieses Feld. Alternativ geben Sie oben einen Wert ein und bestätigen ihn. Wählen Sie anschließend **E-Rechnung speichern…**.
-5. Wählen Sie einen lokalen, nicht synchronisierten Ausgabeordner. Bei einem vorhandenen Dateinamen können Sie einen anderen Namen wählen; Original und vorhandene Dateien werden nicht überschrieben.
+5. Wählen Sie einen lokalen, nicht synchronisierten Ausgabeordner. Bei einem vorhandenen Dateinamen können Sie einen anderen Namen wählen. Nach Rückfrage lassen sich nur unveränderte, von dieser Version registrierte PDF-Ausgaben überschreiben; Originale und ältere, nicht registrierte Dateien bleiben geschützt.
 
 Die Pfeile mit Seitenzahl steuern die Vorschau, **− / Prozent / +** den Zoom. **Legende** blendet die zunächst verborgene Erklärung rechts über dem PDF ein.
 
@@ -34,6 +34,7 @@ Die Pfeile mit Seitenzahl steuern die Vorschau, **− / Prozent / +** den Zoom. 
 ### Gut zu wissen
 
 - **Regeln statt Wiederholung:** Bestätigte Zuordnungen lassen sich direkt lokal als Regeln merken. Bei widersprechenden Regeln kann für das betroffene Feld eine Regel bevorzugt werden; fehlende Positionsmengen erhalten den Vorschlag 1. Vorschläge und Standardannahmen bleiben zu prüfen und zu bestätigen.
+- **Gleicher Wert, mehrere Fundstellen:** Identische Vorschläge können zusammen bestätigt werden; bei unterschiedlicher Herkunft wird keine einzelne PDF-Fundstelle behauptet.
 - **Datenschutz:** Verarbeitung und Export erfolgen lokal. Die optionale KI-Zuordnung sendet erst nach Zustimmung Rechnungsdaten in Teilstapeln von höchstens fünf PDFs an GitHub Copilot und zeigt Bearbeitungsschritte und Wartezeit. Eine bestehende Copilot-Anmeldung kann weiterverwendet werden.
 - **Grenzen:** Keine OCR für gescannte Rechnungen. Der Pilot unterstützt nur bestimmte einfache Rechnungen und Steuerfälle; lesen Sie vor der Nutzung die [Einschränkungen](docs/HANDBUCH.md#was-unterstützt-wird).
 - **Prüfen bleibt Pflicht:** Der Bildvergleich toleriert begrenzte Farbabweichungen; bei größeren Abweichungen ist ein visueller Abgleich nötig. Technische Prüfungen ersetzen weder den fachlichen Abgleich noch eine rechtliche Freigabe. Der Pilot hat die Testbaseline ZUGFeRD 2.5.2 / Factur-X 1.09.2 EN 16931; eine separat ausgegebene CII-XML ist keine XRechnung.
@@ -52,7 +53,9 @@ The screenshot above uses synthetic example data. The application interface is c
 2. Install and start the application. Windows installation does not require administrator privileges; on macOS, drag the app from the DMG into Applications.
 3. Drop a text-based PDF into the window or choose **PDFs auswählen…** (“Select PDFs”). You can load up to 50 invoices.
 4. Compare and confirm values against the preview. The list shows red statuses first by default. Select an ambiguous suggestion directly in the table to confirm it and prioritize its unambiguous rules for that field, or enter and confirm a value above. Then choose **E-Rechnung speichern…** (“Save e-invoice”).
-5. Choose a local, non-synchronized output folder. If a filename already exists, you can choose another name; the application does not overwrite the original or existing files.
+5. Choose a local, non-synchronized output folder. If a filename already exists, you can choose another name. After confirmation, only unchanged PDF outputs registered by this version can be overwritten; originals and older, unregistered files remain protected.
+
+Identical suggestions from multiple locations can be confirmed together; no single PDF location is claimed when their origins differ.
 
 Use the grouped arrows and page count to navigate, and **− / percent / +** to zoom. **Legende** displays the initially hidden explanation over the right side of the PDF.
 

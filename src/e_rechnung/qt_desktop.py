@@ -35,7 +35,10 @@ from .extract import matches
 from .invoice import HEADER, LINE
 from .invoice import FieldValidationError, InvoiceError
 from .mappings import RuleStore
-from .pdf import PdfTools, alternate_output_target, app_directory, local_directory, recover_work
+from .pdf import (
+    OutputOverwrite, PdfTools, alternate_output_target, app_directory, local_directory, recover_work,
+    registered_output,
+)
 from .qt_export import ExportSummary, export_documents
 from .runtime import runtime, set_windows_app_id
 
@@ -695,19 +698,20 @@ class DesktopWindow(QMainWindow):
         tools: PdfTools | None, xml_only: bool,
     ) -> None:
         self.global_status.setText("Belege werden geprüft und gespeichert…")
+        protected = tuple(doc.source.path if doc.source else doc.path for doc in self.documents)
 
         def task() -> None:
             summary = export_documents(
                 ready, destination, self.validator, tools, xml_only, self.work, self.cancel,
                 lambda index: self.jobs.put(lambda i=index: self._update_document(i)),
-                self._visual_review, self._choose_output_name,
+                self._visual_review, self._choose_output_name, protected,
             )
             self.jobs.put(lambda: self._report_export(summary))
 
         self._run(task)
 
-    def _choose_output_name(self, target: Path) -> str | None:
-        answer: Queue[tuple[str | None, bool]] = Queue()
+    def _choose_output_name(self, target: Path) -> str | OutputOverwrite | None:
+        answer: Queue[tuple[str | OutputOverwrite | None, bool]] = Queue()
         self.jobs.put(lambda: self._output_name_dialog(target, answer))
         while True:
             try:
@@ -720,10 +724,28 @@ class DesktopWindow(QMainWindow):
             raise InvoiceError("Die Auswahl eines anderen Dateinamens ist fehlgeschlagen.")
         return name
 
-    def _output_name_dialog(self, target: Path, answer: Queue[tuple[str | None, bool]]) -> None:
+    def _output_name_dialog(
+        self, target: Path, answer: Queue[tuple[str | OutputOverwrite | None, bool]]
+    ) -> None:
         suffix = ".cii.xml" if target.name.casefold().endswith(".cii.xml") else ".pdf"
         suggested = f"{target.name[:-len(suffix)][:255 - len(suffix) - 4]} (1){suffix}"
         try:
+            protected = tuple(doc.source.path if doc.source else doc.path for doc in self.documents)
+            existing = registered_output(target, self.work, protected)
+            if existing is not None:
+                choice = QMessageBox.question(
+                    self, "Ausgabe bereits vorhanden",
+                    "Die unveränderte, zuvor erzeugte Ausgabe überschreiben? "
+                    "Mit Nein können Sie einen anderen Namen wählen.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No |
+                    QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+                )
+                if choice == QMessageBox.StandardButton.Yes:
+                    answer.put((OutputOverwrite(existing), False))
+                    return
+                if choice == QMessageBox.StandardButton.Cancel:
+                    answer.put((None, False))
+                    return
             while True:
                 name, accepted = QInputDialog.getText(
                     self, "Dateiname bereits vorhanden",

@@ -14,8 +14,9 @@ from e_rechnung.cii import XmlValidator, cii_bytes
 from e_rechnung.invoice import InvoiceError, reconcile
 from e_rechnung.extract import geometry
 from e_rechnung.pdf import (
-    OutputNameCanceled, PdfSource, PdfTools, _compare, _compare_images, _compatible_xmp, _publish_output,
-    alternate_output_target, check_attachment, export, pdfa_valid, preview_page, publish,
+    OutputNameCanceled, OutputOverwrite, PdfSource, PdfTools, _compare, _compare_images, _compatible_xmp,
+    _publish_output,
+    alternate_output_target, check_attachment, existing_output, export, pdfa_valid, preview_page, publish,
     recover_work,
 )
 
@@ -168,6 +169,54 @@ def test_exclusive_publication(tmp_path):
     assert {file.name for file in tmp_path.iterdir()} == {source.name, target.name}
     assert target.read_bytes() == b"complete"
     assert source.read_bytes() == b"untouched"
+
+
+def test_approved_replacement_rejects_changes_and_original(tmp_path):
+    source = tmp_path / "synthetic.pdf"
+    source.write_bytes(b"original")
+    target = tmp_path / "synthetic.json"
+    target.write_bytes(b"old")
+    approved = existing_output(target)
+    target.write_bytes(b"changed")
+    with pytest.raises(InvoiceError, match="geändert"):
+        publish(b"new", target, source, lambda: None, replace=approved)
+    assert target.read_bytes() == b"changed"
+    with pytest.raises(InvoiceError, match="Original"):
+        publish(b"new", source, source, lambda: None, replace=existing_output(source))
+    assert source.read_bytes() == b"original"
+
+
+def test_only_registered_unchanged_exports_can_be_replaced(sample, tmp_path):
+    source, original = PdfSource.open(sample)
+    target = tmp_path / "synthetic-output.pdf"
+    def choice(_):
+        return OutputOverwrite(existing_output(target))
+    target.write_bytes(b"unknown")
+    with pytest.raises(InvoiceError, match="registrierte Ausgabe"):
+        _publish_output(b"new", target, source, lambda: None, tmp_path, choice, track_pdf=True)
+    assert target.read_bytes() == b"unknown"
+    target.unlink()
+    _publish_output(b"first", target, source, lambda: None, tmp_path, None, track_pdf=True)
+    with pytest.raises(InvoiceError, match="registrierte Ausgabe"):
+        _publish_output(b"second", target, source, lambda: None, tmp_path, choice,
+                        track_pdf=True, protected=(target,))
+    assert target.read_bytes() == b"first"
+    _publish_output(b"second", target, source, lambda: None, tmp_path, choice, track_pdf=True)
+    assert target.read_bytes() == b"second"
+    def change_after_approval(_):
+        approval = OutputOverwrite(existing_output(target))
+        target.write_bytes(b"changed while awaiting confirmation")
+        return approval
+
+    with pytest.raises(InvoiceError, match="registrierte Ausgabe"):
+        _publish_output(b"third", target, source, lambda: None, tmp_path, change_after_approval,
+                        track_pdf=True)
+    assert target.read_bytes() == b"changed while awaiting confirmation"
+    target.write_bytes(b"changed")
+    with pytest.raises(InvoiceError, match="registrierte Ausgabe"):
+        _publish_output(b"third", target, source, lambda: None, tmp_path, choice, track_pdf=True)
+    assert target.read_bytes() == b"changed"
+    assert sample.read_bytes() == original
 
 
 @pytest.mark.parametrize(("filename", "valid"), [
