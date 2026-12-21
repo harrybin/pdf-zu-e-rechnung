@@ -324,7 +324,8 @@ def test_missing_required_fields_and_absent_positions_are_visible(tmp_path):
         assert app.fields.item("-1:BT-2", "values")[1] == "fehlt"
         assert "missing" in app.fields.item("-1:BT-2", "tags")
         assert app.fields.tag_configure("missing")["background"] == "#fde9e8"
-        assert "missing" in app.fields.item("0:BT-129", "tags")
+        assert "suggested" in app.fields.item("0:BT-129", "tags")
+        assert "missing" in app.fields.item("0:BT-146", "tags")
         assert "missing" not in app.fields.item("-1:BT-10", "tags")
         assert "suggested" in app.fields.item("-1:BT-3", "tags")
         assert "confirmed" in app.fields.item("-1:BT-1", "tags")
