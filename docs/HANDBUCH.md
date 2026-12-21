@@ -24,9 +24,9 @@ Die Installer enthalten die geprüfte veraPDF-CLI. Wird sie als fehlend gemeldet
 3. **Speichern vorbereiten:** Klicken Sie auf **E-Rechnung speichern…**. Vergleichen Sie Beleg und erkannte Werte in der Vorschau. Ergänzen oder korrigieren Sie fehlende und mehrdeutige Pflichtfelder vorher in der Feldliste. Kontrollieren Sie insbesondere Verkäufer, Käufer, Datum, Positionen, Steuer und Summen.
 4. **Bestätigen und speichern:** Bestätigen Sie nach dem Abgleich die angezeigten Vorschläge und wählen Sie einen lokalen, nicht synchronisierten Ausgabeordner. Ist der Dateiname bereits vergeben, können Sie einen anderen Namen mit derselben Dateiendung eingeben oder den Export dieses Belegs abbrechen. Die Anwendung gibt ein Hybrid-PDF nur nach bestandenen Prüfungen aus. Das Original und bereits bestehende Dateien werden nicht überschrieben.
 
-Standardannahmen und nicht im PDF belegte Positionsnummern sind gekennzeichnet und müssen fachlich geprüft werden. Prüfergebnisse sind keine rechtliche Freigabe.
+Standardannahmen und nicht im PDF belegte Positionsnummern sind gekennzeichnet und müssen fachlich geprüft werden. Fehlt eine Positionsmenge, wird 1 als ungeprüfte Standardannahme vorgeschlagen; vorhandene oder mehrdeutige Werte bleiben erhalten. Prüfergebnisse sind keine rechtliche Freigabe.
 
-Beim Export toleriert der Bildvergleich begrenzte Farbabweichungen, sodass nicht jede Abweichung sichtbar geprüft wird. Bei größeren Bildabweichungen müssen Sie jede Seite des Originals und der Ausgabedatei vergleichen und einzeln bestätigen; bei abweichendem Text wird kein Hybrid-PDF veröffentlicht.
+Beim Export toleriert der Bildvergleich begrenzte Farbabweichungen, auch eine Farbwertstufe auf größeren Flächen. Dadurch können kleine tatsächliche Änderungen unbemerkt bleiben. Bei größeren Bildabweichungen müssen Sie jede Seite des Originals und der Ausgabedatei vergleichen und bestätigen. Der abschließende Klick auf **Alle Seiten freigeben** bestätigt zugleich die aktuell angezeigte Seite; bei einem einseitigen PDF genügt dieser Klick. Bei abweichendem Text wird kein Hybrid-PDF veröffentlicht.
 
 ## Felder bearbeiten und zuordnen
 
@@ -52,7 +52,7 @@ Mit **Datei > Mehrere Hybrid-PDFs freigeben…** können Sie bereits freigabefä
 
 Die KI-Zuordnung ist eine gesonderte Aktion und nicht für den normalen lokalen Ablauf nötig. Nach ausdrücklicher Zustimmung erhält GitHub Copilot den extrahierten Text **aller geprüften PDFs im geladenen Stapel**, Layout- und Feldinformationen und, soweit vom Modell unterstützt, Seitenbilder. Eine Anmeldung kann unter **Zuordnungen & Regeln > GitHub Copilot anmelden…** nötig sein. Stimmen Sie nur zu, wenn diese Übertragung zulässig ist. KI-Vorschläge und Standardannahmen müssen wie andere Vorschläge geprüft und bestätigt werden.
 
-Der Fortschrittsdialog zeigt Vorbereitung, gegebenenfalls Bildaufbereitung, Copilot-Verarbeitung, Ergebnisprüfung und die verstrichene Zeit – keine Rechnungsinhalte. Ist der Textkontext des Stapels größer als 192 KiB, wählen Sie weniger PDFs gleichzeitig. Vollständige oder eindeutige Vorschläge sind nicht garantiert.
+Die PDFs werden nacheinander in Teilstapeln von höchstens fünf verarbeitet. Pro Teilstapel sind höchstens 192 KiB Textkontext und zehn Minuten für die Copilot-Anfrage vorgesehen. Schlägt ein Teilstapel fehl oder wird abgebrochen, werden keine Ergebnisse des Vorgangs übernommen; wählen Sie gegebenenfalls weniger PDFs gleichzeitig. Der Fortschrittsdialog zeigt Teilstapel, Vorbereitung, gegebenenfalls Bildaufbereitung, Copilot-Verarbeitung, Ergebnisprüfung und verstrichene Zeit – keine Rechnungsinhalte. Vollständige oder eindeutige Vorschläge sind nicht garantiert.
 
 ![Fortschritt einer synthetischen KI-Zuordnung](screenshot-copilot-progress.png)
 

@@ -19,6 +19,7 @@ from e_rechnung.extract import Candidate, FieldReview, Review, geometry, proposa
 from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import RuleStore, import_mapping
 from e_rechnung.pdf import PdfSource
+from e_rechnung.qt_desktop import STYLE
 from e_rechnung.qt_editor import FIELD_MIME_TYPE, InvoiceEditor, _FieldNameDelegate, save_preview
 from e_rechnung.qt_preview import QtPdfPreview
 
@@ -39,6 +40,35 @@ def editor(app, tmp_path):
 
 def candidate(text, kind="label"):
     return Candidate(text, Origin(kind, 1), 1, "synthetic")
+
+
+def test_table_controls_fit_their_cells_with_application_style(editor, app):
+    previous_style = app.styleSheet()
+    app.setStyleSheet(STYLE)
+    try:
+        doc = editor.document
+        doc.review.header["BT-1"] = FieldReview(Status.SUGGESTED, (candidate("SYN-001"),))
+        doc.invalid_fields = ((-1, "BT-1"),)
+        doc.review.header["BT-2"] = FieldReview(
+            Status.AMBIGUOUS, (candidate("2026-01-01"), candidate("2026-01-02"))
+        )
+        editor.resize(1200, 700)
+        editor.refresh()
+        editor.show()
+        app.processEvents()
+        for ref, column, widget_type in (
+            ((-1, "BT-1"), 2, QPushButton),
+            ((-1, "BT-2"), 1, QComboBox),
+        ):
+            row = next(row for row in range(editor.fields.rowCount())
+                       if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == ref)
+            widget = editor.fields.cellWidget(row, column)
+            rect = editor.fields.visualItemRect(editor.fields.item(row, column))
+            assert isinstance(widget, widget_type)
+            assert rect.contains(widget.geometry())
+            assert abs(rect.center().y() - widget.geometry().center().y()) <= 1
+    finally:
+        app.setStyleSheet(previous_style)
 
 
 def test_field_column_emphasizes_only_name_or_position_field(editor, app):
@@ -177,7 +207,33 @@ def test_unique_confirmation_skips_extra_consent_and_preserves_ignored(editor, m
     assert not editor.toast.isHidden()
     assert editor.toast.message.text().endswith("eindeutige Vorschläge bestätigt.")
     editor.confirm_unique()
-    assert editor.toast.message.text() == "Keine offenen eindeutigen Vorschläge."
+    assert editor.toast.message.text() == (
+        "Keine offenen eindeutigen Vorschläge. Weitere Prüfungen sind erforderlich."
+    )
+
+
+def test_missing_quantity_suggests_one_without_overriding_evidence(editor):
+    doc = editor.document
+    explicit = candidate("3", "label")
+    ambiguous = (candidate("2", "label"), candidate("4", "imported"))
+    doc.draft = Draft({}, ({}, {}, {}))
+    doc.review = Review({}, (
+        {},
+        {"BT-129": FieldReview(Status.SUGGESTED, (explicit,))},
+        {"BT-129": FieldReview(Status.AMBIGUOUS, ambiguous)},
+    ), ())
+    editor.refresh()
+    rows = {
+        tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)): row
+        for row in range(editor.fields.rowCount())
+    }
+    assert editor.fields.item(rows[(0, "BT-129")], 1).text() == "1"
+    assert editor.fields.item(rows[(0, "BT-129")], 3).text() == "Standardannahme"
+    assert "BT-129" not in doc.draft.lines[0]
+    editor.confirm_unique()
+    assert doc.draft.lines[0]["BT-129"] == Value("1", Origin("default"), Status.CONFIRMED)
+    assert doc.draft.lines[1]["BT-129"].text == "3"
+    assert "BT-129" not in doc.draft.lines[2]
 
 
 def test_bulk_confirmation_is_directly_accessible_and_keeps_ambiguous_values_open(editor, monkeypatch):

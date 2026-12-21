@@ -188,6 +188,28 @@ def test_manually_confirmed_pdf_value_can_become_a_value_free_rule(sample):
                        [(-1, "BT-1")])
 
 
+def test_manual_value_that_does_not_match_detected_rule_fails_without_recursion(
+    conflicting_rules, monkeypatch,
+):
+    rows, mismatched_rule, _ = conflicting_rules
+    draft = Draft({
+        "BT-1": Value("SYN-1", Origin("manual"), Status.CONFIRMED),
+        "BT-27": Value("Example Seller", Origin("manual"), Status.CONFIRMED),
+    }, ())
+    calls = []
+
+    def detect(*_args):
+        calls.append(1)
+        if len(calls) > 1:
+            pytest.fail("A failed rule must not be detected repeatedly")
+        return mismatched_rule
+
+    monkeypatch.setattr("e_rechnung.extract.map_region", detect)
+    with pytest.raises(InvoiceError, match="nicht eindeutig zugeordnet"):
+        learn_selected(rows, proposals(rows), draft, None, [(-1, "BT-1")])
+    assert len(calls) == 1
+
+
 def test_learned_amount_table_replays_changed_rows_without_ai(tmp_path):
     def row(y, *cells, page=1):
         return Row(page, tuple(Word(text, (x, y, x + .08, y + .01)) for x, text in cells))

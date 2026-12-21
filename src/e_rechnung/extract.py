@@ -1009,7 +1009,7 @@ def learn(
 
 def learn_field(
     rows: tuple[Row, ...], review: Review, draft: Draft, imported: Mapping | None,
-    index: int, key: str,
+    index: int, key: str, *, _detected: bool = False,
 ) -> Mapping:
     """Build one field rule without learning unconfirmed neighboring fields."""
     definitions = HEADER if index < 0 else LINE
@@ -1046,6 +1046,11 @@ def learn_field(
                     return learn(rows, review, draft, subset)
             else:
                 return learn(rows, review, draft, subset)
+    if _detected:
+        raise InvoiceError(
+            f"{key}: Der bestätigte Wert konnte nicht eindeutig zugeordnet werden; "
+            "Feld erneut im PDF zuordnen und bestätigen."
+        )
     if values[key].source.kind == "manual":
         needle = re.compile(r"(?<!\w)" + re.escape(values[key].text) + r"(?!\w)", re.IGNORECASE)
         locations = []
@@ -1076,7 +1081,7 @@ def learn_field(
         page, box = locations[0]
         base = imported if imported is not None and matches(rows, imported) else None
         detected = map_region(rows, draft, base, key, page, box)
-        return learn_field(rows, review, draft, detected, index, key)
+        return learn_field(rows, review, draft, detected, index, key, _detected=True)
     if index >= 0:
         field = review.lines[index].get(key, FieldReview(Status.MISSING))
         candidates = [
@@ -1088,7 +1093,7 @@ def learn_field(
         source = candidates[0].source
         assert source.page is not None and source.box is not None
         detected = map_region(rows, draft, None, key, source.page, source.box)
-        return learn_field(rows, review, draft, detected, index, key)
+        return learn_field(rows, review, draft, detected, index, key, _detected=True)
     selected_header = {name: draft.header[name] for name in {"BT-27", key} if name in draft.header}
     candidate = learn(rows, review, Draft(selected_header, ()), None)
     if key not in candidate["fields"]:

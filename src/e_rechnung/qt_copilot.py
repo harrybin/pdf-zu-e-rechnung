@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .ai import (
-    CopilotAbortError, CopilotContextLimit, CopilotResponseError, VisualInput,
+    CopilotAbortError, CopilotContextLimit, CopilotResponseError, CopilotTimeout, VisualInput,
     copilot_device_login, copilot_is_authenticated, suggest_visual_batch,
 )
 from .extract import Review, apply_line_defaults, matches, merge_ai_suggestions, proposals, rule_gaps
@@ -44,6 +44,7 @@ LOGIN_FAILURES = {
 MAPPING_FAILURE_CODES = {
     CopilotContextLimit: "context_limit",
     CopilotResponseError: "response_invalid",
+    CopilotTimeout: "timeout",
 }
 FAILURE_MESSAGES = {
     "verification_unavailable": "GitHub-Geräteanmeldung ist derzeit nicht verfügbar. Später erneut versuchen.",
@@ -61,6 +62,8 @@ FAILURE_MESSAGES = {
                      "Weniger PDFs gleichzeitig auswählen und erneut versuchen.",
     "response_invalid": "Die Copilot-Antwort konnte nicht als vollständiger Stapel verarbeitet werden. "
                         "Erneut versuchen oder weniger PDFs gleichzeitig auswählen.",
+    "timeout": "Copilot hat das Zeitlimit für einen Teilstapel erreicht. "
+               "Erneut versuchen oder weniger PDFs gleichzeitig auswählen.",
 }
 
 
@@ -203,7 +206,8 @@ class CopilotController(QObject):
         answer = QMessageBox.question(
             self.parent_window, "KI-Zuordnung für den Stapel",
             f"Der Text aller Seiten von {len(inputs)} PDFs, einschließlich etwaiger Anlagenseiten, "
-            "wird zusammen mit passenden Regeln in einem gemeinsamen Kontext an GitHub Copilot gesendet. "
+            "wird zusammen mit passenden Regeln in Teilstapeln von höchstens 5 PDFs "
+            "an GitHub Copilot gesendet. Jeder Teilstapel hat einen gemeinsamen Kontext. "
             "Falls unterstützt, werden auch Seitenbilder einschließlich Anlagenseiten als "
             "Bildanhänge übertragen. "
             "Dürfen diese Daten übertragen werden? Nur zustimmen, wenn die Übertragung zulässig ist. "

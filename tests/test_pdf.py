@@ -77,16 +77,17 @@ def test_fidelity_image_tolerance_is_bounded():
     assert _compare_images(original, adjusted) == "abweichend"
 
     adjusted = Image.new("RGB", (100, 100), (254, 254, 254))
-    assert _compare_images(original, adjusted) == "abweichend"
+    assert _compare_images(original, adjusted) == "Bildtoleranz"
+    assert _compare_images(original, Image.new("RGB", (100, 100), (253, 253, 253))) == "abweichend"
 
 
 def test_fidelity_tolerance_limits_include_the_boundary():
     original = Image.new("RGB", (100, 100), "white")
     adjusted = original.copy()
     for x in range(50):
-        adjusted.putpixel((x, 0), (254, 254, 254))
+        adjusted.putpixel((x, 0), (253, 253, 253))
     assert _compare_images(original, adjusted) == "Bildtoleranz"
-    adjusted.putpixel((50, 0), (254, 254, 254))
+    adjusted.putpixel((50, 0), (253, 253, 253))
     assert _compare_images(original, adjusted) == "abweichend"
 
     adjusted = original.copy()
@@ -95,6 +96,18 @@ def test_fidelity_tolerance_limits_include_the_boundary():
     assert _compare_images(original, adjusted) == "Bildtoleranz"
     adjusted.putpixel((25, 0), (204, 204, 204))
     assert _compare_images(original, adjusted) == "abweichend"
+
+
+def test_fidelity_tolerates_one_level_background_rounding_when_text_matches(tmp_path):
+    original, adjusted = (tmp_path / name for name in ("original.pdf", "adjusted.pdf"))
+    for path, background in ((original, 1), (adjusted, 254 / 255)):
+        pdf = canvas.Canvas(str(path), pagesize=(200, 300))
+        pdf.setFillColorRGB(background, background, background)
+        pdf.rect(0, 0, 200, 300, stroke=0, fill=1)
+        pdf.setFillColorRGB(0, 0, 0)
+        pdf.drawString(20, 200, "Synthetic invoice")
+        pdf.save()
+    assert _compare(original, adjusted, lambda: None) == ("Bildtoleranz", 1)
 
 
 def test_fidelity_detects_graphical_changes_even_when_text_matches(tmp_path):

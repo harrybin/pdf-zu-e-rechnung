@@ -1093,6 +1093,10 @@ class Desktop:
             return field
         line = doc.review.lines[index] if index < len(doc.review.lines) else {}
         field = line.get(key, EMPTY)
+        if key == "BT-129" and field.state == Status.MISSING and not field.candidates:
+            return FieldReview(Status.SUGGESTED, (
+                Candidate("1", Origin("default"), 0, "Standardannahme, fachlich prüfen"),
+            ))
         if key == "BT-126" and field.state == Status.MISSING:
             if index < len(doc.draft.lines) and key in doc.draft.lines[index]:
                 return field
@@ -1807,7 +1811,7 @@ class Desktop:
             )
 
     def ai_mapping(self) -> None:
-        """Create separate, unconfirmed proposals with shared batch context."""
+        """Create separate, unconfirmed proposals in bounded shared contexts."""
         if self.worker is not None:
             raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
         relevant = [mapping for _, mapping in self.store.list()]
@@ -1824,7 +1828,7 @@ class Desktop:
         if not messagebox.askyesno(
             "KI-Zuordnung für den Stapel",
             f"Text und, wenn das Modell es unterstützt, Seitenbilder von {len(inputs)} geprüften "
-            "PDFs sowie passende Regeln an GitHub Copilot senden? "
+            "PDFs sowie passende Regeln in Teilstapeln von höchstens 5 PDFs an GitHub Copilot senden? "
             f"Nicht verarbeitbare PDFs: {skipped}. Nur zustimmen, wenn diese Übertragung zulässig ist.",
             parent=self.root,
         ):

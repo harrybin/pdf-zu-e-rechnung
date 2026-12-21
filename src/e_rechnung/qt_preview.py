@@ -803,7 +803,7 @@ class QtFidelityDialog(QDialog):
     def _controls(self) -> None:
         ready = not self.loading and len(self.pair_items) == 2
         self.mark_button.setEnabled(ready)
-        self.accept_button.setEnabled(ready and len(self.confirmed) == self.pages)
+        self.accept_button.setEnabled(ready and len(self.confirmed | {self.page}) == self.pages)
         self.previous_button.setEnabled(self.page > 0)
         self.next_button.setEnabled(self.page + 1 < self.pages)
         state = "Darstellung l\u00e4dt" if self.loading else (
@@ -819,6 +819,11 @@ class QtFidelityDialog(QDialog):
             self._controls()
 
     def accept(self) -> None:
+        if (self.loading or len(self.pair_items) != 2
+                or len(self.confirmed | {self.page}) != self.pages
+                or self.cancel is not None and self.cancel.is_set()):
+            return
+        self.confirmed.add(self.page)
         self.done(QDialog.DialogCode.Accepted)
 
     def done(self, result: int) -> None:
@@ -844,7 +849,7 @@ def confirm_pdf_fidelity(
     before: Path, after: Path, pages: int, parent: QWidget | None = None,
     *, cancel: Event | None = None,
 ) -> bool:
-    """Return True only after all pages and the final approval; close/error/cancel is False.
+    """Return True only after explicit page review and final approval; close/error/cancel is False.
 
     Generated PDFs may contain the expected XML attachment. This visual gate does
     not replace independent XML, PDF/A, attachment or automated fidelity checks.

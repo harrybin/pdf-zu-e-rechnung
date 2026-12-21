@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from e_rechnung.batch import Document, State, inspect_batch
 from e_rechnung.extract import Candidate, FieldReview, Review
-from e_rechnung.invoice import Origin, Status
+from e_rechnung.invoice import Origin, Status, Value
 from e_rechnung.pdf import PdfSource, PdfTools
 from e_rechnung.qt_desktop import STYLE, DesktopWindow, configure_appearance
 from e_rechnung.qt_review import SavePreviewDialog, approve_batch
@@ -87,6 +87,20 @@ def test_document_list_uses_state_colors_and_error_tooltip(
     assert item.background().color().name() == background
     assert item.toolTip() == message
     assert item.text().startswith("✓ ") is checkmark
+
+
+def test_document_list_stays_yellow_for_invalid_totals_but_not_when_ready(window, sample, draft):
+    doc = load_document(window, sample, draft)
+    window.editor.confirm_unique()
+    assert doc.state == State.APPROVABLE
+    assert window.listing.item(0).background().color().name() != "#fff3e0"
+
+    doc.draft.header["BT-109"] = Value("1", Origin("manual"), Status.CONFIRMED)
+    doc.refresh_readiness()
+    window._refresh_documents()
+    assert doc.state == State.REVIEW
+    assert doc.invalid_fields
+    assert window.listing.item(0).background().color().name() == "#fff3e0"
 
 
 @pytest.mark.parametrize("width", [750, 1440])

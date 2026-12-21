@@ -33,8 +33,8 @@ Die Pfeile mit Seitenzahl steuern die Vorschau, **− / Prozent / +** den Zoom. 
 
 ### Gut zu wissen
 
-- **Regeln statt Wiederholung:** Bestätigte Zuordnungen lassen sich direkt lokal als Regeln merken. Bei widersprechenden Regeln kann für das betroffene Feld eine Regel bevorzugt werden; Vorschläge und Standardannahmen bleiben zu prüfen und zu bestätigen.
-- **Datenschutz:** Verarbeitung und Export erfolgen lokal. Die optionale KI-Zuordnung sendet erst nach Zustimmung Rechnungsdaten des geladenen Stapels an GitHub Copilot und zeigt dabei Bearbeitungsschritte und Wartezeit. Eine bestehende Copilot-Anmeldung kann weiterverwendet werden.
+- **Regeln statt Wiederholung:** Bestätigte Zuordnungen lassen sich direkt lokal als Regeln merken. Bei widersprechenden Regeln kann für das betroffene Feld eine Regel bevorzugt werden; fehlende Positionsmengen erhalten den Vorschlag 1. Vorschläge und Standardannahmen bleiben zu prüfen und zu bestätigen.
+- **Datenschutz:** Verarbeitung und Export erfolgen lokal. Die optionale KI-Zuordnung sendet erst nach Zustimmung Rechnungsdaten in Teilstapeln von höchstens fünf PDFs an GitHub Copilot und zeigt Bearbeitungsschritte und Wartezeit. Eine bestehende Copilot-Anmeldung kann weiterverwendet werden.
 - **Grenzen:** Keine OCR für gescannte Rechnungen. Der Pilot unterstützt nur bestimmte einfache Rechnungen und Steuerfälle; lesen Sie vor der Nutzung die [Einschränkungen](docs/HANDBUCH.md#was-unterstützt-wird).
 - **Prüfen bleibt Pflicht:** Der Bildvergleich toleriert begrenzte Farbabweichungen; bei größeren Abweichungen ist ein visueller Abgleich nötig. Technische Prüfungen ersetzen weder den fachlichen Abgleich noch eine rechtliche Freigabe. Der Pilot hat die Testbaseline ZUGFeRD 2.5.2 / Factur-X 1.09.2 EN 16931; eine separat ausgegebene CII-XML ist keine XRechnung.
 
@@ -60,8 +60,8 @@ Use the grouped arrows and page count to navigate, and **− / percent / +** to 
 
 ### Good to know
 
-- **Reusable rules:** Save confirmed mappings locally. When rules conflict, prefer one for the affected field; suggestions and assumptions still require review and confirmation.
-- **Privacy:** Processing and export run locally. The optional AI mapping sends invoice data from the loaded batch to GitHub Copilot only after consent and displays processing stages and elapsed time. An existing Copilot sign-in can be reused.
+- **Reusable rules:** Save confirmed mappings locally. When rules conflict, prefer one for the affected field; missing line quantities are suggested as 1. Suggestions and assumptions still require review and confirmation.
+- **Privacy:** Processing and export run locally. The optional AI mapping sends invoice data to GitHub Copilot in chunks of at most five PDFs only after consent and displays processing stages and elapsed time. An existing Copilot sign-in can be reused.
 - **Limitations:** There is no OCR for scanned invoices. Only certain simple invoices and tax cases are supported; read the [limitations](docs/USER-GUIDE.md#what-is-supported) before use.
 - **Review remains essential:** The image comparison tolerates limited color differences; larger differences require a visual comparison. Technical checks do not replace a substantive review or legal approval.
 - **Review is essential:** Technical checks do not replace business review or legal approval. The pilot uses the ZUGFeRD 2.5.2 / Factur-X 1.09.2 EN 16931 test baseline; independently exported CII XML is not XRechnung.

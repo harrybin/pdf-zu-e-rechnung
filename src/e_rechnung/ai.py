@@ -26,6 +26,8 @@ from .pdf import MAX_RENDER_PIXELS, PdfSource, _PDFIUM
 MAX_API_RESPONSE = 2 * 1024 * 1024
 MAX_CONTEXT_BYTES = 192 * 1024
 MAX_MODEL_COUNT = 1000
+MAX_COPILOT_BATCH = 5
+COPILOT_BATCH_TIMEOUT = 600
 API_URLS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
@@ -262,6 +264,10 @@ class CopilotResponseError(InvoiceError):
     """The SDK response cannot be interpreted as a complete batch."""
 
 
+class CopilotTimeout(InvoiceError):
+    """Copilot did not finish within the allotted time."""
+
+
 async def _send_and_wait_cancellable(session, content: str, cancel: Event, **kwargs):
     request = asyncio.create_task(session.send_and_wait(content, **kwargs))
     while not request.done():
@@ -280,7 +286,10 @@ async def _send_and_wait_cancellable(session, content: str, cancel: Event, **kwa
         await asyncio.sleep(0.1)
     if cancel.is_set():
         raise InvoiceError("KI-Mapping abgebrochen.")
-    return request.result()
+    try:
+        return request.result()
+    except TimeoutError as exc:
+        raise CopilotTimeout("Die Copilot-Verarbeitung hat das Zeitlimit erreicht.") from exc
 
 
 def _copilot_models() -> list[str]:
@@ -375,9 +384,28 @@ def suggest_visual_batch(
     documents: tuple[VisualInput, ...], cancel: Event,
     on_progress: Callable[[str], None],
 ) -> tuple[VisualSuggestion | InvoiceError, ...]:
-    """Send every inspected document in one context; isolate malformed results by ID."""
+    """Process bounded chunks in order and return results only after every chunk finishes."""
     if not documents:
         raise InvoiceError("Keine geprüften PDFs für das KI-Mapping vorhanden.")
+    count = (len(documents) + MAX_COPILOT_BATCH - 1) // MAX_COPILOT_BATCH
+    results: list[VisualSuggestion | InvoiceError] = []
+    for start in range(0, len(documents), MAX_COPILOT_BATCH):
+        if cancel.is_set():
+            raise InvoiceError("KI-Mapping abgebrochen.")
+        number = start // MAX_COPILOT_BATCH + 1
+
+        def chunk_progress(message: str) -> None:
+            on_progress(f"Teilstapel {number}/{count}: {message}" if count > 1 else message)
+
+        results.extend(_suggest_visual_chunk(documents[start:start + MAX_COPILOT_BATCH],
+                                             cancel, chunk_progress))
+    return tuple(results)
+
+
+def _suggest_visual_chunk(
+    documents: tuple[VisualInput, ...], cancel: Event,
+    on_progress: Callable[[str], None],
+) -> tuple[VisualSuggestion | InvoiceError, ...]:
     inputs = {}
     hints: dict[bytes, int] = {}
     context = _rule_context_schema()
@@ -456,7 +484,7 @@ def suggest_visual_batch(
                 on_progress("Copilot erstellt Werte und Regeln für den Stapel…"
                             if eligible else "Copilot verarbeitet den Text aller geprüften PDFs ohne Bilder…")
                 response = await _send_and_wait_cancellable(
-                    session, content, cancel, attachments=attachments, timeout=120,
+                    session, content, cancel, attachments=attachments, timeout=COPILOT_BATCH_TIMEOUT,
                 )
             text = getattr(response.data, "content", None) if response is not None else None
             if not isinstance(text, str) or not text.strip() or getattr(response.data, "tool_requests", None):

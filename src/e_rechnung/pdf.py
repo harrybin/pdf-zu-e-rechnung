@@ -452,10 +452,10 @@ def _compare_images(first: Image.Image, second: Image.Image) -> str:
             return "abweichend"
         histogram = difference.histogram()
     channels = first.width * first.height * 3
-    changed = sum(sum(histogram[offset + 1:offset + 256]) for offset in (0, 256, 512))
+    changed = sum(sum(histogram[offset + 2:offset + 256]) for offset in (0, 256, 512))
     magnitude = sum(
-        value * histogram[offset + value]
-        for offset in (0, 256, 512) for value in range(1, 256)
+        (value - 1) * histogram[offset + value]
+        for offset in (0, 256, 512) for value in range(2, 256)
     )
     if changed * 200 > channels or magnitude * 2000 > channels * 255:
         return "abweichend"

@@ -26,9 +26,9 @@ The installers include the verified veraPDF CLI. If it is reported missing, chec
 3. **Prepare to save:** Choose **E-Rechnung speichern…** (“Save e-invoice”). Compare the document and values in the preview. First fill in or correct missing and ambiguous required fields in the field list. Check the seller, buyer, date, lines, taxes and totals especially carefully.
 4. **Confirm and save:** After reviewing, confirm the displayed suggestions and choose a local, non-synchronized output folder. If the filename exists, enter another name with the same extension or cancel that document's export. A hybrid PDF is created only after the required checks pass. Neither the original nor existing files are overwritten.
 
-Default assumptions and line numbers not evidenced in the PDF are marked and require review. Technical checks are not legal approval.
+Default assumptions and line numbers not evidenced in the PDF are marked and require review. A missing line quantity is suggested as an unconfirmed default of 1; existing or ambiguous values are preserved. Technical checks are not legal approval.
 
-During export, the image comparison tolerates limited color differences, so not every difference is visually reviewed. Larger differences require you to compare the original and output page by page and confirm each page; differing text blocks hybrid PDF publication.
+During export, the image comparison tolerates limited color differences, including one color level over large areas. Small actual changes can therefore pass unnoticed. Larger differences require you to compare the original and output page by page and confirm each page. The final **Alle Seiten freigeben** (“Approve all pages”) click also confirms the current page; for a single-page PDF it is the only click needed. Differing text blocks hybrid PDF publication.
 
 ## Edit and map fields
 
@@ -54,7 +54,7 @@ Use **Datei > Mehrere Hybrid-PDFs freigeben…** (“File > Approve multiple hyb
 
 AI mapping is a separate action and is not required for the normal local workflow. After explicit consent, GitHub Copilot receives extracted text from **all inspected PDFs in the loaded batch**, layout and field information and, where supported by the model, page images. Sign-in may be necessary under **Zuordnungen & Regeln > GitHub Copilot anmelden…**. Consent only if transferring this data is permitted. Review and confirm AI suggestions and default assumptions just like other suggestions.
 
-The progress dialog displays preparation, image preparation when applicable, Copilot processing, result validation and elapsed time, not invoice contents. If the batch text context exceeds 192 KiB, select fewer PDFs at once. Complete or unambiguous suggestions are not guaranteed.
+PDFs are processed sequentially in chunks of at most five. Each chunk has a 192 KiB text-context limit and a ten-minute Copilot request timeout. If a chunk fails or is canceled, no results from that operation are applied; select fewer PDFs if needed. The progress dialog displays the chunk, preparation, image preparation when applicable, Copilot processing, result validation and elapsed time, not invoice contents. Complete or unambiguous suggestions are not guaranteed.
 
 ![Progress of a synthetic AI mapping request](screenshot-copilot-progress.png)
 

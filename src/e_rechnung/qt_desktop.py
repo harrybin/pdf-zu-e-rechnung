@@ -89,6 +89,8 @@ QListWidget, QTreeView, QTableView, QTextEdit, QPlainTextEdit, QLineEdit, QCombo
 }
 QComboBox, QSpinBox { min-height: 24px; padding: 3px 6px; }
 QListWidget::item, QTreeView::item, QTableView::item { padding: 6px; }
+QTableWidget#invoiceFields::item { padding: 0 6px; }
+QTableWidget#invoiceFields QComboBox { min-height: 0px; padding: 0px 6px; }
 QHeaderView::section {
     background: #e9eef3; color: #1a1b24; border: none; border-bottom: 1px solid #c7d1dc;
     padding: 8px; font-weight: 600;

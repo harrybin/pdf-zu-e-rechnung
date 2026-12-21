@@ -12,7 +12,9 @@ from PySide6.QtCore import QEvent, QEventLoop, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
-from e_rechnung.ai import CopilotContextLimit, CopilotDeviceCode, CopilotResponseError, VisualSuggestion
+from e_rechnung.ai import (
+    CopilotContextLimit, CopilotDeviceCode, CopilotResponseError, CopilotTimeout, VisualSuggestion,
+)
 from e_rechnung.batch import Document
 from e_rechnung.extract import geometry, proposals
 from e_rechnung.invoice import InvoiceError, Status
@@ -80,6 +82,7 @@ def test_declined_consent_never_transmits(doc, ui, monkeypatch):
     assert "Anlagenseiten" in text
     assert "Text" in text and "Seitenbilder" in text and "Bildanhänge" in text
     assert "gemeinsamen" in text and "Kontext" in text and "Regeln" in text
+    assert "Teilstapeln von höchstens 5 PDFs" in text
     assert "GitHub Copilot" in text
     assert "Nicht verarbeitbare PDFs: 1" in text
     assert buttons == QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
@@ -193,6 +196,7 @@ def test_worker_errors_are_visible_without_sensitive_text(doc, ui, monkeypatch, 
 @pytest.mark.parametrize(("error", "expected"), [
     (CopilotContextLimit, "Textkontext des Stapels ist zu groß"),
     (CopilotResponseError, "Antwort konnte nicht als vollständiger Stapel verarbeitet werden"),
+    (CopilotTimeout, "Zeitlimit für einen Teilstapel erreicht"),
 ])
 def test_mapping_errors_give_safe_actionable_reasons(doc, ui, monkeypatch, caplog, error, expected):
     parent, store, errors = ui

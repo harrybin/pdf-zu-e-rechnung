@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .batch import Document, chosen
+from .batch import Document, State, chosen
 from .extract import (
     Box,
     Candidate,
@@ -86,6 +86,10 @@ def _field(doc: Document, index: int, key: str) -> FieldReview:
         return field
     line = doc.review.lines[index] if index < len(doc.review.lines) else {}
     field = line.get(key, EMPTY)
+    if key == "BT-129" and field.state == Status.MISSING and not field.candidates:
+        return FieldReview(Status.SUGGESTED, (
+            Candidate("1", Origin("default"), 0, "Standardannahme, fachlich prüfen"),
+        ))
     if key == "BT-126" and field.state == Status.MISSING:
         if index < len(doc.draft.lines) and key in doc.draft.lines[index]:
             return field
@@ -356,6 +360,7 @@ class InvoiceEditor(QWidget):
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.fields = _FieldTable(0, 5)
+        self.fields.setObjectName("invoiceFields")
         self.fields.setItemDelegateForColumn(0, _FieldNameDelegate(self.fields))
         self.fields.setHorizontalHeaderLabels(("Feld", "Wert", "Status", "Herkunft", "Zuordnung"))
         self.fields.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -612,7 +617,7 @@ class InvoiceEditor(QWidget):
                         )
                         confirm.setStyleSheet(
                             "color: #a52c32; font-weight: 600; text-align: left; "
-                            "padding: 3px 6px;"
+                            "min-height: 0px; padding: 0px 6px;"
                         )
                         confirm.clicked.connect(
                             lambda _checked=False, field=(index, key): self._confirm_status_value(field)
@@ -981,7 +986,10 @@ class InvoiceEditor(QWidget):
                         and len(field.candidates) == 1 and not (index < 0 and key in doc.ignored)):
                     updates.append((index, key, chosen(field.candidates[0].text, field)))
         if not updates:
-            self.toast.show_message("Keine offenen eindeutigen Vorschläge.")
+            message = "Keine offenen eindeutigen Vorschläge."
+            if doc.state == State.REVIEW:
+                message += " Weitere Prüfungen sind erforderlich."
+            self.toast.show_message(message)
             return
         for index, key, value in updates:
             (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value

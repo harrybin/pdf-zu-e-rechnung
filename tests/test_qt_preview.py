@@ -579,7 +579,7 @@ def test_unexpected_zoom_render_error_blocks_save_preview_and_mapping(preview, p
     assert not preview.scene.items()
 
 
-def test_fidelity_requires_each_rendered_page_and_final_explicit_consent(app, pdfs):
+def test_fidelity_approval_confirms_current_page_only_after_other_pages(app, pdfs):
     original = [path.read_bytes() for path in pdfs]
     dialog = QtFidelityDialog(*pdfs, 2)
     dialog.show()
@@ -591,16 +591,36 @@ def test_fidelity_requires_each_rendered_page_and_final_explicit_consent(app, pd
         assert dialog.pair_items[0].sceneBoundingRect().right() < (
             dialog.pair_items[1].sceneBoundingRect().left()
         )
+        assert not dialog.accept_button.isEnabled()
+        dialog.accept()
+        assert not dialog.confirmed
         dialog.confirm_page()
         assert not dialog.accept_button.isEnabled()
         dialog.set_page(1)
         wait_render(dialog)
-        dialog.confirm_page()
         assert dialog.accept_button.isEnabled()
+        assert dialog.confirmed == {0}
         assert dialog.result() == QDialog.DialogCode.Rejected
-        dialog.accept()
+        dialog.accept_button.click()
+        assert dialog.confirmed == {0, 1}
         assert dialog.result() == QDialog.DialogCode.Accepted
         assert [path.read_bytes() for path in pdfs] == original
+    finally:
+        dialog.close()
+
+
+def test_single_page_fidelity_approval_needs_only_one_click(app, sample, tmp_path):
+    output = tmp_path / "synthetic-output.pdf"
+    output.write_bytes(sample.read_bytes())
+    dialog = QtFidelityDialog(sample, output, 1)
+    try:
+        dialog.show()
+        wait_render(dialog)
+        assert dialog.accept_button.isEnabled()
+        assert not dialog.confirmed
+        dialog.accept_button.click()
+        assert dialog.confirmed == {0}
+        assert dialog.result() == QDialog.DialogCode.Accepted
     finally:
         dialog.close()
 

@@ -301,6 +301,98 @@ def test_visual_batch_keeps_every_document_and_uses_text_when_images_do_not_fit(
                for attachment in attachments)
 
 
+def test_visual_batch_sends_at_most_five_documents_per_request(sample, monkeypatch):
+    from e_rechnung.extract import geometry
+
+    source, raw = PdfSource.open(sample)
+    document = ai.VisualInput(source, geometry(raw), ())
+    calls = []
+    progress = []
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def send_and_wait(self, prompt, *, attachments, timeout):
+            documents = json.loads(prompt)["documents"]
+            calls.append((len(documents), timeout))
+            answer = {"documents": {
+                key: {"mapping": None, "notes": [],
+                      "values": {"header": {"BT-1": f"SYN-{len(calls)}-{key}"}, "lines": []}}
+                for key in documents
+            }}
+            return SimpleNamespace(data=SimpleNamespace(content=json.dumps(answer), tool_requests=None))
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def list_models(self):
+            return [SimpleNamespace(id="text-model", capabilities=SimpleNamespace(
+                supports=SimpleNamespace(vision=False),
+                limits=SimpleNamespace(vision=None, max_prompt_tokens=100_000,
+                                       max_context_window_tokens=120_000, max_output_tokens=16_000),
+            ))]
+
+        async def create_session(self, **_kwargs):
+            return FakeSession()
+
+    monkeypatch.setattr(ai, "_copilot_client", FakeClient)
+    results = ai.suggest_visual_batch((document,) * 10, Event(), progress.append)
+    assert calls == [(5, 600), (5, 600)]
+    assert [result.header["BT-1"] for result in results] == [
+        f"SYN-{chunk}-{index}" for chunk in (1, 2) for index in range(1, 6)
+    ]
+    assert any("Teilstapel 1/2" in message for message in progress)
+    assert any("Teilstapel 2/2" in message for message in progress)
+
+
+def test_visual_batch_failure_does_not_return_partial_results(monkeypatch):
+    calls = []
+
+    def chunk(documents, cancel, progress):
+        calls.append(len(documents))
+        if len(calls) == 2:
+            raise ai.CopilotTimeout("synthetic")
+        return (ai.VisualSuggestion(None, (), {}, ()),) * len(documents)
+
+    monkeypatch.setattr(ai, "_suggest_visual_chunk", chunk)
+    with pytest.raises(ai.CopilotTimeout):
+        ai.suggest_visual_batch(tuple(range(10)), Event(), lambda _: None)
+    assert calls == [5, 5]
+
+
+def test_visual_batch_cancellation_stops_before_next_chunk(monkeypatch):
+    cancel = Event()
+    calls = []
+
+    def chunk(documents, _cancel, _progress):
+        calls.append(len(documents))
+        cancel.set()
+        return (ai.VisualSuggestion(None, (), {}, ()),) * len(documents)
+
+    monkeypatch.setattr(ai, "_suggest_visual_chunk", chunk)
+    with pytest.raises(InvoiceError, match="abgebrochen"):
+        ai.suggest_visual_batch(tuple(range(10)), cancel, lambda _: None)
+    assert calls == [5]
+
+
+def test_copilot_timeout_is_distinguished_without_exposing_provider_details():
+    class FakeSession:
+        async def send_and_wait(self, *_args, **_kwargs):
+            raise TimeoutError("PRIVATE-INVOICE-TOKEN")
+
+    with pytest.raises(ai.CopilotTimeout, match="Zeitlimit") as error:
+        asyncio.run(ai._send_and_wait_cancellable(FakeSession(), "synthetic", Event(), timeout=1))
+    assert "PRIVATE-INVOICE-TOKEN" not in str(error.value)
+
+
 def test_visual_batch_reports_context_limit_before_contacting_provider(sample, monkeypatch):
     from e_rechnung.extract import geometry
 
