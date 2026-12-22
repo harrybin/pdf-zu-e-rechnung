@@ -8,12 +8,14 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 
-from PySide6.QtCore import QByteArray, QSettings, QTimer, Qt
+from PySide6.QtCore import QByteArray, QItemSelectionModel, QSettings, QTimer, Qt
 from PySide6.QtGui import QColor, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QDialog,
     QFileDialog,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -21,10 +23,13 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QStackedLayout,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -36,13 +41,47 @@ from .invoice import HEADER, LINE
 from .invoice import FieldValidationError, InvoiceError
 from .mappings import RuleStore
 from .pdf import (
-    OutputOverwrite, PdfTools, alternate_output_target, app_directory, local_directory, recover_work,
-    registered_output,
+    OutputOverwrite, PdfTools, alternate_output_target, app_directory, clear_ignored_text_pages,
+    ignored_text_pages, local_directory, recover_work, registered_output, VisualReviewResult,
 )
 from .qt_export import ExportSummary, export_documents
 from .runtime import runtime, set_windows_app_id
 
 logger = logging.getLogger(__name__)
+
+
+class _FileProgress(QWidget):
+    def __init__(self, *, animate_until_complete: bool = False) -> None:
+        super().__init__()
+        self._animate_until_complete = animate_until_complete
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        if animate_until_complete:
+            palette = self.bar.palette()
+            palette.setColor(QPalette.ColorRole.Highlight, QColor("#006d91"))
+            self.bar.setPalette(palette)
+        layout.addWidget(self.message)
+        layout.addWidget(self.bar)
+        self.hide()
+
+    def update_progress(
+        self, total: int, completed: int, step: str | None, *, position: int | None = None,
+    ) -> None:
+        if completed < total and (total == 1 or self._animate_until_complete):
+            self.bar.setRange(0, 0)
+        else:
+            self.bar.setRange(0, total)
+            self.bar.setValue(completed)
+        text = f"{completed} von {total} Dateien verarbeitet."
+        if step is not None:
+            text = f"Datei {position or (completed + 1)} von {total}: {step}"
+        self.message.setText(text)
+        self.bar.setAccessibleName(text)
+
 
 STYLE = """
 QMainWindow, QDialog { background: #f1f3f6; color: #1a1b24; }
@@ -104,7 +143,7 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
 QScrollBar:horizontal { background: #e9eef3; height: 12px; margin: 3px; }
 QScrollBar::handle:horizontal { background: #8193a3; border-radius: 3px; min-width: 32px; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
-QSplitter::handle { background: transparent; width: 9px; }
+QSplitter::handle { background: transparent; }
 QStatusBar { background: #f1f3f6; color: #384b5c; }
 QToolTip { background: #1a1b24; color: #ffffff; border: 1px solid #27bbed; padding: 4px; }
 """
@@ -181,16 +220,20 @@ class DesktopWindow(QMainWindow):
         root = QVBoxLayout(container)
         root.setContentsMargins(12, 8, 12, 8)
         root.setSpacing(6)
-        self.editor = InvoiceEditor()
+        self.editor = InvoiceEditor(
+            selected_documents=lambda: [self.documents[index] for index in self._selected_document_rows()],
+        )
         self.save_button = QPushButton("E-Rechnung speichern…")
         self.save_button.setObjectName("primaryAction")
+        self.save_button.setEnabled(False)
+        self.save_button.setToolTip("Mehrere PDFs links markieren und gemeinsam speichern.")
         self.save_button.clicked.connect(self.save_selected)
         self.cancel_button = QPushButton("Abbrechen")
         self.cancel_button.clicked.connect(self._cancel)
         self.cancel_button.hide()
 
         content = QSplitter(Qt.Orientation.Horizontal)
-        content.setHandleWidth(8)
+        content.setHandleWidth(16)
         self.splitter = content
 
         self.pdf_segment = QWidget()
@@ -204,13 +247,27 @@ class DesktopWindow(QMainWindow):
         self.open_button.setObjectName("primaryAction")
         self.open_button.clicked.connect(self.open_batch)
         pdf_layout.addWidget(self.open_button)
-        pdf_layout.addWidget(QLabel("Belege"))
+        documents_header = QHBoxLayout()
+        documents_header.addWidget(QLabel("Belege"))
+        documents_header.addStretch()
+        self.select_all_button = QToolButton()
+        self.select_all_button.setText("Alle auswählen")
+        self.select_all_button.setEnabled(False)
+        documents_header.addWidget(self.select_all_button)
+        pdf_layout.addLayout(documents_header)
         self.global_status = QLabel()
         self.global_status.setWordWrap(True)
         self.global_status.setTextFormat(Qt.TextFormat.PlainText)
         pdf_layout.addWidget(self.global_status)
+        self.import_progress = _FileProgress(animate_until_complete=True)
+        pdf_layout.addWidget(self.import_progress)
         self.listing = QListWidget()
+        self.listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.listing.customContextMenuRequested.connect(self._pdf_context_menu)
         self.listing.currentRowChanged.connect(self._select_document)
+        self.listing.itemSelectionChanged.connect(self._update_document_actions)
+        self.select_all_button.clicked.connect(self.listing.selectAll)
         document_area = QWidget()
         self.document_area = document_area
         document_stack = QStackedLayout(document_area)
@@ -244,6 +301,8 @@ class DesktopWindow(QMainWindow):
         self.export_stage.setObjectName("workflowExport")
         export_layout.addWidget(self.export_stage)
         export_layout.addWidget(self.save_button)
+        self.export_progress = _FileProgress()
+        export_layout.addWidget(self.export_progress)
         export_layout.addWidget(self.cancel_button)
         export_layout.addWidget(QLabel("Vorschau"))
         self.preview = QtPdfPreview()
@@ -379,9 +438,8 @@ class DesktopWindow(QMainWindow):
 
     def _set_busy(self, busy: bool) -> None:
         self.open_button.setEnabled(not busy)
-        doc = self.editor.document
-        self.save_button.setEnabled(not busy and doc is not None and doc.review is not None)
         self.listing.setEnabled(not busy)
+        self._update_document_actions()
         self.editor.setEnabled(not busy)
         self.editor.action_bar.setEnabled(not busy)
         self.menuBar().setEnabled(not busy)
@@ -390,11 +448,18 @@ class DesktopWindow(QMainWindow):
     def _cancel(self) -> None:
         self.cancel.set()
         self.copilot.cancel()
-        self.global_status.setText("Breche an nächster sicherer Stelle ab…")
+        message = "Breche an nächster sicherer Stelle ab…"
+        self.global_status.setText(message)
+        for progress in (self.import_progress, self.export_progress):
+            if not progress.isHidden():
+                progress.message.setText(message)
+                progress.bar.setAccessibleName(message)
 
     def _finished(self) -> None:
         self.worker = None
         self._set_busy(False)
+        self.import_progress.hide()
+        self.export_progress.hide()
         self.global_status.setText("Abgebrochen." if self.cancel.is_set() else "Bereit.")
         self._refresh_documents()
         self._select_document(self.listing.currentRow(), force=True)
@@ -442,24 +507,77 @@ class DesktopWindow(QMainWindow):
         if self.worker is not None or self.copilot.busy:
             raise InvoiceError("Ein Stapel läuft bereits.")
         documents = queue_documents(paths)
-        learned = [mapping for _, mapping in self.store.list()]
-        imports = [mapping for _, mapping in self.store.pending()]
-        preferences = self.store.preferences()
         if self.documents and not self.editor.discard_pending_edit():
             return
         self.documents = documents
         self.copilot.documents = documents
         self._refresh_documents(0)
         self._select_document(0)
-        self.global_status.setText("PDFs werden eingelesen…")
-        self._run(lambda: inspect_batch(
-            documents, learned, self.cancel,
-            lambda index, _doc: self.jobs.put(lambda i=index: self._update_document(i)),
-            imports, preferences,
+        self.global_status.clear()
+        total = len(documents)
+        self.import_progress.update_progress(total, 0, "PDF wird eingelesen…")
+        self.import_progress.show()
+
+        def loaded(index: int) -> None:
+            self._refresh_documents()
+            if not self.cancel.is_set():
+                step = "PDF wird eingelesen…" if index + 1 < total else None
+                self.import_progress.update_progress(total, index + 1, step)
+                if step is None:
+                    self.listing.selectAll()
+
+        def task() -> None:
+            inspect_batch(
+                documents, [mapping for _, mapping in self.store.list()], self.cancel,
+                lambda index, _doc: self.jobs.put(lambda: loaded(index)),
+                [mapping for _, mapping in self.store.pending()], self.store.preferences(),
+            )
+
+        self._run(task)
+
+    def _selected_document_rows(self) -> list[int]:
+        return sorted(index.row() for index in self.listing.selectedIndexes())
+
+    def _update_document_actions(self) -> None:
+        enabled = self.listing.isEnabled()
+        self.select_all_button.setEnabled(enabled and bool(self.documents))
+        self.save_button.setEnabled(enabled and any(
+            self.documents[index].review is not None for index in self._selected_document_rows()
         ))
+
+    def _pdf_context_menu(self, position) -> None:
+        item = self.listing.itemAt(position)
+        if item is None:
+            return
+        index = self.listing.row(item)
+        if not 0 <= index < len(self.documents):
+            return
+        doc = self.documents[index]
+        if doc.source is None:
+            return
+        try:
+            excluded = ignored_text_pages(doc.source.path, doc.source.digest, self.work)
+        except InvoiceError as exc:
+            QMessageBox.warning(self, "Vergleichseinstellungen", str(exc))
+            return
+        menu = QMenu(self.listing)
+        pages = ", ".join(map(str, excluded))
+        action = menu.addAction(
+            f"Textvergleichsausnahmen zurücksetzen (Seiten {pages})" if pages
+            else "Textvergleichsausnahmen zurücksetzen"
+        )
+        action.setEnabled(bool(excluded))
+        if menu.exec(self.listing.mapToGlobal(position)) != action:
+            return
+        try:
+            clear_ignored_text_pages(doc.source.path, doc.source.digest, self.work)
+            self.global_status.setText("Seitenvergleich für dieses PDF prüft wieder alle Texte.")
+        except InvoiceError as exc:
+            QMessageBox.warning(self, "Vergleichseinstellungen", str(exc))
 
     def _refresh_documents(self, selected: int | None = None) -> None:
         current = self.listing.currentRow() if selected is None else selected
+        rows = self._selected_document_rows() if selected is None and current >= 0 else None
         self.listing.blockSignals(True)
         self.listing.clear()
         for doc in self.documents:
@@ -478,12 +596,16 @@ class DesktopWindow(QMainWindow):
             self.listing.addItem(item)
         self.drop_hint.setVisible(not self.documents)
         if self.documents:
-            self.listing.setCurrentRow(max(0, min(current, len(self.documents) - 1)))
+            current = max(0, min(current, len(self.documents) - 1))
+            self.listing.setCurrentRow(current, QItemSelectionModel.SelectionFlag.NoUpdate)
+            for index in ([current] if rows is None else rows):
+                if 0 <= index < len(self.documents):
+                    self.listing.item(index).setSelected(True)
         self.listing.blockSignals(False)
+        self._update_document_actions()
 
     def _update_document(self, index: int) -> None:
         self._refresh_documents()
-        self.global_status.setText(f"Datei {index + 1} von {len(self.documents)} wird verarbeitet.")
         if self.listing.currentRow() == index:
             self._select_document(index, force=True)
 
@@ -501,10 +623,8 @@ class DesktopWindow(QMainWindow):
             self.listing.blockSignals(True)
             self.listing.setCurrentRow(previous)
             self.listing.blockSignals(False)
+            self._update_document_actions()
             return
-        self.save_button.setEnabled(
-            self.worker is None and not self.copilot.busy and doc is not None and doc.review is not None
-        )
         self._action(self._refresh_preview)
 
     def _editor_changed(self) -> None:
@@ -632,11 +752,18 @@ class DesktopWindow(QMainWindow):
         from .qt_editor import save_preview
         from .qt_review import SavePreviewDialog
 
-        doc = self._document()
         if self.worker is not None or self.copilot.busy:
             raise InvoiceError("Zuerst den laufenden Vorgang beenden.")
+        selected = self._selected_document_rows()
+        if not selected:
+            raise InvoiceError("Zuerst ein PDF auswählen.")
         if not self.editor.discard_pending_edit():
             return
+        if len(selected) > 1:
+            self._save_selection(selected)
+            return
+        self.listing.setCurrentRow(selected[0])
+        doc = self._document()
         if doc.state == State.EXPORTED:
             raise InvoiceError("Dieser Beleg wurde bereits exportiert. Für einen neuen Export erneut laden.")
         rows, updates = save_preview(doc)
@@ -661,6 +788,22 @@ class DesktopWindow(QMainWindow):
         destination = QFileDialog.getExistingDirectory(self, "Lokalen Ausgabeordner auswählen")
         if destination:
             self._export([(self.listing.currentRow(), doc)], local_directory(Path(destination)), tools, False)
+
+    def _save_selection(self, rows: list[int]) -> None:
+        ready, skipped = [], []
+        for index in rows:
+            doc = self.documents[index]
+            if doc.state == State.APPROVABLE:
+                ready.append((index, doc))
+            else:
+                skipped.append((doc.path.name, doc.message or doc.state))
+        if not ready:
+            raise InvoiceError("Keine freigabefähigen Belege ausgewählt. Hinweise stehen in der Belegliste.")
+        tools = PdfTools.discover(self.resources)
+        destination = QFileDialog.getExistingDirectory(self, f"Ausgabeordner für {len(ready)} Belege auswählen")
+        if destination:
+            self._export(ready, local_directory(Path(destination)), tools, False,
+                         unattended=True, skipped=tuple(skipped))
 
     def save_batch(self) -> None:
         self._action(lambda: self._start_batch_export(False))
@@ -696,17 +839,32 @@ class DesktopWindow(QMainWindow):
     def _export(
         self, ready: list[tuple[int, Document]], destination: Path,
         tools: PdfTools | None, xml_only: bool,
+        *, unattended: bool = False, skipped: tuple[tuple[str, str], ...] = (),
     ) -> None:
-        self.global_status.setText("Belege werden geprüft und gespeichert…")
+        self.global_status.clear()
+        total = len(ready)
+        start = "Export wird vorbereitet…"
+        self.export_progress.update_progress(total, 0, start)
+        self.export_progress.show()
         protected = tuple(doc.source.path if doc.source else doc.path for doc in self.documents)
+
+        def show_progress(completed: int, position: int | None, step: str | None) -> None:
+            if not self.cancel.is_set():
+                self.export_progress.update_progress(total, completed, step, position=position)
+
+        def queue_progress(completed: int, position: int | None, step: str | None) -> None:
+            self.jobs.put(lambda: show_progress(completed, position, step))
 
         def task() -> None:
             summary = export_documents(
                 ready, destination, self.validator, tools, xml_only, self.work, self.cancel,
                 lambda index: self.jobs.put(lambda i=index: self._update_document(i)),
-                self._visual_review, self._choose_output_name, protected,
+                None if unattended else self._visual_review,
+                None if unattended else self._choose_output_name,
+                protected,
+                parallel=unattended, on_progress=queue_progress,
             )
-            self.jobs.put(lambda: self._report_export(summary))
+            self.jobs.put(lambda: self._report_export(summary, skipped, unattended=unattended))
 
         self._run(task)
 
@@ -727,6 +885,7 @@ class DesktopWindow(QMainWindow):
     def _output_name_dialog(
         self, target: Path, answer: Queue[tuple[str | OutputOverwrite | None, bool]]
     ) -> None:
+        self.export_progress.message.setText("Export wartet auf die Auswahl des Dateinamens…")
         suffix = ".cii.xml" if target.name.casefold().endswith(".cii.xml") else ".pdf"
         suggested = f"{target.name[:-len(suffix)][:255 - len(suffix) - 4]} (1){suffix}"
         try:
@@ -767,9 +926,13 @@ class DesktopWindow(QMainWindow):
             logger.error("document_error stage=output_name type=%s", type(exc).__name__)
             answer.put((None, True))
 
-    def _visual_review(self, before: Path, after: Path, pages: int) -> bool:
-        answer: Queue[bool] = Queue()
-        self.jobs.put(lambda: self._visual_dialog(before, after, pages, answer))
+    def _visual_review(
+        self, before: Path, after: Path, pages: int, text_mismatch_pages: tuple[int, ...],
+    ) -> VisualReviewResult:
+        answer: Queue[VisualReviewResult] = Queue()
+        self.jobs.put(
+            lambda: self._visual_dialog(before, after, pages, answer, text_mismatch_pages)
+        )
         while True:
             try:
                 result = answer.get(timeout=.2)
@@ -779,29 +942,60 @@ class DesktopWindow(QMainWindow):
         check_canceled(self.cancel)
         return result
 
-    def _visual_dialog(self, before: Path, after: Path, pages: int, answer: Queue[bool]) -> None:
+    def _visual_dialog(
+        self, before: Path, after: Path, pages: int, answer: Queue[VisualReviewResult],
+        text_mismatch_pages: tuple[int, ...],
+    ) -> None:
         from .qt_preview import confirm_pdf_fidelity
 
+        self.export_progress.message.setText("Export wartet auf den visuellen Abgleich…")
         try:
-            answer.put(confirm_pdf_fidelity(before, after, pages, self, cancel=self.cancel))
+            answer.put(confirm_pdf_fidelity(
+                before, after, pages, self, cancel=self.cancel,
+                text_mismatch_pages=text_mismatch_pages,
+            ))
         except Exception as exc:
             logger.error("document_error stage=visual type=%s", type(exc).__name__)
-            answer.put(False)
+            answer.put(VisualReviewResult(False))
 
-    def _report_export(self, summary: ExportSummary) -> None:
+    def _report_export(
+        self, summary: ExportSummary, skipped: tuple[tuple[str, str], ...] = (), *, unattended: bool = False,
+    ) -> None:
+        self.export_progress.hide()
         message = (f"{summary.succeeded} erstellt · {summary.failed} fehlgeschlagen · "
-                   f"{summary.canceled} abgebrochen.")
-        if summary.failed:
-            if summary.text_mismatch:
-                message += "\nBeim Inhaltsvergleich wurde eine Textabweichung festgestellt."
-            details = "\n".join(
+                   f"{summary.canceled} abgebrochen")
+        if skipped:
+            message += f" · {len(skipped)} übersprungen"
+        message += "."
+        if summary.text_mismatch:
+            message += "\nBeim Inhaltsvergleich wurde eine Textabweichung festgestellt."
+        details = []
+        if unattended and summary.warnings:
+            message += f"\n{len(summary.warnings)} erstellte Belege mit XML-Hinweisen."
+            details.append("Erstellt mit XML-Hinweisen:\n" + "\n".join(
+                f"{name}: {', '.join(rules[:8])}" for name, rules in summary.warnings
+            ))
+        if summary.failures:
+            details.append("Fehlgeschlagene Belege:\n" + "\n".join(
                 f"{name}: {error}" for name, error in summary.failures
-            )
-            if details:
-                message += "\n\nFehlgeschlagene Belege:\n" + details
-            QMessageBox.warning(self, "Export nicht vollständig", message)
-        else:
-            QMessageBox.information(self, "Export abgeschlossen", message)
+            ))
+        if skipped:
+            details.append("Übersprungene Belege:\n" + "\n".join(f"{name}: {reason}" for name, reason in skipped))
+        incomplete = bool(summary.failed or skipped)
+        title = "Export nicht vollständig" if incomplete else "Export abgeschlossen"
+        detail_text = "\n\n".join(details)
+        if unattended:
+            icon = QMessageBox.Icon.Warning if incomplete else QMessageBox.Icon.Information
+            dialog = QMessageBox(icon, title, message, QMessageBox.StandardButton.Ok, self)
+            dialog.setTextFormat(Qt.TextFormat.PlainText)
+            if detail_text:
+                dialog.setDetailedText(detail_text)
+            dialog.exec()
+            return
+        if detail_text:
+            message += "\n\n" + detail_text
+        notify = QMessageBox.warning if incomplete else QMessageBox.information
+        notify(self, title, message)
 
     def manage_rules(self) -> None:
         from .qt_rules import show_rule_manager

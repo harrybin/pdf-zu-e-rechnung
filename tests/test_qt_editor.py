@@ -14,13 +14,13 @@ from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QInputDialog, QMessageBox, QPushButton
 
-from e_rechnung.batch import Document
+from e_rechnung.batch import Document, State
 from e_rechnung.extract import Candidate, FieldReview, Review, geometry, proposals
-from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
+from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value, canonical
 from e_rechnung.mappings import RuleStore, import_mapping
 from e_rechnung.pdf import PdfSource
 from e_rechnung.qt_desktop import STYLE
-from e_rechnung.qt_editor import FIELD_MIME_TYPE, InvoiceEditor, _FieldNameDelegate, save_preview
+from e_rechnung.qt_editor import FIELD_MIME_TYPE, InvoiceEditor, _field, _FieldNameDelegate, save_preview
 from e_rechnung.qt_preview import QtPdfPreview
 
 
@@ -275,6 +275,21 @@ def test_unique_confirmation_skips_extra_consent_and_preserves_ignored(editor, m
     )
 
 
+@pytest.mark.parametrize(("key", "default", "observed"), [("BT-81", "58", "30"), ("BT-115", "0", "142.80")])
+def test_header_default_does_not_override_pdf_evidence(editor, key, default, observed):
+    doc = editor.document
+    suggestion = _field(doc, -1, key)
+    assert suggestion.state == Status.SUGGESTED
+    assert [(candidate.text, candidate.source.kind) for candidate in suggestion.candidates] == [
+        (default, "default"),
+    ]
+    assert key not in doc.draft.header
+
+    evidence = Candidate(observed, Origin("label", 1), 2, "synthetic")
+    doc.review.header[key] = FieldReview(Status.SUGGESTED, (evidence,))
+    assert _field(doc, -1, key).candidates == (evidence,)
+
+
 def test_missing_quantity_suggests_one_without_overriding_evidence(editor):
     doc = editor.document
     explicit = candidate("3", "label")
@@ -344,46 +359,73 @@ def test_confirmed_rows_are_green_but_invalid_fields_remain_distinct(editor):
     row = next(row for row in range(editor.fields.rowCount())
                if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
     assert editor.fields.item(row, 2).background().color().name() != "#e4f5ef"
-    assert editor.fields.item(row, 2).text() == "prüfen"
-    confirm_button = editor.fields.cellWidget(row, 2)
+    assert editor.fields.item(row, 2).text() == "korrigieren"
+    assert editor.fields.item(row, 2).foreground().color().name() == "#a52c32"
+
+
+def test_incorrect_confirmed_line_total_offers_correction_and_stays_blocked_until_fixed(
+    editor, draft, monkeypatch,
+):
+    doc = editor.document
+    doc.draft = draft
+    wrong = canonical(draft.header["BT-112"].text, "number")
+    correct = draft.header["BT-109"].text
+    ref = (-1, "BT-106")
+    evidence = candidate(wrong, "imported")
+    draft.header["BT-106"] = Value(wrong, evidence.source, Status.CONFIRMED)
+    doc.review.header["BT-106"] = FieldReview(Status.SUGGESTED, (evidence,))
+    doc.refresh_readiness()
+    assert doc.state == State.REVIEW and doc.invalid_fields == (ref,)
+    editor.refresh()
     editor.show()
     QApplication.processEvents()
-    assert isinstance(confirm_button, QPushButton)
-    assert confirm_button.text() == "prüfen ✓"
-    assert confirm_button.toolTip() == "Wert bestätigen"
-    assert confirm_button.isVisible()
-    assert "font-weight: 600" in confirm_button.styleSheet()
-    assert "#a52c32" in confirm_button.styleSheet()
-
-
-def test_red_status_button_confirms_without_modal_warning(editor, monkeypatch):
-    doc = editor.document
-    doc.draft.header["BT-1"] = Value("SYN-001", Origin("manual"), Status.CONFIRMED)
-    doc.invalid_fields = ((-1, "BT-1"),)
-    editor.refresh()
     row = next(row for row in range(editor.fields.rowCount())
-               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
-    button = editor.fields.cellWidget(row, 2)
-    monkeypatch.setattr(
-        QMessageBox, "warning",
-        lambda *_args, **_kwargs: pytest.fail("Single confirmation should not open a dialog"),
-    )
-    button.click()
-    assert editor.toast.message.text() == "Wert bestätigt."
-
-
-def test_red_status_button_appears_for_unconfirmed_single_candidate(editor):
-    doc = editor.document
-    doc.review.header["BT-1"] = FieldReview(Status.SUGGESTED, (candidate("SYN-002"),))
-    doc.invalid_fields = ((-1, "BT-1"),)
-    editor.refresh()
-    row = next(row for row in range(editor.fields.rowCount())
-               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-1"))
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == ref)
     button = editor.fields.cellWidget(row, 2)
     assert isinstance(button, QPushButton)
-    assert editor.fields.item(row, 1).text() == "SYN-002"
+    assert button.text() == "korrigieren"
+    assert "ohne Umsatzsteuer" in button.toolTip()
+    changed = []
+    learned = []
+    editor.changed.connect(lambda: changed.append(True))
+    monkeypatch.setattr(editor, "_learn_confirmed_edits", lambda *_args: learned.append(True))
+
     button.click()
-    assert doc.draft.header["BT-1"].text == "SYN-002"
+    assert editor._selection() == [ref]
+    assert editor.value.lineEdit().hasFocus()
+    assert editor.value.lineEdit().selectedText() == wrong
+    assert not changed and not learned
+
+    editor.confirm_field()
+    assert doc.state == State.REVIEW
+    assert doc.draft.header["BT-106"].text == wrong
+    assert editor.toast.message.text() == doc.message
+    assert not learned
+
+    editor.value.lineEdit().selectAll()
+    QTest.keyClicks(editor.value.lineEdit(), correct)
+    editor.confirm_field()
+    assert doc.state == State.APPROVABLE and not doc.invalid_fields
+    assert doc.draft.header["BT-106"].text == correct
+
+
+def test_red_status_button_confirms_a_valid_unconfirmed_line_total(editor, draft):
+    doc = editor.document
+    doc.draft = draft
+    correct = draft.header["BT-109"].text
+    doc.review.header["BT-106"] = FieldReview(Status.SUGGESTED, (candidate(correct),))
+    doc.refresh_readiness()
+    assert doc.state == State.REVIEW and doc.invalid_fields == ((-1, "BT-106"),)
+    editor.refresh()
+    row = next(row for row in range(editor.fields.rowCount())
+               if tuple(editor.fields.item(row, 0).data(Qt.ItemDataRole.UserRole)) == (-1, "BT-106"))
+    button = editor.fields.cellWidget(row, 2)
+    assert isinstance(button, QPushButton)
+    assert button.text() == "prüfen ✓"
+    assert editor.fields.item(row, 1).text() == correct
+    button.click()
+    assert doc.state == State.APPROVABLE and not doc.invalid_fields
+    assert doc.draft.header["BT-106"].text == correct
     assert editor.toast.message.text() == "Wert bestätigt."
 
 
@@ -446,7 +488,24 @@ def test_table_choice_confirms_value_and_prioritizes_only_its_field(editor, conf
     assert doc.review.header["BT-10"] == other
     assert "BT-10" not in doc.draft.header
     assert proposals(rows, [first, second], preferences=editor.store.preferences()).header["BT-1"].state \
-        == Status.SUGGESTED
+        == Status.CONFIRMED
+
+
+def test_confirming_selected_proposal_saves_priority_for_reload(editor, conflicting_rules):
+    rows, first, second = conflicting_rules
+    first_id, second_id = editor.store.remember(first), editor.store.remember(second)
+    doc = editor.document
+    doc.rows = rows
+    doc.apply_review(proposals(rows, [first, second]))
+    editor.refresh()
+    editor.select_fields([(-1, "BT-1")])
+    editor.value.setEditText("PREFIX SYN-1")
+    editor.confirm_field()
+    assert doc.draft.header["BT-1"].text == "PREFIX SYN-1"
+    assert editor.store.preferences() == {"BT-1": {(first_id, second_id)}}
+    reloaded = proposals(rows, [first, second], preferences=editor.store.preferences())
+    assert reloaded.header["BT-1"].state == Status.CONFIRMED
+    assert reloaded.header["BT-10"].state == Status.AMBIGUOUS
 
 
 def test_table_choice_without_competing_rules_confirms_without_priority(editor, app):

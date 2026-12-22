@@ -1,6 +1,7 @@
 """Qt invoice review widget, independent of the desktop window and PDF viewer."""
 
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -34,21 +35,24 @@ from PySide6.QtWidgets import (
 
 from .batch import Document, State, chosen
 from .extract import (
+    LABEL_EVIDENCE,
     Box,
     Candidate,
     FieldReview,
     Review,
     apply_line_defaults,
+    evidence,
     improves_rule,
     learn,
     learn_defaults,
+    learn_field,
     learn_selected,
     map_region as extract_map_region,
     matches,
     preserve_independent_evidence,
     proposals,
 )
-from .invoice import HEADER, LINE, Draft, InvoiceError, Origin, Status, Value, canonical
+from .invoice import HEADER, LINE, Draft, FieldRef, InvoiceError, Origin, Status, Value, canonical
 from .mappings import Mapping, RuleStore, import_mapping, mapping_bytes, parse_mapping
 
 EMPTY = FieldReview(Status.MISSING)
@@ -59,6 +63,7 @@ OPTIONS = {
     "BT-81": ("30", "58"),
     "BT-151": ("S", "Z"),
 }
+CONFIRM_UNIQUE_LABEL = "Alle eindeutigen Vorschläge bestätigen"
 ORIGINS = {
     "learned": "gelernte Regel",
     "imported": "importierte Regel",
@@ -247,6 +252,9 @@ class _FieldNameDelegate(QStyledItemDelegate):
 
 
 class _WideActionButton(QPushButton):
+    def minimumSizeHint(self):
+        return super().sizeHint()
+
     def sizeHint(self):
         size = super().sizeHint()
         size.setWidth(size.width() * 2)
@@ -296,13 +304,19 @@ class _ActionLayout(QLayout):
 
     def _arrange(self, rect, apply):
         x, y, height = rect.x(), rect.y(), 0
-        for item in self.items:
-            if item.isEmpty():
-                continue
+        items = [item for item in self.items if not item.isEmpty()]
+        minimums = [item.minimumSize().width() for item in items]
+        extra = max(0, rect.width() - sum(minimums) - self.spacing() * (len(items) - 1))
+        for item, minimum in zip(items, minimums):
             size = item.sizeHint()
-            size.setWidth(min(size.width(), rect.width()))
-            if height and x + size.width() > rect.x() + rect.width():
+            growth = min(extra, max(0, size.width() - minimum))
+            extra -= growth
+            width = minimum + growth
+            remaining = rect.x() + rect.width() - x
+            if height and width > remaining:
                 x, y, height = rect.x(), y + height + self.spacing(), 0
+                remaining = rect.width()
+            size.setWidth(min(width, remaining))
             if apply:
                 item.setGeometry(QRect(x, y, size.width(), size.height()))
             x += size.width() + self.spacing()
@@ -352,11 +366,15 @@ class InvoiceEditor(QWidget):
     selectionChanged = Signal(int, str)
     pickRequested = Signal(int, str)
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(
+        self, parent: QWidget | None = None, *,
+        selected_documents: Callable[[], list[Document]] | None = None,
+    ):
         super().__init__(parent)
         self.document: Document | None = None
         self.documents: list[Document] = []
         self.store: RuleStore | None = None
+        self._selected_documents = selected_documents
         self._refreshing = False
         self._editing = False
         self._last_selection: list[tuple[int, str]] = []
@@ -410,14 +428,16 @@ class InvoiceEditor(QWidget):
         self.action_bar = QWidget()
         self.action_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.action_layout = _ActionLayout(self.action_bar)
+        confirm_all = self.confirm_all_button = _WideActionButton(CONFIRM_UNIQUE_LABEL)
+        confirm_all.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        if selected_documents is not None:
+            confirm_all.setToolTip("Eindeutige Vorschläge in allen markierten PDFs bestätigen")
+        confirm_all.setObjectName("primaryAction")
+        confirm_all.clicked.connect(lambda: self._action(self.confirm_unique))
+        self.action_layout.addWidget(confirm_all)
         button = QPushButton("Bestätigen")
         button.clicked.connect(lambda: self._action(self.confirm_field))
         self.action_layout.addWidget(button)
-        confirm_all = self.confirm_all_button = _WideActionButton("Alle eindeutigen…")
-        confirm_all.setToolTip("Alle eindeutigen Vorschläge bestätigen")
-        confirm_all.setAccessibleName("Alle eindeutigen Vorschläge bestätigen")
-        confirm_all.setObjectName("primaryAction")
-        confirm_all.clicked.connect(lambda: self._action(self.confirm_unique))
         self.pick_button = QPushButton("PDF zuordnen")
         self.pick_button.setToolTip("Ausgewähltes Feld im PDF zuordnen")
         self.pick_button.setAccessibleName("Feld im PDF zuordnen")
@@ -439,7 +459,6 @@ class InvoiceEditor(QWidget):
         self.more_button.setMenu(menu)
         self.action_layout.addWidget(self.more_button)
         self.common_buttons = (button, self.pick_button, self.more_button)
-        self.action_layout.addWidget(confirm_all)
         self.toast = _Toast(self)
         self.refresh()
 
@@ -537,6 +556,8 @@ class InvoiceEditor(QWidget):
                 for key, spec in (HEADER if index < 0 else LINE).items():
                     field = _field(doc, index, key)
                     value = values.get(key)
+                    invalid = (index, key) in doc.invalid_fields
+                    confirmed = value is not None and value.status == Status.CONFIRMED
                     candidate = field.candidates[0] if field.candidates else None
                     ambiguous = (
                         value is None and field.state == Status.AMBIGUOUS
@@ -550,8 +571,8 @@ class InvoiceEditor(QWidget):
                                  for rule in rules)
                     if ambiguous:
                         status = "mehrdeutig"
-                    elif (index, key) in doc.invalid_fields:
-                        status = "prüfen"
+                    elif invalid:
+                        status = "korrigieren" if confirmed else "prüfen"
                     elif value:
                         status = ("automatisch (gelernt)"
                                   if value.source.kind == "learned" and field.state == Status.CONFIRMED
@@ -564,13 +585,13 @@ class InvoiceEditor(QWidget):
                                   Status.SUGGESTED: "Vorschlag",
                                   Status.CONFIRMED: "Vorschlag"}[field.state]
                     priority = {
-                        "fehlt": 0, "prüfen": 1, "mehrdeutig": 2, "Vorschlag": 3,
+                        "fehlt": 0, "prüfen": 1, "korrigieren": 1, "mehrdeutig": 2, "Vorschlag": 3,
                         "optional": 4, "bestätigt": 5, "automatisch (gelernt)": 5,
                         "ausgelassen": 6, "ausgelassen (Regel)": 6,
                     }[status]
                     if value is None and spec.required and field.state == Status.MISSING:
                         priority = 0
-                    if ambiguous and (index, key) in doc.invalid_fields:
+                    if ambiguous and invalid:
                         priority = 1
                     name = f"{key} {spec.label}" if index < 0 else f"Pos. {index + 1}: {key} {spec.label}"
                     location = ORIGINS[origin.kind] if origin else ""
@@ -587,15 +608,12 @@ class InvoiceEditor(QWidget):
                             item.setData(Qt.ItemDataRole.UserRole, priority)
                         if ambiguous and column in {1, 2}:
                             item.setToolTip("Vorschlag auswählen oder Wert eingeben.")
-                        if (column == 2 and value is not None and value.status == Status.CONFIRMED
-                                and (index, key) not in doc.invalid_fields):
+                        if column == 2 and confirmed and not invalid:
                             item.setBackground(QColor("#e4f5ef"))
                             item.setForeground(QColor("#17644f"))
-                        if column == 2 and status in {"fehlt", "prüfen", "mehrdeutig"}:
+                        if column == 2 and (invalid or status in {"fehlt", "mehrdeutig"}):
                             item.setForeground(QColor("#a52c32"))
-                        if column == 1 or (
-                            column == 2 and status in {"fehlt", "prüfen", "mehrdeutig"}
-                        ):
+                        if column == 1 or (column == 2 and (invalid or status in {"fehlt", "mehrdeutig"})):
                             font = QFont(item.font())
                             font.setBold(True)
                             item.setFont(font)
@@ -630,24 +648,20 @@ class InvoiceEditor(QWidget):
                             )
                         )
                         self.fields.setCellWidget(row, 1, choices)
-                    has_confirmable_value = (
-                        value is not None
-                        or _single_suggestion(field)
-                    )
-                    if status == "prüfen" and has_confirmable_value:
-                        confirm = QPushButton("prüfen ✓")
-                        confirm.setToolTip("Wert bestätigen")
-                        confirm.setAccessibleName(
-                            f"Wert bestätigen: {name}"
-                        )
-                        confirm.setStyleSheet(
+                    correct = status == "korrigieren"
+                    if correct or (status == "prüfen" and (value is not None or _single_suggestion(field))):
+                        button = QPushButton("korrigieren" if correct else "prüfen ✓")
+                        button.setToolTip(doc.message if correct else "Wert bestätigen")
+                        button.setAccessibleName(f"Wert {'korrigieren' if correct else 'bestätigen'}: {name}")
+                        button.setStyleSheet(
                             "color: #a52c32; font-weight: 600; text-align: left; "
                             "min-height: 0px; padding: 0px 6px;"
                         )
-                        confirm.clicked.connect(
-                            lambda _checked=False, field=(index, key): self._confirm_status_value(field)
+                        button.clicked.connect(
+                            lambda _checked=False, field=(index, key), needs_edit=correct:
+                            self._activate_status_action(field, correct=needs_edit)
                         )
-                        self.fields.setCellWidget(row, 2, confirm)
+                        self.fields.setCellWidget(row, 2, button)
         self.fields.setSortingEnabled(True)
         self._refreshing = False
         self.select_fields(selected)
@@ -713,7 +727,7 @@ class InvoiceEditor(QWidget):
         confirm = menu.addAction("Feld bestätigen")
         confirm.setEnabled(bool(selected))
         confirm.triggered.connect(lambda: self._action(self.confirm_field))
-        confirm_all = menu.addAction("Alle eindeutigen Vorschläge bestätigen…")
+        confirm_all = menu.addAction(CONFIRM_UNIQUE_LABEL)
         confirm_all.triggered.connect(lambda: self._action(self.confirm_unique))
         menu.addSeparator()
         assign = menu.addAction("Feld im PDF zuordnen")
@@ -739,9 +753,15 @@ class InvoiceEditor(QWidget):
         mapping.triggered.connect(lambda: self._action(self.load_mapping))
         menu.exec(self.fields.viewport().mapToGlobal(position))
 
-    def _confirm_status_value(self, field: tuple[int, str]) -> None:
+    def _activate_status_action(self, field: tuple[int, str], *, correct: bool) -> None:
         self.select_fields([field])
-        self._action(self.confirm_field)
+        if self._selection() != [field]:
+            return
+        if correct:
+            self.value.lineEdit().setFocus()
+            self.value.lineEdit().selectAll()
+        else:
+            self._action(self.confirm_field)
 
     def _choose_table_value(self, document: Document, ref: tuple[int, str], text: str) -> None:
         if self.document is not document:
@@ -775,33 +795,7 @@ class InvoiceEditor(QWidget):
         except ValueError as exc:
             raise InvoiceError(f"{key}: Eingabeformat prüfen.") from exc
         value = Value(normalized, chosen(text, field).source, Status.CONFIRMED)
-        matching = {rule for candidate in field.candidates if candidate.text == text
-                    for rule in candidate.rule_ids}
-        competing = {rule for candidate in field.candidates if candidate.text != text
-                     for rule in candidate.rule_ids}
-        winners = {rule for rule in matching - competing
-                   if sum(rule in candidate.rule_ids for candidate in field.candidates) == 1}
-        losers = competing - matching
-        priority_saved = False
-        if winners and losers:
-            available = dict(self.store.list())
-            learned = list(available.values())
-            if doc.imported is not None:
-                available[sha256(mapping_bytes(doc.imported)).hexdigest()] = doc.imported
-            if not (winners | losers) <= available.keys():
-                raise InvoiceError("Eine beteiligte Regel ist nicht mehr verfügbar. Beleg erneut laden.")
-            if doc.source is not None:
-                doc.source.unchanged()
-            preferences = self.store.preferences()
-            comparisons = preferences.setdefault(key, set())
-            for winner in winners:
-                for loser in losers:
-                    comparisons.discard((loser, winner))
-                    comparisons.add((winner, loser))
-            review = self._priority_review(doc, index, key, learned, preferences)
-            self.store.prefer_many(key, winners, losers)
-            doc.update_review(review)
-            priority_saved = True
+        priority_saved = self._prioritize_choice(doc, index, key, value, field)
         values[key] = value
         if index < 0:
             doc.ignored.discard(key)
@@ -813,6 +807,65 @@ class InvoiceEditor(QWidget):
             "Wert bestätigt und Regelpriorität für dieses Feld gespeichert."
             if priority_saved else "Wert bestätigt; keine eindeutige Regelpriorität gespeichert."
         )
+
+    def _prioritize_choice(
+        self, doc: Document, index: int, key: str, value: Value, field: FieldReview
+    ) -> bool:
+        """Persist an explicit choice so the same layout resolves this field on reload."""
+        support: dict[str, set[str]] = {}
+        for candidate in field.candidates:
+            for rule in evidence(candidate) or candidate.rule_ids:
+                support.setdefault(rule, set()).add(candidate.text)
+        winners = {rule for rule, texts in support.items()
+                   if texts == {value.text} and rule != LABEL_EVIDENCE}
+        losers = {rule for candidate in field.candidates if candidate.text != value.text
+                  for rule in evidence(candidate) or ()} - winners
+        if not losers or not winners and (value.source.page is None or value.source.box is None):
+            return False
+        available = dict(self.store.list())
+        if doc.imported is not None:
+            available[sha256(mapping_bytes(doc.imported)).hexdigest()] = doc.imported
+        if not (winners | losers) - {LABEL_EVIDENCE} <= available.keys():
+            raise InvoiceError("Eine beteiligte Regel ist nicht mehr verfügbar. Beleg erneut laden.")
+        if doc.source is not None:
+            doc.source.unchanged()
+        if not winners:
+            rule = self._choice_rule(doc, index, key, value)
+            if rule is None:
+                return False
+            winners = {rule}
+        preferences = self.store.preferences()
+        comparisons = preferences.setdefault(key, set())
+        for winner in winners:
+            for loser in losers:
+                comparisons.discard((loser, winner))
+                comparisons.add((winner, loser))
+        learned = [rule for _, rule in self.store.list()]
+        review = self._priority_review(doc, index, key, learned, preferences)
+        self.store.prefer_many(key, winners, losers)
+        doc.update_review(review)
+        return True
+
+    def _choice_rule(self, doc: Document, index: int, key: str, value: Value) -> str | None:
+        """Learn a rule for exactly the chosen PDF location when no existing rule isolates it."""
+        source = value.source
+        if doc.review is None or source.page is None or source.box is None:
+            return None
+        header = dict(doc.draft.header)
+        lines = [dict(line) for line in doc.draft.lines]
+        (header if index < 0 else lines[index])[key] = value
+        draft = Draft(header, tuple(lines))
+        try:
+            region = extract_map_region(doc.rows, draft, None, key, source.page, source.box)
+            rule = learn_field(doc.rows, doc.review, draft, region, index, key, _detected=True)
+        except InvoiceError:
+            return None
+        check = proposals(doc.rows, imported=rule)
+        found = (check.header.get(key, EMPTY) if index < 0 else
+                 check.lines[index].get(key, EMPTY) if index < len(check.lines) else EMPTY)
+        if [candidate.text for candidate in found.candidates] != [value.text]:
+            return None
+        return self.store.remember(rule)
 
     def prefer_rule(self) -> None:
         doc = self._document()
@@ -844,7 +897,7 @@ class InvoiceEditor(QWidget):
         if not accepted:
             return
         winner = ids[labels.index(label)]
-        if len([candidate for candidate in candidates if winner in candidate.rule_ids]) != 1:
+        if len({candidate.text for candidate in candidates if winner in candidate.rule_ids}) != 1:
             raise InvoiceError("Die gewählte Regel ist selbst nicht eindeutig; zuerst im PDF prüfen.")
         if doc.source is not None:
             doc.source.unchanged()
@@ -863,13 +916,20 @@ class InvoiceEditor(QWidget):
         review = proposals(doc.rows, learned, doc.imported, preferences)
         if len(review.lines) != len(doc.review.lines):
             raise InvoiceError("Die Positionen haben sich geändert; Beleg zuerst erneut laden.")
+
+        def current(new: FieldReview, old: FieldReview) -> FieldReview:
+            # The user decides in this session; only a reload applies the learned result itself.
+            field = preserve_independent_evidence(new, old)
+            return (FieldReview(Status.SUGGESTED, field.candidates)
+                    if field.state == Status.CONFIRMED else field)
+
         if index < 0:
-            field = preserve_independent_evidence(review.header[key], doc.review.header.get(key, EMPTY))
+            field = current(review.header[key], doc.review.header.get(key, EMPTY))
             review = Review({**doc.review.header, key: field},
                             doc.review.lines, doc.review.notes)
         else:
             review = Review(doc.review.header, tuple(
-                {**old, key: preserve_independent_evidence(new[key], old.get(key, EMPTY))}
+                {**old, key: current(new[key], old.get(key, EMPTY))}
                 for old, new in zip(doc.review.lines, review.lines, strict=True)
             ), doc.review.notes)
         return review
@@ -895,10 +955,13 @@ class InvoiceEditor(QWidget):
         self.toast.show_message("Regelpriorität für dieses Feld zurückgesetzt.")
 
     def _changed(self, selected=None) -> None:
-        doc = self._document()
+        self._drafts_changed([self._document()], selected)
+
+    def _drafts_changed(self, documents: list[Document], selected: list[FieldRef] | None = None) -> None:
         self._editing = False
-        doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"
-        doc.refresh_readiness()
+        for doc in documents:
+            doc.xml = doc.pdfa = doc.fidelity = "ungeprüft"
+            doc.refresh_readiness()
         self.refresh(selected)
         self.changed.emit()
 
@@ -940,6 +1003,14 @@ class InvoiceEditor(QWidget):
                 except ValueError as exc:
                     raise InvoiceError(f"{key}: Eingabeformat prüfen.") from exc
             updates.append((index, key, chosen(text, field)))
+        priorities = set()
+        if len(updates) == 1:
+            index, key, value = updates[0]
+            field = _field(doc, index, key)
+            if (field.state == Status.AMBIGUOUS
+                    and any(candidate.text == value.text for candidate in field.candidates)
+                    and self._prioritize_choice(doc, index, key, value, field)):
+                priorities.add(key)
         for index, key, value in updates:
             (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
             if index < 0:
@@ -950,18 +1021,38 @@ class InvoiceEditor(QWidget):
         doc.empty_ignored.update(omitted)
         if updates or omitted:
             self._changed(selected)
-            self._learn_confirmed_edits(doc, [(i, k) for i, k, _ in updates])
+            if any((index, key) in doc.invalid_fields for index, key, _ in updates):
+                self.toast.show_message(doc.message)
+                return
+            saved = self._learn_confirmed_edits(doc, [(i, k) for i, k, _ in updates])
+            if saved:
+                reload = proposals(doc.rows, [rule for _, rule in self.store.list()], None,
+                                   self.store.preferences())
+                for index, key, _ in updates:
+                    rule = saved.get(key)
+                    lines = reload.lines
+                    field = (reload.header.get(key, EMPTY) if index < 0 else
+                             lines[index].get(key, EMPTY) if index < len(lines) else EMPTY)
+                    value = (doc.draft.header if index < 0 else doc.draft.lines[index])[key]
+                    losers = {loser for candidate in field.candidates if candidate.text != value.text
+                              for loser in evidence(candidate) or ()} - {rule}
+                    if (rule and field.state == Status.AMBIGUOUS and losers and any(
+                            rule in candidate.rule_ids and candidate.text == value.text
+                            for candidate in field.candidates)):
+                        self.store.prefer_many(key, {rule}, losers)
+                        priorities.add(key)
             if updates:
                 count = len(updates)
                 self.toast.show_message(
-                    "Wert bestätigt." if count == 1 else f"{count} Werte bestätigt."
+                    ("Wert bestätigt." if count == 1 else f"{count} Werte bestätigt.")
+                    + (" Regelpriorität gespeichert." if priorities else "")
                 )
             else:
                 self.toast.show_message("Optionales Feld ausgelassen.")
 
-    def _learn_confirmed_edits(self, doc: Document, updated: list[tuple[int, str]]) -> None:
+    def _learn_confirmed_edits(self, doc: Document, updated: list[tuple[int, str]]) -> dict[str, str]:
         if doc.review is None or doc.source is None:
-            return
+            return {}
         eligible = {}
         for index, key in updated:
             value = (doc.draft.header if index < 0 else doc.draft.lines[index])[key]
@@ -973,25 +1064,25 @@ class InvoiceEditor(QWidget):
             if manual is not None or value.source.kind == "manual":
                 eligible.setdefault(key, (index, manual))
         if not eligible:
-            return
+            return {}
         doc.source.unchanged()
-        saved, pending = [], []
+        saved, pending = {}, []
         for key, (index, manual) in sorted(eligible.items()):
             try:
                 rule = learn_selected(doc.rows, doc.review, doc.draft, manual, [(index, key)])
             except InvoiceError:
                 pending.append(key)
                 continue
-            self.store.remember(rule)
-            saved.append(key)
+            saved[key] = self.store.remember(rule)
         messages = []
         if saved:
             messages.append("Lokal als Regel gespeichert: " + ", ".join(saved) + ".")
         if pending:
             messages.append("Nur für diesen Beleg bestätigt, keine eindeutige Regel: "
                             + ", ".join(pending) + ".")
-        if messages:
+        if messages and doc is self.document:
             self.summary.setText(" ".join(messages))
+        return saved
 
     def clear_field(self) -> None:
         doc, selected = self._document(), self._selection()
@@ -1006,25 +1097,44 @@ class InvoiceEditor(QWidget):
         self._changed(selected)
 
     def confirm_unique(self) -> None:
-        doc = self._document()
-        updates = []
-        for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
-            for key in HEADER if index < 0 else LINE:
-                field = _field(doc, index, key)
-                if (key not in values and _single_suggestion(field)
-                        and not (index < 0 and key in doc.ignored)):
-                    updates.append((index, key, chosen(field.candidates[0].text, field)))
-        if not updates:
+        selected = self._selected_documents() if self._selected_documents is not None else [self._document()]
+        documents = [doc for doc in selected if doc.review is not None]
+        if not documents:
+            raise InvoiceError("Zuerst einen Beleg mit lesbarem Text auswählen.")
+        changed: list[tuple[Document, list[FieldRef]]] = []
+        for doc in documents:
+            updates = []
+            for index, values in [(-1, doc.draft.header), *enumerate(doc.draft.lines)]:
+                for key in HEADER if index < 0 else LINE:
+                    field = _field(doc, index, key)
+                    if (key not in values and _single_suggestion(field)
+                            and not (index < 0 and key in doc.ignored)):
+                        updates.append((index, key, chosen(field.candidates[0].text, field)))
+            if updates:
+                for index, key, value in updates:
+                    (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
+                changed.append((doc, [(index, key) for index, key, _ in updates]))
+        if changed:
+            self._drafts_changed([doc for doc, _ in changed])
+            for doc, fields in changed:
+                self._learn_confirmed_edits(doc, fields)
+            count = sum(len(fields) for _, fields in changed)
+            scope = (
+                " in 1 Beleg" if len(changed) == 1 else f" in {len(changed)} Belegen"
+            ) if len(selected) > 1 else ""
+            message = (
+                f"Ein eindeutiger Vorschlag{scope} bestätigt." if count == 1
+                else f"{count} eindeutige Vorschläge{scope} bestätigt."
+            )
+        else:
             message = "Keine offenen eindeutigen Vorschläge."
-            if doc.state == State.REVIEW:
+            if any(doc.state == State.REVIEW for doc in documents):
                 message += " Weitere Prüfungen sind erforderlich."
-            self.toast.show_message(message)
-            return
-        for index, key, value in updates:
-            (doc.draft.header if index < 0 else doc.draft.lines[index])[key] = value
-        self._changed()
-        self._learn_confirmed_edits(doc, [(i, k) for i, k, _ in updates])
-        self.toast.show_message(f"{len(updates)} eindeutige Vorschläge bestätigt.")
+        skipped = len(selected) - len(documents)
+        if skipped:
+            subject = "1 Beleg" if skipped == 1 else f"{skipped} Belege"
+            message += f" {subject} ohne lesbaren Text übersprungen."
+        self.toast.show_message(message)
 
     def add_line(self) -> None:
         doc = self._document()

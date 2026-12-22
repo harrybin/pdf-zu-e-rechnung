@@ -2,6 +2,8 @@
 
 import json
 import os
+import sqlite3
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 
@@ -202,6 +204,44 @@ def test_cancelled_deletions_preserve_confirmed_history_and_pending(
     dialog.remove_import(store.pending()[0][0])
     dialog.remove_rule(key)
     assert store.pending() == [] and store.list() == []
+    dialog.close()
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_delete_all_rules_requires_confirmation(app, mapping, tmp_path, work, monkeypatch, confirm):
+    store = RuleStore(tmp_path / "store.sqlite")
+    original = store.remember(mapping)
+    revised = deepcopy(mapping)
+    revised["selector"]["issuer"]["text"] = "Synthetic Revision"
+    current = store.remember(revised, replace=original)
+    other = deepcopy(mapping)
+    other["selector"]["issuer"]["text"] = "Synthetic Other"
+    other_id = store.remember(other)
+    store.prefer("BT-1", current, {other_id})
+    store.stage([mapping])
+    store.set_retention(5)
+    dialog = RuleManagerDialog(None, store, work)
+
+    def question(_parent, _title, _message, _buttons, default):
+        assert default == QMessageBox.StandardButton.No
+        return QMessageBox.StandardButton.Yes if confirm else QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    assert dialog.remove_all_button.isEnabled()
+    dialog.remove_all_button.click()
+    assert store.retention() == 5
+    if confirm:
+        assert store.list() == store.pending() == []
+        assert store.preferences() == {}
+        with closing(sqlite3.connect(store.path)) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM mapping_versions").fetchone() == (0,)
+        assert not dialog.remove_all_button.isEnabled()
+    else:
+        assert {key for key, _ in store.list()} == {current, other_id}
+        assert len(store.versions(current)) == 2
+        assert store.pending() == [(original, mapping)]
+        assert store.preferences() == {"BT-1": {(current, other_id)}}
+        assert dialog.remove_all_button.isEnabled()
     dialog.close()
 
 

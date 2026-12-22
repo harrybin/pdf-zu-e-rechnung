@@ -609,6 +609,19 @@ def test_fidelity_approval_confirms_current_page_only_after_other_pages(app, pdf
         dialog.close()
 
 
+def test_text_mismatch_review_offers_optional_pdf_specific_page_exclusion(app, sample, tmp_path):
+    output = tmp_path / "synthetic-output.pdf"
+    output.write_bytes(sample.read_bytes())
+    dialog = QtFidelityDialog(sample, output, 1, text_mismatch_pages=(1,))
+    try:
+        assert dialog.text_mismatch_warning is not None
+        assert "Bildvergleich bleibt aktiv" in dialog.text_mismatch_warning.text()
+        assert not dialog.text_exclusion_checks[1].isChecked()
+        assert "künftig auslassen" in dialog.text_exclusion_checks[1].text()
+    finally:
+        dialog.close()
+
+
 def test_single_page_fidelity_approval_needs_only_one_click(app, sample, tmp_path):
     output = tmp_path / "synthetic-output.pdf"
     output.write_bytes(sample.read_bytes())
@@ -704,11 +717,11 @@ def test_fidelity_function_returns_false_on_close_cancel_or_invalid_pdf(app, pdf
                 widget.close()
 
     QTimer.singleShot(0, close_dialog)
-    assert confirm_pdf_fidelity(*pdfs, 2) is False
+    assert not confirm_pdf_fidelity(*pdfs, 2).approved
     canceled = Event()
     canceled.set()
-    assert confirm_pdf_fidelity(*pdfs, 2, cancel=canceled) is False
-    assert confirm_pdf_fidelity(pdfs[0], tmp_path / "missing.pdf", 2) is False
+    assert not confirm_pdf_fidelity(*pdfs, 2, cancel=canceled).approved
+    assert not confirm_pdf_fidelity(pdfs[0], tmp_path / "missing.pdf", 2).approved
 
 
 def test_fidelity_consumer_returns_true_only_after_page_and_final_approval(app, pdfs):
@@ -733,11 +746,11 @@ def test_fidelity_consumer_returns_true_only_after_page_and_final_approval(app, 
 
     QTimer.singleShot(0, drive)
     deadline.start(5000)
-    assert confirm_pdf_fidelity(*pdfs, 2) is True
+    assert confirm_pdf_fidelity(*pdfs, 2).approved
     deadline.stop()
 
 
 def test_fidelity_cancel_during_modal_review_returns_false(app, pdfs):
     cancel = Event()
     QTimer.singleShot(0, cancel.set)
-    assert confirm_pdf_fidelity(*pdfs, 2, cancel=cancel) is False
+    assert not confirm_pdf_fidelity(*pdfs, 2, cancel=cancel).approved

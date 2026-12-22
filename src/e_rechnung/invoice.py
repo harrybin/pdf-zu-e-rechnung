@@ -275,9 +275,12 @@ def reconcile(draft: Draft) -> Invoice:
         "BT-106": net, "BT-109": net, "BT-110": tax, "BT-112": total, "BT-115": total
     }.items():
         if key in head and Decimal(head[key]) != expected:
-            raise FieldValidationError(
-                f"{key}: Belegsumme stimmt nicht; Sonderfälle nicht umdeuten.", (-1, key),
+            message = (
+                "BT-106: Summe der Positionsnettos stimmt nicht. "
+                "Nettosumme ohne Umsatzsteuer und Positionen mit dem PDF abgleichen."
+                if key == "BT-106" else f"{key}: Belegsumme stimmt nicht; Sonderfälle nicht umdeuten."
             )
+            raise FieldValidationError(message, (-1, key))
     if total > 0 and not {"BT-9", "BT-20"} & head.keys():
         raise FieldValidationError(
             "Bei offenem Zahlbetrag Fälligkeitsdatum (BT-9) oder Bedingungen (BT-20) bestätigen.",

@@ -204,6 +204,9 @@ class RuleManagerDialog(QDialog):
         export_button.clicked.connect(lambda: export_rules(self, self.store, self.work))
         actions.addWidget(export_button)
         actions.addStretch()
+        self.remove_all_button = QPushButton("Alle Regeln löschen")
+        self.remove_all_button.clicked.connect(self.remove_all_rules)
+        actions.addWidget(self.remove_all_button)
         layout.addLayout(actions)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -230,6 +233,7 @@ class RuleManagerDialog(QDialog):
         rules = self.store.list()
         imports = self.store.pending()
         retention = self.store.retention()
+        self.remove_all_button.setEnabled(bool(rules or imports))
         content = QWidget()
         layout = QVBoxLayout(content)
         setting = QHBoxLayout()
@@ -354,6 +358,17 @@ class RuleManagerDialog(QDialog):
         def remove() -> None:
             if self._confirm("Regel entfernen", f"Regel {key[:12]} und alle Versionen löschen?"):
                 self.store.remove(key)
+                self.refresh()
+        self._run(remove)
+
+    def remove_all_rules(self) -> None:
+        def remove() -> None:
+            if self._confirm(
+                "Alle Regeln löschen",
+                "Alle gespeicherten Regeln, ihre Versionen und Prioritäten sowie alle ungeprüften "
+                "Importe endgültig löschen? Dies betrifft alle Aussteller. PDFs bleiben unverändert.",
+            ):
+                self.store.remove_all()
                 self.refresh()
         self._run(remove)
 

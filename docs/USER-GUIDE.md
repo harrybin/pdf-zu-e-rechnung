@@ -21,18 +21,30 @@ The installers include the verified veraPDF CLI. If it is reported missing, chec
 
 ![Workflow: import a PDF, apply rules, review the values and save](workflow.svg)
 
-1. **Import:** Drop a text-based PDF onto the document list or PDF preview, or choose **PDFs auswählen…** (“Select PDFs”). A new batch replaces the current one; up to 50 PDFs are supported.
+1. **Import:** Drop text-based PDFs onto the document list or PDF preview, or choose **PDFs auswählen…** (“Select PDFs”). A new batch replaces the current one; up to 50 PDFs are supported. After loading, all documents are selected and the first invoice is active. Use **Alle auswählen** (“Select all”) to select the entire batch again.
 2. **Review:** Select the invoice on the left. Extracted fields appear in the center and the original on the right. Matching saved rules are applied automatically, but their values remain suggestions.
 3. **Prepare to save:** Choose **E-Rechnung speichern…** (“Save e-invoice”). Compare the document and values in the preview. First fill in or correct missing and ambiguous required fields in the field list. Check the seller, buyer, date, lines, taxes and totals especially carefully.
 4. **Confirm and save:** After reviewing, confirm the displayed suggestions and choose a local, non-synchronized output folder. If the filename exists, you can confirm replacement of an unchanged PDF output registered by this version, choose another name with the same extension, or cancel. Older unregistered files and loaded originals remain protected; separately exported CII XML is not overwritten. A hybrid PDF is created only after the required checks pass.
 
 Default assumptions and line numbers not evidenced in the PDF are marked and require review. A missing line quantity is suggested as an unconfirmed default of 1; existing or ambiguous values are preserved. Technical checks are not legal approval.
 
-During export, the image comparison tolerates limited color differences, including one color level over large areas. Small actual changes can therefore pass unnoticed. Larger differences require you to compare the original and output page by page and confirm each page. The final **Alle Seiten freigeben** (“Approve all pages”) click also confirms the current page; for a single-page PDF it is the only click needed. Differing text blocks hybrid PDF publication.
+**Save several PDFs together:** Select multiple documents on the left with Ctrl (Cmd on macOS) or Shift. Choose **E-Rechnung speichern…** and select the output folder once. When no individual prompts are needed and output names are distinct, the app checks and saves up to two PDFs concurrently. It saves only selected, ready documents that pass all required checks. It does not confirm suggestions or overwrite files. Non-blocking XML warnings are reported together. Documents with missing information, failed checks, unresolved text or image differences, pending visual reviews or filename conflicts are not saved and appear in the final report with the reason.
+
+During loading, an animated bar on the left shows that the app is working, even if the first PDF takes a while. The label above it gives the current file number and total. During export, the bar shows file progress. **Abbrechen** (“Cancel”) stops at the next safe point; previously saved files are kept.
+
+![Loading indicator for a batch of synthetic PDFs](screenshot-import-progress.png)
+
+![Export progress for synthetic invoices](screenshot-export-progress.png)
+
+During export, the image comparison tolerates limited color differences and small shifts along rendered edges. Small actual changes can therefore pass unnoticed. For individual exports, larger image differences or differing extracted text open the page-by-page visual review. Inspect every page and approve only when its visible content is correct. For text differences, you may optionally exclude individual pages from future text comparisons for that exact PDF; image comparison still runs on every page. By default, no page is excluded. Reset saved exclusions from the PDF's context menu. The final **Alle Seiten freigeben** (“Approve all pages”) click also confirms the current page; for a single-page PDF it is the only click needed.
+
+![Page-by-page visual review with an optional text exclusion for a synthetic attachment](screenshot-fidelity-review.png)
 
 ## Edit and map fields
 
-By default the field list is sorted by status, with red fields first. Click a column heading to change the sort order. Select a field, edit its value if necessary and choose **Bestätigen** (“Confirm”). For **mehrdeutig** (“ambiguous”), selecting a suggestion in the value column immediately confirms it and prioritizes unambiguously associated rules over competing rules for that field. No priority is saved without unambiguously associated and competing rules. Alternatively, select or enter a value above and choose **Bestätigen**. Select multiple fields with Ctrl or Shift to confirm them together. Use a decimal point for numbers and `YYYY-MM-DD` for dates. **Alle eindeutigen Vorschläge bestätigen…** (“Confirm all unambiguous suggestions”) confirms unambiguous suggestions directly; ambiguous values remain open.
+By default the field list is sorted by status, with red fields first. Click a column heading to change the sort order. Select a field, edit its value if necessary and choose **Bestätigen** (“Confirm”). For **mehrdeutig** (“ambiguous”), selecting a suggestion in the value column immediately confirms it. The same applies when you select one of the suggestions above and choose **Bestätigen**. In both cases the app records locally that, for this field, the rules supporting the chosen value take precedence over rules and PDF label matches with other values. If one rule itself proposes several values, the app learns the chosen location as its own rule where this is unambiguous. If an entered or PDF-mapped value is stored as a rule and the field would otherwise be ambiguous on reload, the new rule also takes precedence. Reloading the same or an identically structured PDF then resolves the field; values from learned rules with an anchor text count as confirmed. Select multiple fields with Ctrl or Shift to confirm them together. Use a decimal point for numbers and `YYYY-MM-DD` for dates.
+
+**Alle eindeutigen Vorschläge bestätigen** (“Confirm all unambiguous suggestions”) confirms pending unambiguous suggestions directly, including rule defaults. When multiple PDFs are selected on the left, the app applies the same checks as for an individual PDF to each selected document. Unselected documents are unchanged, and ambiguous or missing values remain open.
 
 Identical suggestions from several locations appear as one value to review and can be confirmed together. If the origin is uncertain, no single PDF location is claimed. A truncated candidate list remains ambiguous.
 
@@ -46,7 +58,11 @@ Under **Weitere Aktionen** (“More actions”), use **Alle Regeln merken** (“
 
 When exporting rules, existing valid JSON mappings and ZIP rule archives can be replaced after confirmation. Other files are not overwritten.
 
-When rules propose different values for a field, select it and use **Regel für dieses Feld bevorzugen…** (“Prefer a rule for this field”). The dialog shows the rules and their proposals. The preference applies only to this field against the displayed rules; it is stored locally and is not included in rule exports. Changed rules count as new rules; new or unresolved conflicts remain visible. Review and confirm the preferred value. Use **Weitere Aktionen** or the context menu to reset the selected field's rule preference; already confirmed values remain unchanged.
+Under **Zuordnungen & Regeln > Layoutregeln und Versionen verwalten…** (“Mappings & rules > Manage layout rules and versions”), **Alle Regeln löschen** (“Delete all rules”) asks for confirmation, then removes all issuers' rules, their versions and priorities, and unreviewed imports. PDFs are not affected. Use **Regeln als ZIP exportieren…** to back up the mappings first if needed; the ZIP does not include version history or priorities. Importing afterwards does not replace any remaining rules and starts as unreviewed.
+
+![Rule manager with the Delete all rules button and synthetic rules](screenshot-rule-manager.png)
+
+When rules propose different values for a field, select it and use **Regel für dieses Feld bevorzugen…** (“Prefer a rule for this field”). The dialog shows the rules and their proposals. The preference applies only to this field against the displayed rules; it is stored locally and is not included in rule exports. When a rule is improved automatically or an older version is restored, its preferences carry over; deleting a rule removes them. Several rules proposing the same value are not a conflict. For positions, the table whose rules you chose over a disagreeing table takes precedence. New rules with a different value that have not yet been compared remain visible as a conflict. Review and confirm the preferred value in the current pass. Use **Weitere Aktionen** or the context menu to reset the selected field's rule preference; already confirmed values remain unchanged.
 
 ![Rule selection for a synthetic conflict](screenshot-rule-priority.png)
 
@@ -76,7 +92,8 @@ Limits: 50 MiB and 100 pages per PDF, up to 500 line items and 50 PDFs per batch
 
 - **No text detected:** Check whether the file is a text-based PDF rather than a scan. OCR is not provided.
 - **Saving is blocked:** Fill in and confirm required fields and at least one complete line. Check the errors and warnings shown in the application.
-- **No hybrid PDF is produced:** Install Java, Ghostscript and an ICC profile as described in the [technical guide](TECHNICAL.md#hybrid-pdf-tools). XML, PDF/A, attachment and fidelity checks must also pass. Image differences beyond the tolerance require a local page-by-page comparison; differing text prevents publication.
+- **A confirmed value stays red:** Choose **korrigieren** (“Correct”) to edit it. For `BT-106`, compare the sum of net line amounts, excluding VAT, with the PDF. Check the invoice lines as well and do not use the gross total. Confirming the same value again does not resolve a totals mismatch.
+- **No hybrid PDF is produced:** Install Java, Ghostscript and an ICC profile as described in the [technical guide](TECHNICAL.md#hybrid-pdf-tools). XML, PDF/A, attachment and fidelity checks must also pass. Image differences beyond the tolerance or text differences require explicit page-by-page approval for an individual export. Text comparison can be optionally excluded on selected pages of that PDF only; image comparison and all other gates remain active.
 - **Cloud output folder rejected:** Choose a local, non-synchronized folder. The application cannot detect every form of OS synchronization, so check the location yourself.
 
 ## Privacy

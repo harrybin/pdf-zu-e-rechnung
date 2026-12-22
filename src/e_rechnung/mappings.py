@@ -466,6 +466,15 @@ class RuleStore:
                         "VALUES (?, ?, ?, ?)",
                         (family_id, revision, key, body),
                     )
+                    # Explicit choices follow the improved revision of the same rule.
+                    for column in ("winner", "loser"):
+                        connection.execute(
+                            f"UPDATE OR IGNORE rule_preferences SET {column}=? WHERE {column}=?",
+                            (key, replace),
+                        )
+                    connection.execute(
+                        "DELETE FROM rule_preferences WHERE winner=? OR loser=?", (replace, replace)
+                    )
                     self._trim_versions(connection, family_id, int(retention))
         except sqlite3.Error as exc:
             raise InvoiceError("Lokaler Regelspeicher nicht beschreibbar.") from exc
@@ -546,8 +555,22 @@ class RuleStore:
                 connection.execute(
                     "DELETE FROM mapping_versions WHERE family_id=?", (row[0],)
                 )
+                connection.execute(
+                    "DELETE FROM rule_preferences WHERE winner=? OR loser=?", (key, key)
+                )
         except sqlite3.Error as exc:
             raise InvoiceError("Zuordnung konnte nicht gelöscht werden.") from exc
+
+    def remove_all(self) -> None:
+        """Clear rules, history, priorities and pending imports in one transaction."""
+        try:
+            with closing(self._connect()) as connection, connection:
+                connection.execute("DELETE FROM rule_preferences")
+                connection.execute("DELETE FROM mapping_versions")
+                connection.execute("DELETE FROM mappings")
+                connection.execute("DELETE FROM pending_mappings")
+        except sqlite3.Error as exc:
+            raise InvoiceError("Regeln konnten nicht gelöscht werden.") from exc
 
     def versions(self, key: str) -> list[RuleVersion]:
         """List retained revisions for one currently active rule."""
