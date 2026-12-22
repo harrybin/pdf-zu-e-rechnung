@@ -57,8 +57,9 @@ jobs:
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'qtbase-src.tar.xz'
           Write-Host 'Extracting the verified Qt source archive.'
-          tar -xf $archive -C $env:RUNNER_TEMP
+          python -m tarfile --filter data -e $archive $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host 'Qt source archive extracted; applying the test marker.'
           $source = Join-Path $env:RUNNER_TEMP 'qtbase-everywhere-src-6.10.1'
           $file = Join-Path $source 'src\widgets\kernel\qwidget.cpp'
           $contents = [IO.File]::ReadAllText($file)
