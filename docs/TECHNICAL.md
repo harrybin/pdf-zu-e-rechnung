@@ -59,6 +59,8 @@ uv run --offline --locked pytest -q
 
 Norm tests require the local resources installed as described above; missing evidence is not a pass. CI runs Ruff, synthetic tests (including the current Qt desktop offscreen), pinned XML normative gates and native application builds on Windows and macOS. A separate job exercises the Qt layout and PDF intake using the native Windows platform plugin. Hybrid PDF normative tests with veraPDF and Ghostscript are not part of this CI and are therefore not evidenced by it.
 
+The separate **Qt source replacement** workflow tests the packaged app with a locally modified Qt Widgets library. On Windows the pinned source download, extraction, configuration and compilation have separate time limits and log steps. A failed transfer falls back to a second Qt mirror; both must provide the same pinned archive. Neither a timeout nor a failed smoke test counts as replacement evidence.
+
 ## Packaging and releases
 
 The manually dispatched **Build installers** workflow runs only on `main`, repeats CI, and requires approval through the `installer-release` GitHub environment before building both packages. A repository administrator must configure at least one required reviewer under **Settings > Environments** and disable administrator bypass. Missing reviewers make the workflow fail before approval.
