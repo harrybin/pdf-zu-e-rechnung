@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pdf-zu-e-rechnung"
-version = "0.3.1"
+version = "0.3.2"
 description = "Local PDF invoice review and EN 16931 pilot export"
 license = "MIT"
 requires-python = ">=3.13,<3.14"
@@ -40,7 +40,6 @@ packages = ["src/e_rechnung"]
 testpaths = ["tests"]
 markers = [
     "norm: requires the pinned external normative validation resources",
-    "ui: requires a desktop capable of displaying Tk",
 ]
 
 [tool.ruff]

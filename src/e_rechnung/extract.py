@@ -236,40 +236,63 @@ def _rank(candidates: Iterable[Candidate]) -> FieldReview:
     values = tuple(distinct.values())
     if not values:
         return FieldReview(Status.MISSING)
+    if len(values) > 1 and len({value.text for value in values}) == 1 and all(
+        value.rule_ids and not value.independent for value in values
+    ):
+        # Several confirmed rules agree on the value; only the evidence location differs.
+        values = (replace(values[0], rule_ids=tuple(sorted(
+            {rule for value in values for rule in value.rule_ids}
+        ))),)
     if len(values) != 1:
         return FieldReview(Status.AMBIGUOUS, values[:12])
     return FieldReview(Status.CONFIRMED if values[0].source.kind == "learned" else Status.SUGGESTED, values)
+
+
+# Pseudo rule ID for an explicit choice against unmapped label evidence of one field.
+LABEL_EVIDENCE = sha256(b"e-rechnung:label-evidence").hexdigest()
+
+
+def evidence(candidate: Candidate) -> frozenset[str] | None:
+    """Return the decision IDs supporting a candidate, or None for evidence never overruled."""
+    if candidate.rule_ids:
+        return None if candidate.independent else frozenset(candidate.rule_ids)
+    return frozenset({LABEL_EVIDENCE}) if candidate.source.kind == "label" else None
 
 
 def _preferred(field: FieldReview, comparisons: set[tuple[str, str]]) -> FieldReview:
     if field.state != Status.AMBIGUOUS or not comparisons or len(field.candidates) >= 12:
         return field
     candidates = field.candidates
-    supported = {
-        rule: [candidate for candidate in candidates if rule in candidate.rule_ids]
-        for candidate in candidates for rule in candidate.rule_ids
-    }
+    supported: dict[str, set[str]] = {}
+    for candidate in candidates:
+        for rule in evidence(candidate) or candidate.rule_ids:
+            supported.setdefault(rule, set()).add(candidate.text)
     valid = set()
     for winner, loser in comparisons:
-        winners = supported.get(winner, [])
-        if len(winners) != 1 or not supported.get(loser):
+        if len(supported.get(winner, ())) != 1 or not supported.get(loser):
             continue
         if (loser, winner) in comparisons:
             continue
         valid.add((winner, loser))
     defeated = {loser for _, loser in valid}
-    removable = {loser for winner, loser in valid if winner not in defeated}
+    effective = {(winner, loser) for winner, loser in valid if winner not in defeated}
+    texts = {text for winner, _ in effective for text in supported[winner]}
+    if len(texts) != 1:
+        return field
+    text, = texts
+    removable = {loser for _, loser in effective}
     remaining = [
         candidate for candidate in candidates
-        if candidate.independent or not candidate.rule_ids
-        or not all(rule in removable for rule in candidate.rule_ids)
+        if candidate.text == text or (ids := evidence(candidate)) is None or not ids <= removable
     ]
-    if not remaining or len(remaining) == len(candidates):
+    if len(remaining) == len(candidates):
         return field
-    result = _rank(remaining)
-    if result.state == Status.CONFIRMED:
-        return FieldReview(Status.SUGGESTED, result.candidates)
-    return result
+    winners = {winner for winner, _ in effective}
+    if len({candidate.text for candidate in remaining}) == 1:
+        # Keep the evidence location of the preferred rule for identical values.
+        remaining = [candidate for candidate in remaining
+                     if winners & set(candidate.rule_ids)] or remaining[:1]
+    return _rank(remaining)
 
 
 def preserve_independent_evidence(field: FieldReview, previous: FieldReview) -> FieldReview:
@@ -613,6 +636,62 @@ def apply_line_defaults(
     ), review.notes)
 
 
+def _preferred_view(
+    views: list[list[dict[str, FieldReview]]], heuristics: list[dict[str, FieldReview]],
+    preferences: dict[str, set[tuple[str, str]]],
+) -> list[dict[str, FieldReview]] | None:
+    """Choose one table view only if explicit choices rank it above every disagreeing table."""
+    comparisons = {pair for key in LINE for pair in preferences.get(key, set())}
+    if not comparisons or not views:
+        return None
+
+    def ids(view: list[dict[str, FieldReview]]) -> set[str] | None:
+        result: set[str] = set()
+        for line in view:
+            for field in line.values():
+                for candidate in field.candidates:
+                    support = evidence(candidate)
+                    if support is None:
+                        return None
+                    result |= support
+        return result
+
+    def agrees(left: list[dict[str, FieldReview]], right: list[dict[str, FieldReview]]) -> bool:
+        return len(left) == len(right) and all(
+            not a[key].candidates or not b[key].candidates
+            or not {c.text for c in a[key].candidates}.isdisjoint(c.text for c in b[key].candidates)
+            for a, b in zip(left, right, strict=True) for key in LINE if key in a and key in b
+        )
+
+    competitors = [*views, *([heuristics] if heuristics else [])]
+    if all(agrees(competitors[0], other) for other in competitors[1:]):
+        return None
+    chosen = []
+    for index, view in enumerate(views):
+        winners = ids(view)
+        if not winners:
+            continue
+        for other in competitors[:index] + competitors[index + 1:]:
+            if agrees(view, other):
+                continue
+            losers = ids(other)
+            if not losers or any(
+                (loser, winner) in comparisons for loser in losers for winner in winners
+            ) or not all(
+                any((winner, loser) in comparisons for winner in winners) for loser in losers
+            ):
+                break
+        else:
+            chosen.append(view)
+    if not chosen or not all(agrees(chosen[0], other) for other in chosen[1:]):
+        return None
+    return [
+        {key: _rank(c for view in chosen for c in view[index].get(key, FieldReview(Status.MISSING)).candidates)
+         for key in LINE}
+        for index in range(len(chosen[0]))
+    ]
+
+
 def proposals(
     rows: tuple[Row, ...], learned: Iterable[Mapping] = (), imported: Mapping | None = None,
     preferences: dict[str, set[tuple[str, str]]] | None = None,
@@ -721,6 +800,10 @@ def proposals(
             layouts.append(layout)
             line_views.append(view)
     lines = line_views[0] if line_views else heuristics
+    preferences = preferences or {}
+    resolved = _preferred_view(line_views, heuristics, preferences)
+    if resolved is not None:
+        lines, line_views, heuristics = resolved, [resolved], []
     def line_values(view: list[dict[str, FieldReview]]) -> list:
         return [[(key, tuple(c.text for c in field.candidates))
                  for key, field in sorted(line.items())] for line in view]

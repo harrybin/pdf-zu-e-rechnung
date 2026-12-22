@@ -9,6 +9,7 @@ from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 from facturx import generate_cii_xml
 from lxml import etree
@@ -18,6 +19,7 @@ from .invoice import PROFILE_ID, Invoice, InvoiceError
 
 SVRL = "{http://purl.oclc.org/dsdl/svrl}"
 CII_ROOT = "{urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100}CrossIndustryInvoice"
+_SAXON_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -203,7 +205,7 @@ class XmlValidator:
                 asset, pinned = assets[key]
                 trusted[key] = Path(directory) / asset.name
                 trusted[key].write_bytes(pinned)
-            with PySaxonProcessor(license=False) as processor:
+            with _SAXON_LOCK, PySaxonProcessor(license=False) as processor:
                 processor.set_configuration_property("http://saxon.sf.net/feature/allowedProtocols", "file")
                 processor.set_configuration_property("http://saxon.sf.net/feature/allow-external-functions", "false")
                 profile = _schematron(processor, data, trusted["profile"], "Profil-Schematron")

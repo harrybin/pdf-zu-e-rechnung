@@ -28,8 +28,8 @@ jobs:
         run: uv sync --locked --group build
       - name: Lint
         run: uv run --offline --locked ruff check src tests scripts
-      - name: Run non-UI tests
-        run: uv run --offline --locked pytest -q -m "not ui and not norm"
+      - name: Run unit and headless Qt tests
+        run: uv run --offline --locked pytest -q -m "not norm"
       - name: Install pinned public XML validation assets
         run: uv run --offline --locked python scripts/install_validation.py
       - name: Run XML normative gates
@@ -94,13 +94,7 @@ jobs:
         with:
           version: "0.9.3"
       - run: uv sync --locked
-      - name: Run UI tests in isolated processes
-        shell: pwsh
-        run: |
-          $tests = @(uv run --offline --locked pytest --collect-only -q -m "ui and not norm" |
-            Where-Object { $_ -match '^tests[\\/].+::' })
-          if ($LASTEXITCODE -ne 0 -or $tests.Count -eq 0) { throw "UI test collection failed or found no tests" }
-          foreach ($test in $tests) {
-            uv run --offline --locked pytest -q $test
-            if ($LASTEXITCODE -ne 0) { throw "UI test failed: $test" }
-          }
+      - name: Run current Qt layout and import on native Windows
+        env:
+          QT_QPA_PLATFORM: windows
+        run: uv run --offline --locked pytest -q tests/test_qt_desktop.py -k "main_actions or batch_import or dropped_pdf"

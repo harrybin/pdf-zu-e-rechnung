@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from e_rechnung.desktop import _runtime, _set_windows_app_id
+from e_rechnung.runtime import runtime, set_windows_app_id
 
 
 def test_packaged_icon_and_relief():
@@ -30,10 +30,10 @@ def test_frozen_resources_are_independent_of_working_directory(monkeypatch, tmp_
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
     monkeypatch.chdir(tmp_path)
-    assert _runtime() == resources
+    assert runtime() == resources
     override = tmp_path / "custom"
     monkeypatch.setenv("ERECHNUNG_RESOURCES", str(override))
-    assert _runtime() == override
+    assert runtime() == override
 
 
 def test_frozen_verapdf_discovery_uses_the_bundled_runtime(monkeypatch, tmp_path):
@@ -61,13 +61,13 @@ def test_frozen_verapdf_discovery_uses_the_bundled_runtime(monkeypatch, tmp_path
     monkeypatch.delenv("ERECHNUNG_ICC", raising=False)
     monkeypatch.setenv("ERECHNUNG_JAVA", str(java))
     monkeypatch.chdir(tmp_path)
-    assert pdf.PdfTools.discover(_runtime()).verapdf == jar
+    assert pdf.PdfTools.discover(runtime()).verapdf == jar
     jar.write_bytes(b"modified synthetic validator")
     with pytest.raises(InvoiceError, match="SHA-256"):
-        pdf.PdfTools.discover(_runtime())
+        pdf.PdfTools.discover(runtime())
     jar.unlink()
     with pytest.raises(InvoiceError, match="erneut installieren.*Handbuch"):
-        pdf.PdfTools.discover(_runtime())
+        pdf.PdfTools.discover(runtime())
 
 
 def test_packaging_rejects_modified_validation_asset(monkeypatch, tmp_path):
@@ -93,6 +93,6 @@ def test_windows_app_id_is_registered_and_failure_is_reported(monkeypatch, caplo
     monkeypatch.setattr(ctypes, "WinDLL", lambda _name: SimpleNamespace(
         SetCurrentProcessExplicitAppUserModelID=set_app_id,
     ))
-    _set_windows_app_id()
+    set_windows_app_id()
     assert seen == ["harrybin.pdf_zu_e_rechnung.desktop"]
     assert "Windows-Anwendungskennung konnte nicht gesetzt werden." in caplog.text

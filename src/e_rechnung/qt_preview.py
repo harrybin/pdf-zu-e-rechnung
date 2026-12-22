@@ -25,6 +25,7 @@ from pypdf import PdfReader
 from PySide6.QtCore import QEvent, QObject, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QGraphicsScene,
     QGraphicsView,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -41,7 +43,9 @@ from PySide6.QtWidgets import (
 
 from .extract import Box, Row
 from .invoice import HEADER, LINE, InvoiceError
-from .pdf import MAX_PAGES, MAX_PDF_BYTES, PdfSource, local_directory, preview_page, preview_pair
+from .pdf import (
+    MAX_PAGES, MAX_PDF_BYTES, PdfSource, VisualReviewResult, local_directory, preview_page, preview_pair,
+)
 
 ZOOM_LEVELS = (1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0)
 MAX_PREVIEW_PIXELS = 12_000_000
@@ -719,7 +723,7 @@ class QtFidelityDialog(QDialog):
 
     def __init__(
         self, before: Path, after: Path, pages: int, parent: QWidget | None = None,
-        *, cancel: Event | None = None,
+        *, cancel: Event | None = None, text_mismatch_pages: tuple[int, ...] = (),
     ):
         super().__init__(parent)
         try:
@@ -734,9 +738,32 @@ class QtFidelityDialog(QDialog):
         self.loading = False
         self.cancel = cancel
         self.pair_items = []
+        self.text_exclusion_checks: dict[int, QCheckBox] = {}
         self.setWindowTitle("Visueller Abgleich - Original (links) / Ausgabedatei (rechts)")
         self.resize(1140, 820)
         layout = QVBoxLayout(self)
+        self.text_mismatch_warning = None
+        if text_mismatch_pages:
+            self.text_mismatch_warning = QLabel(
+                "Der automatische Textvergleich hat auf den aufgeführten Seiten Abweichungen erkannt. "
+                "Prüfen Sie alle Seiten sorgfältig. Optional können Sie diese Textvergleiche "
+                "für dieses PDF künftig auslassen; der Bildvergleich bleibt aktiv."
+            )
+            self.text_mismatch_warning.setWordWrap(True)
+            layout.addWidget(self.text_mismatch_warning)
+            choices = QWidget()
+            choices_layout = QVBoxLayout(choices)
+            choices_layout.setContentsMargins(0, 0, 0, 0)
+            for page in text_mismatch_pages:
+                check = QCheckBox(f"Textvergleich für Seite {page} dieses PDFs künftig auslassen")
+                choices_layout.addWidget(check)
+                self.text_exclusion_checks[page] = check
+            exclusions = QScrollArea()
+            exclusions.setWidgetResizable(True)
+            exclusions.setMinimumHeight(min(32 * len(text_mismatch_pages), 80))
+            exclusions.setMaximumHeight(min(32 * len(text_mismatch_pages), 120))
+            exclusions.setWidget(choices)
+            layout.addWidget(exclusions)
         bar = QHBoxLayout()
         layout.addLayout(bar)
         self.previous_button = _button("Zur\u00fcck", lambda: self.set_page(self.page - 1), bar)
@@ -847,20 +874,26 @@ class QtFidelityDialog(QDialog):
 
 def confirm_pdf_fidelity(
     before: Path, after: Path, pages: int, parent: QWidget | None = None,
-    *, cancel: Event | None = None,
-) -> bool:
-    """Return True only after explicit page review and final approval; close/error/cancel is False.
+    *, cancel: Event | None = None, text_mismatch_pages: tuple[int, ...] = (),
+) -> VisualReviewResult:
+    """Return an explicit page review decision; close/error/cancel never approves.
 
     Generated PDFs may contain the expected XML attachment. This visual gate does
     not replace independent XML, PDF/A, attachment or automated fidelity checks.
     """
     if cancel is not None and cancel.is_set():
-        return False
+        return VisualReviewResult(False)
     try:
-        dialog = QtFidelityDialog(before, after, pages, parent, cancel=cancel)
+        dialog = QtFidelityDialog(
+            before, after, pages, parent, cancel=cancel, text_mismatch_pages=text_mismatch_pages,
+        )
         try:
-            return dialog.exec() == QDialog.DialogCode.Accepted
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            ignored = tuple(
+                page for page, check in dialog.text_exclusion_checks.items() if check.isChecked()
+            )
+            return VisualReviewResult(accepted, ignored if accepted else ())
         finally:
             dialog.deleteLater()
     except Exception:
-        return False
+        return VisualReviewResult(False)

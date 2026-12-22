@@ -20,7 +20,7 @@ from threading import Lock
 import pypdfium2 as pdfium
 import pdfplumber
 from facturx import generate_from_file
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 from pdfminer.pdfparser import PDFSyntaxError
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
@@ -34,7 +34,22 @@ PDF_TOOL_TIMEOUT = 60
 MAX_RENDER_PIXELS = 18_000_000
 _PDFIUM = Lock()
 Progress = Callable[[str], None]
-VisualReview = Callable[[Path, Path, int], bool]
+
+
+@dataclass(frozen=True)
+class PdfComparison:
+    verdict: str
+    pages: int
+    text_mismatch_pages: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class VisualReviewResult:
+    approved: bool
+    ignore_text_pages: tuple[int, ...] = ()
+
+
+VisualReview = Callable[[Path, Path, int, tuple[int, ...]], VisualReviewResult]
 
 
 class OutputExists(InvoiceError):
@@ -89,6 +104,81 @@ def _output_registry(work: Path) -> Path:
 
 def _output_key(path: Path) -> str:
     return sha256(str(path.absolute()).casefold().encode("utf-8")).hexdigest()
+
+
+def _fidelity_settings(work: Path) -> Path:
+    directory = local_directory(work)
+    path = directory / "fidelity-settings.sqlite"
+    if path.is_symlink() or path.exists() and (
+        path.stat().st_nlink != 1 or getattr(path.lstat(), "st_file_attributes", 0) & 0x400
+    ):
+        raise InvoiceError("Die Einstellungen für den Seitenvergleich sind umgeleitet.")
+    return path
+
+
+def _fidelity_source_key(path: Path, digest: str) -> str:
+    identity = f"{path.absolute()}\\0{digest}".casefold().encode("utf-8")
+    return sha256(identity).hexdigest()
+
+
+def ignored_text_pages(path: Path, digest: str, work: Path) -> tuple[int, ...]:
+    """Return user-confirmed text-comparison exclusions for this exact PDF source."""
+    try:
+        database = _fidelity_settings(work)
+        if not database.exists():
+            return ()
+        with closing(sqlite3.connect(database, timeout=3)) as connection, connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS ignored_text_pages "
+                "(source_key TEXT NOT NULL, page INTEGER NOT NULL CHECK (page BETWEEN 1 AND 100), "
+                "PRIMARY KEY (source_key, page))"
+            )
+            rows = connection.execute(
+                "SELECT page FROM ignored_text_pages WHERE source_key=? ORDER BY page",
+                (_fidelity_source_key(path, digest),),
+            ).fetchall()
+        pages = tuple(row[0] for row in rows)
+        if any(type(page) is not int or not 1 <= page <= MAX_PAGES for page in pages):
+            raise InvoiceError("Einstellungen für den Seitenvergleich enthalten ungültige Seiten.")
+        return pages
+    except InvoiceError:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        raise InvoiceError("Einstellungen für den Seitenvergleich konnten nicht gelesen werden.") from exc
+
+
+def save_ignored_text_pages(path: Path, digest: str, pages: tuple[int, ...], work: Path) -> None:
+    """Persist only page exclusions explicitly selected during a successful visual review."""
+    if any(type(page) is not int or not 1 <= page <= MAX_PAGES for page in pages):
+        raise InvoiceError("Einstellungen für den Seitenvergleich enthalten ungültige Seiten.")
+    try:
+        with closing(sqlite3.connect(_fidelity_settings(work), timeout=3)) as connection, connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS ignored_text_pages "
+                "(source_key TEXT NOT NULL, page INTEGER NOT NULL CHECK (page BETWEEN 1 AND 100), "
+                "PRIMARY KEY (source_key, page))"
+            )
+            connection.executemany(
+                "INSERT OR IGNORE INTO ignored_text_pages VALUES (?, ?)",
+                [(_fidelity_source_key(path, digest), page) for page in pages],
+            )
+    except (OSError, sqlite3.Error) as exc:
+        raise InvoiceError("Einstellungen für den Seitenvergleich konnten nicht gespeichert werden.") from exc
+
+
+def clear_ignored_text_pages(path: Path, digest: str, work: Path) -> None:
+    """Restore all-page text comparison for one unchanged source PDF."""
+    try:
+        database = _fidelity_settings(work)
+        if not database.exists():
+            return
+        with closing(sqlite3.connect(database, timeout=3)) as connection, connection:
+            connection.execute(
+                "DELETE FROM ignored_text_pages WHERE source_key=?",
+                (_fidelity_source_key(path, digest),),
+            )
+    except (OSError, sqlite3.Error) as exc:
+        raise InvoiceError("Einstellungen für den Seitenvergleich konnten nicht gelöscht werden.") from exc
 
 
 def registered_output(target: Path, work: Path, protected: tuple[Path, ...] = ()) -> ExistingOutput | None:
@@ -471,7 +561,7 @@ def _convert(source: Path, tools: PdfTools) -> Path:
         raise InvoiceError("Lokales ICC oder Konverter-Arbeitsdatei nicht lesbar.") from exc
     result = _run([
         str(tools.ghostscript), "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dPDFSTOPONERROR",
-        "-sDEVICE=pdfwrite", "-dPDFA=3", "-dPDFACompatibilityPolicy=2",
+        "-sDEVICE=pdfwrite", "-dPDFA=3", "-dPDFACompatibilityPolicy=1",
         "-sColorConversionStrategy=RGB", "-dEmbedAllFonts=true", "-dAutoRotatePages=/None",
         "--permit-file-read=./profile.icc", "-sOutputFile=basis.pdf",
         "-f", "pdfa.ps", source.name,
@@ -528,37 +618,60 @@ def _pages(path: Path) -> Iterator[tuple[str, Image.Image]]:
                         yield normalized, image
 
 
-def _compare_images(first: Image.Image, second: Image.Image) -> str:
-    if first.size != second.size or first.mode != "RGB" or second.mode != "RGB":
-        return "abweichend"
-    with ImageChops.difference(first, second) as difference:
-        extrema = difference.getextrema()
-        if not any(high for _, high in extrema):
-            return "gleich"
-        if any(high > 96 for _, high in extrema):
-            return "abweichend"
-        histogram = difference.histogram()
-    channels = first.width * first.height * 3
+def _within_image_tolerance(difference: Image.Image, peak: int) -> bool:
+    if peak > 96:
+        return False
+    histogram = difference.histogram()
+    channels = difference.width * difference.height * 3
     changed = sum(sum(histogram[offset + 2:offset + 256]) for offset in (0, 256, 512))
     magnitude = sum(
         (value - 1) * histogram[offset + value]
         for offset in (0, 256, 512) for value in range(2, 256)
     )
-    if changed * 200 > channels or magnitude * 2000 > channels * 255:
+    return changed * 200 <= channels and magnitude * 2000 <= channels * 255
+
+
+def _edge_residual(image: Image.Image, reference: Image.Image) -> Image.Image:
+    return ImageChops.lighter(
+        ImageChops.subtract(reference.filter(ImageFilter.MinFilter(5)), image),
+        ImageChops.subtract(image, reference.filter(ImageFilter.MaxFilter(5))),
+    )
+
+
+def _compare_images(first: Image.Image, second: Image.Image) -> str:
+    if first.size != second.size or first.mode != "RGB" or second.mode != "RGB":
         return "abweichend"
-    return "Bildtoleranz"
+    with closing(ImageChops.difference(first, second)) as difference:
+        peak = max(high for _, high in difference.getextrema())
+        if peak == 0:
+            return "gleich"
+        if _within_image_tolerance(difference, peak):
+            return "Bildtoleranz"
+    # A two-pixel neighborhood handles rasterized edges, not larger changes in local coverage.
+    with closing(ImageChops.difference(first.filter(ImageFilter.BoxBlur(2)),
+                                       second.filter(ImageFilter.BoxBlur(2)))) as averaged_difference:
+        if any(high > 96 for _, high in averaged_difference.getextrema()):
+            return "abweichend"
+    with closing(ImageChops.lighter(_edge_residual(first, second), _edge_residual(second, first))) as difference:
+        peak = max(high for _, high in difference.getextrema())
+        return "Bildtoleranz" if _within_image_tolerance(difference, peak) else "abweichend"
 
 
-def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tuple[str, int]:
+def _compare(
+    source: Path, final: Path, check_cancel: Callable[[], None],
+    ignored_text_pages: tuple[int, ...] = (),
+) -> PdfComparison:
     first, second = _pages(source), _pages(final)
     verdict, count = "gleich", 0
+    text_mismatch_pages = []
+    ignored_pages = frozenset(ignored_text_pages)
     try:
         with _PDFIUM:
             for old, new in zip(first, second, strict=True):
                 check_cancel()
                 count += 1
-                if old[0] != new[0]:
-                    raise InvoiceError(f"Inhaltstreue fehlgeschlagen: Text unterscheidet sich auf Seite {count}.")
+                if old[0] != new[0] and count not in ignored_pages:
+                    text_mismatch_pages.append(count)
                 comparison = _compare_images(old[1], new[1])
                 if comparison == "abweichend" or (comparison == "Bildtoleranz" and verdict == "gleich"):
                     verdict = comparison
@@ -570,7 +683,11 @@ def _compare(source: Path, final: Path, check_cancel: Callable[[], None]) -> tup
         with _PDFIUM:
             first.close()
             second.close()
-    return verdict, count
+    return PdfComparison(
+        "Textabweichung" if text_mismatch_pages else verdict,
+        count,
+        tuple(text_mismatch_pages),
+    )
 
 
 def preview_page(
@@ -747,12 +864,14 @@ def export(
 ) -> ExportResult:
     """Export CII explicitly, or publish a complete locally verified hybrid document."""
     check_cancel()
+    progress("Rechnungsdaten und XML werden geprüft…")
     original = source.unchanged()
     payload = cii_bytes(reconcile(draft))
     report = validator.validate(payload)
     progress("CII geprüft: Profil-XSD, Profil-Schematron und CEN")
     if xml_only:
         target = destination / f"{source.path.stem}.cii.xml"
+        progress("Geprüfte XML-Datei wird gespeichert…")
         target = _publish_output(payload, target, source, check_cancel, work_directory, choose_name)
         return ExportResult(target, report, None, "ungeprüft")
     if tools is None:
@@ -760,10 +879,12 @@ def export(
     with TemporaryDirectory(prefix=f"job-{os.getpid()}-", dir=local_directory(work_directory)) as temporary:
         original_path = Path(temporary) / "original.pdf"
         original_path.write_bytes(original)
+        progress("PDF/A wird vorbereitet…")
         base = original_path if pdfa_valid(original_path, tools) else _convert(original_path, tools)
         check_cancel()
         generated = original_path.with_name("unadjusted.pdf")
         final = original_path.with_name("hybrid.pdf")
+        progress("XML wird in das PDF eingebettet…")
         try:
             generate_from_file(str(base), payload, flavor="factur-x", level="en16931",
                                check_xsd=False, check_schematron=False, afrelationship="alternative",
@@ -772,27 +893,56 @@ def export(
             raise InvoiceError("Hybrid: CII konnte nicht eingebettet werden.") from exc
         _compatible_xmp(generated, final)
         verified = final.read_bytes()
+        progress("PDF/A und XML-Anhang werden geprüft…")
         check_attachment(final, payload)
         if not pdfa_valid(final, tools):
             progress("PDF/A-3b: fehlgeschlagen")
             raise InvoiceError("PDF/A-3b: Finale Datei hat die veraPDF-Prüfung nicht bestanden.")
         progress("PDF/A-3b: bestanden")
-        try:
-            comparison, pages = _compare(original_path, final, check_cancel)
-        except InvoiceError as exc:
-            if str(exc).startswith("Inhaltstreue fehlgeschlagen:"):
-                progress("Inhaltstreue: Text abweichend")
-            raise
-        if comparison not in {"gleich", "Bildtoleranz"} and (
-            review is None or not review(original_path, final, pages)
-        ):
-            progress("Inhaltstreue: Bild abweichend")
-            raise InvoiceError("Bild abweichend: Ohne visuellen Abgleich kein Hybridexport.")
-        fidelity = "visuell bestätigt" if comparison == "abweichend" else comparison
+        progress("Inhalt und Erscheinungsbild werden verglichen…")
+        comparison = _compare(
+            original_path, final, check_cancel,
+            ignored_text_pages(source.path, source.digest, work_directory),
+        )
+        text_mismatch_pages = comparison.text_mismatch_pages
+        needs_review = bool(text_mismatch_pages) or comparison.verdict not in {"gleich", "Bildtoleranz"}
+        if needs_review:
+            if text_mismatch_pages:
+                pages = ", ".join(map(str, text_mismatch_pages))
+                progress(f"Inhaltstreue: Textabweichung auf Seite(n) {pages} – visueller Abgleich erforderlich")
+            else:
+                progress("Inhaltstreue: Bildabweichung – visueller Abgleich erforderlich")
+        if needs_review:
+            decision = (
+                review(original_path, final, comparison.pages, text_mismatch_pages)
+                if review is not None else VisualReviewResult(False)
+            )
+            if not isinstance(decision, VisualReviewResult):
+                raise InvoiceError("Visueller Abgleich lieferte keine gültige Freigabe.")
+            if not decision.approved:
+                if text_mismatch_pages:
+                    raise InvoiceError(
+                        "Inhaltstreue fehlgeschlagen: Text unterscheidet sich; "
+                        "manueller Vergleich nicht freigegeben."
+                    )
+                raise InvoiceError("Bild abweichend: Ohne visuellen Abgleich kein Hybridexport.")
+            if decision.ignore_text_pages:
+                if not set(decision.ignore_text_pages) <= set(text_mismatch_pages):
+                    raise InvoiceError("Visueller Abgleich enthielt nicht gefundene Textabweichungsseiten.")
+                save_ignored_text_pages(
+                    source.path, source.digest, decision.ignore_text_pages, work_directory,
+                )
+        if text_mismatch_pages:
+            fidelity = "Textabweichung visuell bestätigt"
+        elif comparison.verdict == "abweichend":
+            fidelity = "visuell bestätigt"
+        else:
+            fidelity = comparison.verdict
         progress(f"Inhaltstreue: {fidelity}")
         if final.read_bytes() != verified:
             raise InvoiceError("Hybrid wurde nach der Prüfung verändert; nichts veröffentlicht.")
         target = destination / f"{source.path.stem}.zugferd.pdf"
+        progress("Geprüfte E-Rechnung wird gespeichert…")
         target = _publish_output(
             verified, target, source, check_cancel, work_directory, choose_name,
             track_pdf=True, protected=protected,

@@ -5,13 +5,15 @@ from copy import deepcopy
 from pathlib import Path
 from queue import Queue
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QMimeData, QPointF, QSettings, QTimer, Qt, QUrl
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QPointF, QSettings, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDropEvent, QPalette
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QInputDialog, QLineEdit, QMessageBox, QPushButton, QScrollArea,
     QStatusBar,
@@ -115,9 +117,12 @@ def test_main_actions_and_value_editor_remain_visible_above_fields(window, app, 
     assert window.assignment_stage.objectName() == "workflowAssignment"
     assert window.export_stage.objectName() == "workflowExport"
     bar = window.editor.action_bar
-    assignment_buttons = [*window.editor.common_buttons, window.editor.confirm_all_button]
+    assignment_buttons = [window.editor.confirm_all_button, *window.editor.common_buttons]
     assert all(button.isVisible() and bar.rect().contains(button.geometry())
                for button in assignment_buttons)
+    positions = [(button.y(), button.x()) for button in assignment_buttons]
+    assert positions == sorted(set(positions))
+    assert window.assignment_segment.x() - window.pdf_segment.geometry().right() - 1 >= 16
     assert window.open_button.isVisible()
     assert window.open_button.objectName() == "primaryAction"
     assert window.drop_hint.text() == "PDFs hier rein ziehen"
@@ -150,13 +155,26 @@ def test_export_stage_is_grey_and_bulk_button_is_double_width(window, app):
     previous_style = app.styleSheet()
     try:
         app.setStyleSheet(STYLE)
-        window.resize(1440, 700)
         window.show()
         app.processEvents()
         assert window.export_stage.palette().color(QPalette.ColorRole.Window).name() == "#686e78"
         button = window.editor.confirm_all_button
-        assert button.width() == 2 * QPushButton.sizeHint(button).width()
+        layout = window.editor.action_layout
+        single_width = QPushButton.sizeHint(button).width()
+        other_width = sum(action.sizeHint().width() + layout.spacing()
+                          for action in window.editor.common_buttons)
+        wide = other_width + 2 * single_width + 24
+        window.resize(wide + 650, 700)
+        window.splitter.setSizes([240, wide, 360])
+        app.processEvents()
+        assert button.text() == "Alle eindeutigen Vorschläge bestätigen"
+        assert button.width() == 2 * single_width
         assert window.editor.action_bar.rect().contains(button.geometry())
+        medium = other_width + single_width + 24
+        window.splitter.setSizes([240, medium, window.splitter.width() - 240 - medium])
+        app.processEvents()
+        assert single_width <= button.width() < 2 * single_width
+        assert button.y() == window.editor.common_buttons[0].y()
         window.resize(750, 700)
         app.processEvents()
         assert window.editor.action_bar.rect().contains(button.geometry())
@@ -456,6 +474,172 @@ def test_confirmed_preview_still_runs_export_gates(window, sample, draft, tmp_pa
     assert doc.draft.header["BT-2"].status == Status.CONFIRMED
     assert doc.state == State.APPROVABLE
     assert calls == [([(0, doc)], tmp_path, "tools", False)]
+
+
+def test_confirm_unique_confirms_each_selected_pdf_and_leaves_conflicts_open(
+    window, sample, draft, tmp_path, monkeypatch,
+):
+    first = load_document(window, sample, draft)
+    unselected, ambiguous = deepcopy(first), deepcopy(first)
+    unselected.path = tmp_path / "unselected.pdf"
+    ambiguous.path = tmp_path / "ambiguous.pdf"
+    ambiguous.review.header["BT-2"] = FieldReview(Status.SUGGESTED, (
+        Candidate("2026-11-06", Origin("label", 1), 1, "synthetic"),
+    ))
+    ambiguous.draft.header.pop("BT-1")
+    ambiguous.review.header["BT-1"] = FieldReview(Status.AMBIGUOUS, (
+        Candidate("SYN-A", Origin("label", 1), 1, "synthetic"),
+        Candidate("SYN-B", Origin("label", 1), 1, "synthetic"),
+    ))
+    unreadable = Document(tmp_path / "unreadable.pdf", state=State.FAILED)
+    window.documents.extend((unselected, ambiguous, unreadable))
+    window._refresh_documents(0)
+    window.listing.item(3).setSelected(True)
+    window.listing.item(2).setSelected(True)
+    window.listing.setCurrentRow(2, QItemSelectionModel.SelectionFlag.NoUpdate)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: pytest.fail("Extra approval dialog"))
+
+    window.editor.confirm_all_button.click()
+
+    assert first.draft.header["BT-2"] == Value("2026-11-05", Origin("label", 1), Status.CONFIRMED)
+    assert ambiguous.draft.header["BT-2"] == Value("2026-11-06", Origin("label", 1), Status.CONFIRMED)
+    assert "BT-2" not in unselected.draft.header
+    assert "BT-1" not in ambiguous.draft.header
+    assert [doc.state for doc in window.documents] == [
+        State.APPROVABLE, State.REVIEW, State.REVIEW, State.FAILED,
+    ]
+    assert window._selected_document_rows() == [0, 2, 3]
+    assert window.listing.currentRow() == 2 and window.editor.document is ambiguous
+    assert window.editor.toast.message.text() == (
+        "2 eindeutige Vorschläge in 2 Belegen bestätigt. 1 Beleg ohne lesbaren Text übersprungen."
+    )
+
+
+def test_save_selected_exports_only_ready_pdfs_in_multi_selection(window, sample, draft, tmp_path, monkeypatch):
+    first = load_document(window, sample, draft)
+    window.editor.confirm_unique()
+    for name in ("unselected", "needs-review", "also-ready"):
+        doc = deepcopy(first)
+        doc.path = tmp_path / f"{name}.pdf"
+        doc.path.write_bytes(sample.read_bytes())
+        doc.source, _ = PdfSource.open(doc.path)
+        if name == "needs-review":
+            doc.draft.header.pop("BT-2")
+            doc.refresh_readiness()
+        window.documents.append(doc)
+    window._refresh_documents(0)
+    window.show()
+    QApplication.processEvents()
+    for index in (2, 3):
+        point = window.listing.visualItemRect(window.listing.item(index)).center()
+        QTest.mouseClick(window.listing.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier,
+                         point)
+    window._refresh_documents()
+    assert window.listing.currentRow() == 3
+    assert sorted(index.row() for index in window.listing.selectedIndexes()) == [0, 2, 3]
+
+    exported, summaries, folders = [], [], []
+
+    def fake_export(source, _draft, destination, _validator, **kwargs):
+        assert destination == tmp_path
+        assert kwargs["review"] is None and kwargs["choose_name"] is None
+        exported.append(source.path.name)
+        return SimpleNamespace(
+            path=destination / f"{source.path.stem}.zugferd.pdf",
+            xml=SimpleNamespace(
+                profile_warnings=("PEPPOL-EN16931-R008",) if source.path == sample else (), cen_warnings=(),
+            ),
+        )
+
+    monkeypatch.setattr("e_rechnung.qt_export.export", fake_export)
+    monkeypatch.setattr("e_rechnung.qt_review.SavePreviewDialog", lambda *_: pytest.fail("Single-file preview"))
+    monkeypatch.setattr("e_rechnung.qt_review.approve_batch", lambda *_: pytest.fail("Extra approval dialog"))
+    monkeypatch.setattr(PdfTools, "discover", lambda _path: "tools")
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: folders.append(True) or str(tmp_path))
+    monkeypatch.setattr(window, "_run", lambda task: task())
+    monkeypatch.setattr(QMessageBox, "exec", lambda dialog: summaries.append((dialog.text(), dialog.detailedText())))
+
+    window.save_button.click()
+    window._drain()
+
+    assert sorted(exported) == sorted([sample.name, "also-ready.pdf"])
+    assert folders == [True]
+    assert [doc.state for doc in window.documents] == [
+        State.EXPORTED, State.APPROVABLE, State.REVIEW, State.EXPORTED,
+    ]
+    assert len(summaries) == 1
+    heading, details = summaries[0]
+    assert "1 übersprungen" in heading and "needs-review.pdf" in details
+    assert "PEPPOL-EN16931-R008" in details and first.xml == "bestanden mit Warnungen"
+    assert window.export_progress.isHidden()
+    assert window.export_progress.bar.maximum() == window.export_progress.bar.value() == 2
+
+
+def test_pdf_import_shows_busy_then_clears_progress(window, sample, monkeypatch):
+    tasks = []
+    monkeypatch.setattr(window, "_run", tasks.append)
+    window.load_paths((sample,))
+    assert not window.import_progress.isHidden()
+    assert window.import_progress.bar.maximum() == 0
+    assert "PDF wird eingelesen" in window.import_progress.message.text()
+    tasks[0]()
+    window._drain()
+    assert window.import_progress.bar.value() == 1
+    window._finished()
+    assert window.import_progress.isHidden()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_batch_import_animates_until_finished_and_selects_all_on_completion(
+    window, sample, tmp_path, monkeypatch, cancel,
+):
+    second = tmp_path / "synthetic-second.pdf"
+    second.write_bytes(sample.read_bytes())
+    start, first_reported, finish = Event(), Event(), Event()
+
+    def inspect_in_stages(documents, learned, canceled, notify, imports, preferences):
+        assert start.wait(5)
+        inspect_batch(documents[:1], learned, canceled, notify, imports, preferences)
+        first_reported.set()
+        assert finish.wait(5)
+        inspect_batch(
+            documents[1:], learned, canceled, lambda index, doc: notify(index + 1, doc),
+            imports, preferences,
+        )
+
+    monkeypatch.setattr("e_rechnung.qt_desktop.inspect_batch", inspect_in_stages)
+    window.show()
+    assert not window.select_all_button.isEnabled()
+    window.load_paths((sample, second))
+    worker = window.worker
+    assert worker is not None
+    try:
+        progress = window.import_progress
+        assert progress.isVisible() and progress.bar.maximum() == 0
+        assert progress.message.text().startswith("Datei 1 von 2:")
+        assert not window.select_all_button.isEnabled()
+        start.set()
+        assert first_reported.wait(5)
+        window._drain()
+        assert progress.isVisible() and progress.bar.maximum() == 0
+        assert progress.message.text().startswith("Datei 2 von 2:")
+        assert window.preview.source is None
+        if cancel:
+            window.cancel_button.click()
+    finally:
+        start.set()
+        finish.set()
+        worker.join(6)
+        window._drain()
+
+    assert window.worker is None and window.import_progress.isHidden()
+    assert window.select_all_button.isEnabled()
+    assert window.listing.currentRow() == 0 and window.preview.source == window.documents[0].source
+    assert window._selected_document_rows() == ([0] if cancel else [0, 1])
+    window.listing.setCurrentRow(1, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+    window.select_all_button.click()
+    assert window._selected_document_rows() == [0, 1]
+    assert window.listing.currentRow() == 1
 
 
 def test_failed_preview_cannot_be_confirmed(window, sample, draft, monkeypatch):

@@ -13,10 +13,11 @@ from reportlab.pdfgen import canvas
 
 from e_rechnung.batch import Document, chosen, inspect_batch
 from e_rechnung.extract import (
-    Candidate, FieldReview, Review, Row, Word, apply_line_defaults, geometry, improves_rule, learn,
-    learn_defaults, learn_selected, map_region, proposals, rule_gaps,
+    LABEL_EVIDENCE, Candidate, FieldReview, Review, Row, Word, _preferred, _preferred_view,
+    apply_line_defaults, geometry, improves_rule, learn, learn_defaults, learn_selected, map_region,
+    proposals, rule_gaps,
 )
-from e_rechnung.invoice import Draft, InvoiceError, Origin, Status, Value
+from e_rechnung.invoice import LINE, Draft, InvoiceError, Origin, Status, Value
 from e_rechnung.mappings import (
     MAX_MAPPING_BYTES, RuleStore, import_bundle, mapping_bundle, mapping_bytes, parse_mapping,
 )
@@ -37,7 +38,7 @@ def test_exchange_bundle_roundtrip_stages_rules_without_trusting_them(tmp_path):
     assert store.pending() == []
 
 
-def test_rule_preference_is_field_scoped_persistent_and_unconfirmed(conflicting_rules, tmp_path):
+def test_rule_preference_is_field_scoped_persistent_and_reproduces_choice(conflicting_rules, tmp_path):
     rows, first, second = conflicting_rules
     store = RuleStore(tmp_path / "rules.sqlite")
     first_id, second_id = store.remember(first), store.remember(second)
@@ -45,7 +46,7 @@ def test_rule_preference_is_field_scoped_persistent_and_unconfirmed(conflicting_
     store.prefer("BT-1", first_id, {second_id})
     preferences = RuleStore(store.path).preferences()
     review = proposals(rows, [first, second], preferences=preferences)
-    assert review.header["BT-1"].state == Status.SUGGESTED
+    assert review.header["BT-1"].state == Status.CONFIRMED
     assert review.header["BT-1"].candidates[0].text == "PREFIX SYN-1"
     assert review.header["BT-10"].state == Status.AMBIGUOUS
     assert b"SYN-1" not in store.path.read_bytes()
@@ -68,7 +69,8 @@ def test_preference_does_not_hide_new_rule_or_internal_ambiguity(conflicting_rul
         "PREFIX SYN-1", "PREFIX"
     }
     duplicated = (*rows, replace(rows[1], words=tuple(
-        replace(word, box=(word.box[0], .16, word.box[2], .18)) for word in rows[1].words
+        replace(word, text=word.text.replace("SYN-1", "SYN-2"),
+                box=(word.box[0], .16, word.box[2], .18)) for word in rows[1].words
     )))
     broad = deepcopy(first)
     broad["fields"]["BT-1"]["box"] = [.01, .1, .5, .19]
@@ -77,6 +79,67 @@ def test_preference_does_not_hide_new_rule_or_internal_ambiguity(conflicting_rul
     assert proposals(duplicated, [broad, second], preferences=store.preferences()).header[
         "BT-1"
     ].state == Status.AMBIGUOUS
+
+
+def test_agreeing_rules_and_preferences_resolve_identical_values(conflicting_rules, tmp_path):
+    rows, first, second = conflicting_rules
+    repeated = (*rows, replace(rows[1], words=tuple(
+        replace(word, box=(word.box[0], .16, word.box[2], .18)) for word in rows[1].words
+    )))
+    broad = deepcopy(first)
+    broad["fields"]["BT-1"]["box"] = [.01, .1, .5, .19]
+    field = proposals(repeated, [broad]).header["BT-1"]
+    assert field.state == Status.SUGGESTED and len(field.candidates) == 1
+    store = RuleStore(tmp_path / "rules.sqlite")
+    broad_id, second_id = store.remember(broad), store.remember(second)
+    store.prefer("BT-1", broad_id, {second_id})
+    field = proposals(repeated, [broad, second], preferences=store.preferences()).header["BT-1"]
+    assert field.state == Status.SUGGESTED
+    assert [candidate.text for candidate in field.candidates] == ["PREFIX SYN-1"]
+
+
+def test_label_evidence_is_only_overruled_by_an_explicit_choice(conflicting_rules, tmp_path):
+    rows, first, _second = conflicting_rules
+    label = Candidate("OTHER", Origin("label", 1, (.0, .3, .1, .32)), 2, "Literal")
+    rule = Candidate("PREFIX SYN-1", Origin("learned", 1, rows[1].box), 5, "Regel",
+                     rule_ids=("a" * 64,))
+    ai = replace(label, text="AI", source=Origin("ai"))
+    field = FieldReview(Status.AMBIGUOUS, (rule, label))
+    assert _preferred(field, set()).state == Status.AMBIGUOUS
+    resolved = _preferred(field, {("a" * 64, LABEL_EVIDENCE)})
+    assert [candidate.text for candidate in resolved.candidates] == ["PREFIX SYN-1"]
+    kept = _preferred(FieldReview(Status.AMBIGUOUS, (rule, label, ai)), {("a" * 64, LABEL_EVIDENCE)})
+    assert {candidate.text for candidate in kept.candidates} == {"PREFIX SYN-1", "AI"}
+
+
+def test_explicit_line_choice_selects_one_table_over_a_disagreeing_table():
+    def view(rule: str, *values: str) -> list[dict[str, FieldReview]]:
+        return [{key: FieldReview(Status.CONFIRMED, (Candidate(
+            text, Origin("learned", 1, (.1, .1 * n, .2, .1 * n + .05)), 5, "Regel", rule_ids=(rule,),
+        ),)) if key == "BT-153" else FieldReview(Status.MISSING) for key in LINE}
+            for n, text in enumerate(values, 1)]
+
+    winner, twin, loser = "a" * 64, "b" * 64, "c" * 64
+    views = [view(winner, "A", "B", "C"), view(loser, "X", "Y"), view(twin, "A", "B", "C")]
+    assert _preferred_view(views, [], {}) is None
+    assert _preferred_view(views, [], {"BT-153": {(loser, winner)}}) is None
+    lines = _preferred_view(views, [], {"BT-153": {(winner, loser)}})
+    assert [line["BT-153"].candidates[0].text for line in lines] == ["A", "B", "C"]
+    lines = _preferred_view(views, [], {"BT-153": {(winner, loser), (twin, loser)}})
+    assert set(lines[0]["BT-153"].candidates[0].rule_ids) == {winner, twin}
+
+
+def test_rule_revision_keeps_its_explicit_priority(conflicting_rules, tmp_path):
+    _rows, first, second = conflicting_rules
+    store = RuleStore(tmp_path / "rules.sqlite")
+    first_id, second_id = store.remember(first), store.remember(second)
+    store.prefer("BT-1", first_id, {second_id})
+    revised = deepcopy(first)
+    revised["fields"]["BT-1"]["box"] = [.01, .1, .5, .16]
+    revised_id = store.remember(revised, replace=first_id)
+    assert store.preferences() == {"BT-1": {(revised_id, second_id)}}
+    store.remove(second_id)
+    assert store.preferences() == {}
 
 
 def test_imported_preference_remains_untrusted(conflicting_rules, tmp_path):
@@ -105,7 +168,7 @@ def test_priorities_do_not_infer_uncompared_rule_order(conflicting_rules, tmp_pa
     assert {candidate.text for candidate in field.candidates} == {"PREFIX", "SYN-1"}
 
 
-def test_batch_reuses_saved_priority_without_confirming_value(
+def test_batch_reload_reproduces_saved_priority_as_confirmed_value(
     sample, conflicting_rules, tmp_path, monkeypatch
 ):
     rows, first, second = conflicting_rules
@@ -118,9 +181,10 @@ def test_batch_reuses_saved_priority_without_confirming_value(
         [doc], [first, second], Event(), lambda *_args: None,
         preferences=RuleStore(store.path).preferences(),
     )
-    assert doc.review.header["BT-1"].state == Status.SUGGESTED
+    assert doc.review.header["BT-1"].state == Status.CONFIRMED
     assert doc.review.header["BT-10"].state == Status.AMBIGUOUS
-    assert "BT-1" not in doc.draft.header
+    assert doc.draft.header["BT-1"].text == "PREFIX SYN-1"
+    assert "BT-10" not in doc.draft.header
 
 
 @pytest.mark.parametrize("name,content", [

@@ -4,9 +4,10 @@ import os
 import subprocess
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen import canvas
 
@@ -14,10 +15,10 @@ from e_rechnung.cii import XmlValidator, cii_bytes
 from e_rechnung.invoice import InvoiceError, reconcile
 from e_rechnung.extract import geometry
 from e_rechnung.pdf import (
-    OutputNameCanceled, OutputOverwrite, PdfSource, PdfTools, _compare, _compare_images, _compatible_xmp,
-    _publish_output,
-    alternate_output_target, check_attachment, existing_output, export, pdfa_valid, preview_page, publish,
-    recover_work,
+    OutputNameCanceled, OutputOverwrite, PdfComparison, PdfSource, PdfTools, VisualReviewResult,
+    _compare, _compare_images, _compatible_xmp, _convert, _publish_output, alternate_output_target,
+    check_attachment, clear_ignored_text_pages, existing_output, export, ignored_text_pages,
+    pdfa_valid, preview_page, publish, recover_work, save_ignored_text_pages,
 )
 
 RUNTIME = Path(os.environ.get("ERECHNUNG_RESOURCES", ".runtime")).resolve()
@@ -57,9 +58,85 @@ def test_fidelity_text_comparison_ignores_pdf_content_stream_order(tmp_path):
     write_pdf(reordered, reversed(rows))
     write_pdf(changed, (*rows[:-1], (380, 660, "Tax 20.00")))
 
-    assert _compare(original, reordered, lambda: None) == ("gleich", 1)
-    with pytest.raises(InvoiceError, match="Text unterscheidet sich"):
-        _compare(original, changed, lambda: None)
+    assert _compare(original, reordered, lambda: None) == PdfComparison("gleich", 1)
+    assert _compare(original, changed, lambda: None) == PdfComparison("Textabweichung", 1, (1,))
+    assert _compare(original, changed, lambda: None, (1,)) == PdfComparison("abweichend", 1)
+
+
+def test_text_comparison_exclusions_are_per_source_and_resettable(sample, tmp_path):
+    source, _ = PdfSource.open(sample)
+    assert ignored_text_pages(source.path, source.digest, tmp_path) == ()
+    save_ignored_text_pages(source.path, source.digest, (11, 12), tmp_path)
+    assert ignored_text_pages(source.path, source.digest, tmp_path) == (11, 12)
+    assert ignored_text_pages(source.path, "different-content", tmp_path) == ()
+    clear_ignored_text_pages(source.path, source.digest, tmp_path)
+    assert ignored_text_pages(source.path, source.digest, tmp_path) == ()
+
+
+def test_text_mismatch_requires_and_records_manual_visual_approval(draft, sample, tmp_path, monkeypatch):
+    source, _ = PdfSource.open(sample)
+    validator = SimpleNamespace(
+        validate=lambda _payload: SimpleNamespace(profile_warnings=(), cen_warnings=()),
+    )
+    tools = object()
+
+    def generate(_source, _payload, *, output_pdf_file, **_kwargs):
+        Path(output_pdf_file).write_bytes(sample.read_bytes())
+
+    monkeypatch.setattr("e_rechnung.pdf.pdfa_valid", lambda *_: True)
+    monkeypatch.setattr("e_rechnung.pdf.generate_from_file", generate)
+    monkeypatch.setattr(
+        "e_rechnung.pdf._compatible_xmp",
+        lambda source_path, destination: destination.write_bytes(source_path.read_bytes()),
+    )
+    monkeypatch.setattr("e_rechnung.pdf.check_attachment", lambda *_: None)
+    def compare(_before, _after, _check_cancel, ignored_pages=()):
+        return (
+            PdfComparison("gleich", 1) if 1 in ignored_pages
+            else PdfComparison("Textabweichung", 1, (1,))
+        )
+
+    monkeypatch.setattr("e_rechnung.pdf._compare", compare)
+
+    reviews = []
+
+    def approve(_before, _after, pages, text_mismatch_pages):
+        reviews.append((pages, text_mismatch_pages))
+        return VisualReviewResult(True, text_mismatch_pages)
+
+    output = tmp_path / "approved"
+    output.mkdir()
+    result = export(
+        source, draft, output, validator, tools=tools, xml_only=False,
+        work_directory=tmp_path, check_cancel=lambda: None, progress=lambda _: None, review=approve,
+    )
+    assert reviews == [(1, (1,))]
+    assert result.fidelity == "Textabweichung visuell bestätigt"
+    assert result.path.is_file()
+    assert ignored_text_pages(source.path, source.digest, tmp_path) == (1,)
+
+    next_output = tmp_path / "next-export"
+    next_output.mkdir()
+    next_result = export(
+        source, draft, next_output, validator, tools=tools, xml_only=False,
+        work_directory=tmp_path, check_cancel=lambda: None, progress=lambda _: None,
+    )
+    assert next_result.fidelity == "gleich"
+    assert reviews == [(1, (1,))]
+
+    rejected = tmp_path / "rejected"
+    rejected.mkdir()
+    rejected_source_path = tmp_path / "different-source.pdf"
+    rejected_source_path.write_bytes(sample.read_bytes())
+    rejected_source, _ = PdfSource.open(rejected_source_path)
+    with pytest.raises(InvoiceError, match="Text unterscheidet sich.*nicht freigegeben"):
+        export(
+            rejected_source, draft, rejected, validator, tools=tools, xml_only=False,
+            work_directory=tmp_path, check_cancel=lambda: None, progress=lambda _: None,
+            review=lambda *_: VisualReviewResult(False),
+        )
+    assert not list(rejected.glob("*.zugferd.pdf"))
+    assert ignored_text_pages(rejected_source.path, rejected_source.digest, tmp_path) == ()
 
 
 def test_fidelity_image_tolerance_is_bounded():
@@ -108,7 +185,20 @@ def test_fidelity_tolerates_one_level_background_rounding_when_text_matches(tmp_
         pdf.setFillColorRGB(0, 0, 0)
         pdf.drawString(20, 200, "Synthetic invoice")
         pdf.save()
-    assert _compare(original, adjusted, lambda: None) == ("Bildtoleranz", 1)
+    assert _compare(original, adjusted, lambda: None) == PdfComparison("Bildtoleranz", 1)
+
+
+@pytest.mark.parametrize(("offset", "verdict"), [(0.5, "Bildtoleranz"), (3, "abweichend")])
+def test_fidelity_distinguishes_rendering_jitter_from_layout_shift(tmp_path, offset, verdict):
+    original, adjusted = (tmp_path / name for name in ("original.pdf", "adjusted.pdf"))
+    for path, shift in ((original, 0), (adjusted, offset)):
+        pdf = canvas.Canvas(str(path), pagesize=(600, 800))
+        pdf.setFont("Helvetica", 12)
+        pdf.drawString(40 + shift, 740, "Invoice SYN-001")
+        pdf.drawString(180 - shift, 700, "Synthetic invoice example")
+        pdf.save()
+
+    assert _compare(original, adjusted, lambda: None) == PdfComparison(verdict, 1)
 
 
 def test_fidelity_detects_graphical_changes_even_when_text_matches(tmp_path):
@@ -119,7 +209,43 @@ def test_fidelity_detects_graphical_changes_even_when_text_matches(tmp_path):
         if rectangle:
             pdf.rect(40, 650, 50, 20, fill=1)
         pdf.save()
-    assert _compare(original, changed, lambda: None) == ("abweichend", 1)
+    assert _compare(original, changed, lambda: None) == PdfComparison("abweichend", 1)
+
+
+def test_fidelity_does_not_treat_a_thicker_graphical_mark_as_edge_jitter():
+    original = Image.new("RGB", (100, 100), "white")
+    adjusted = original.copy()
+    original.paste((0, 0, 0), (49, 25, 51, 75))
+    adjusted.paste((0, 0, 0), (47, 25, 53, 75))
+
+    assert _compare_images(original, adjusted) == "abweichend"
+
+
+@pytest.mark.norm
+def test_pdfa_conversion_preserves_a_scanned_page(tmp_path):
+    tools = PdfTools.discover(RUNTIME)
+    scan = Image.new("RGB", (800, 1100), "white")
+    draw = ImageDraw.Draw(scan)
+    draw.rectangle((30, 30, 770, 1070), outline="black", width=4)
+    for y in range(90, 1050, 90):
+        draw.line((50, y, 750, y), fill=(40, 70, 110), width=2)
+    jpeg = tmp_path / "synthetic-scan.jpg"
+    scan.save(jpeg, "JPEG", quality=85)
+
+    original = tmp_path / "synthetic-multipage.pdf"
+    document = canvas.Canvas(str(original), pagesize=(595, 842))
+    for page_number in range(12):
+        if page_number == 10:
+            document.drawImage(str(jpeg), 25, 20, width=545, height=770)
+        document.showPage()
+    document.save()
+
+    converted = _convert(original, tools)
+    comparison = _compare(original, converted, lambda: None)
+
+    assert pdfa_valid(converted, tools)
+    assert comparison.pages == 12
+    assert comparison.verdict in {"gleich", "Bildtoleranz"}
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
@@ -363,10 +489,11 @@ def test_verified_hybrid_and_cii(draft, sample, tmp_path):
                       choose_name=lambda _: "alternate.cii.xml", **options)
     assert cii_copy.path.read_bytes() == cii.path.read_bytes()
 
-    def synthetic_visual_check(before, after, count):
+    def synthetic_visual_check(before, after, count, text_mismatch):
+        assert not text_mismatch
         assert count == len(PdfReader(before).pages) == len(PdfReader(after).pages) == 1
         assert PdfReader(before).pages[0].extract_text().split() == PdfReader(after).pages[0].extract_text().split()
-        return True
+        return VisualReviewResult(True)
 
     hybrid = export(source, draft, tmp_path, validator, xml_only=False,
                     review=synthetic_visual_check, **options)
@@ -393,7 +520,11 @@ def test_failed_gates_publish_nothing(draft, sample, tmp_path, monkeypatch):
     validator = XmlValidator(RUNTIME)
     with pytest.raises(InvoiceError, match="Ghostscript"):
         export(source, draft, tmp_path, validator, tools=PdfTools(tools.java, tools.verapdf), **options)
-    monkeypatch.setattr("e_rechnung.pdf._compare", lambda *_: ("abweichend", 1))
+    monkeypatch.setattr("e_rechnung.pdf._compare", lambda *_: PdfComparison("Textabweichung", 1, (1,)))
+    with pytest.raises(InvoiceError, match="Text unterscheidet sich"):
+        export(source, draft, tmp_path, validator, tools=tools, review=None, **options)
+    monkeypatch.setattr("e_rechnung.pdf._compare", lambda *_: PdfComparison("abweichend", 1))
     with pytest.raises(InvoiceError, match="Bild abweichend"):
-        export(source, draft, tmp_path, validator, tools=tools, review=lambda *_: False, **options)
+        export(source, draft, tmp_path, validator, tools=tools,
+               review=lambda *_: VisualReviewResult(False), **options)
     assert not list(tmp_path.glob("*.zugferd.pdf")) and not list(tmp_path.glob(".e-rechnung-*"))

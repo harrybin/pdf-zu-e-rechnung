@@ -39,7 +39,10 @@ from .invoice import (
 from .mappings import (
     Mapping, RuleStore, import_bundle, import_mapping, mapping_bundle, mapping_bytes, parse_mapping,
 )
-from .pdf import PdfTools, app_directory, export, local_directory, preview_pair, publish, recover_work
+from .pdf import (
+    PdfTools, VisualReviewResult, app_directory, clear_ignored_text_pages, export, ignored_text_pages,
+    local_directory, preview_pair, publish, recover_work,
+)
 from .preview import PdfPreview
 from .runtime import runtime as _runtime
 from .runtime import set_windows_app_id as _set_windows_app_id
@@ -307,6 +310,7 @@ class Desktop:
             target.drop_target_register(DND_FILES)
             target.dnd_bind("<<Drop>>", self._drop_pdfs)
         self.batch.bind("<<TreeviewSelect>>", lambda _: self._show_document())
+        self.batch.bind("<Button-3>", self._fidelity_context_menu)
         info_box = ttk.Frame(left, style="Surface.TFrame")
         info_box.pack(fill=tk.X, padx=14, pady=(0, 8))
         info_header = ttk.Frame(info_box, style="Surface.TFrame")
@@ -808,6 +812,43 @@ class Desktop:
             self.batch.focus(item)
             self.batch.see(item)
         self._update_workflow()
+
+    def _fidelity_context_menu(self, event) -> None:
+        row = self.batch.identify_row(event.y)
+        if not row or not row.isdigit():
+            return
+        index = int(row)
+        if not 0 <= index < len(self.documents):
+            return
+        source = self.documents[index].source
+        if source is None:
+            return
+        try:
+            pages = ignored_text_pages(source.path, source.digest, self.work)
+        except InvoiceError as exc:
+            messagebox.showerror("Vergleichseinstellungen", str(exc), parent=self.root)
+            return
+        if not pages:
+            return
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(
+            label=f"Textvergleichsausnahmen zurücksetzen (Seiten {', '.join(map(str, pages))})",
+            command=lambda: self._clear_fidelity_exclusions(source.path, source.digest),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _clear_fidelity_exclusions(self, path: Path, digest: str) -> None:
+        try:
+            clear_ignored_text_pages(path, digest, self.work)
+            messagebox.showinfo(
+                "Vergleichseinstellungen", "Seitenvergleich prüft für dieses PDF wieder alle Texte.",
+                parent=self.root,
+            )
+        except InvoiceError as exc:
+            messagebox.showerror("Vergleichseinstellungen", str(exc), parent=self.root)
 
     @staticmethod
     def _batch_row(document: Document) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -2339,9 +2380,11 @@ class Desktop:
         else:
             messagebox.showinfo("Export abgeschlossen", summary, parent=self.root)
 
-    def _visual_review(self, before: Path, after: Path, pages: int) -> bool:
-        answer: Queue[bool] = Queue()
-        self.jobs.put(lambda: self._visual_dialog(before, after, pages, answer))
+    def _visual_review(
+        self, before: Path, after: Path, pages: int, text_mismatch_pages: tuple[int, ...],
+    ) -> VisualReviewResult:
+        answer: Queue[VisualReviewResult] = Queue()
+        self.jobs.put(lambda: self._visual_dialog(before, after, pages, answer, text_mismatch_pages))
         while True:
             try:
                 decision = answer.get(timeout=.2)
@@ -2352,20 +2395,49 @@ class Desktop:
         check_canceled(self.cancel)
         return decision
 
-    def _visual_dialog(self, before: Path, after: Path, pages: int, answer: Queue[bool]) -> None:
+    def _visual_dialog(
+        self, before: Path, after: Path, pages: int, answer: Queue[VisualReviewResult],
+        text_mismatch_pages: tuple[int, ...],
+    ) -> None:
         try:
-            self._visual_window(before, after, pages, answer)
+            self._visual_window(before, after, pages, answer, text_mismatch_pages)
         except Exception as exc:
             logger.error("document_error stage=visual type=%s", type(exc).__name__)
-            answer.put(False)
+            answer.put(VisualReviewResult(False))
 
-    def _visual_window(self, before: Path, after: Path, pages: int, answer: Queue[bool]) -> None:
+    def _visual_window(
+        self, before: Path, after: Path, pages: int, answer: Queue[VisualReviewResult],
+        text_mismatch_pages: tuple[int, ...],
+    ) -> None:
         if self.cancel.is_set():
-            answer.put(False)
+            answer.put(VisualReviewResult(False))
             return
         window = tk.Toplevel(self.root)
         window.title("Visueller Abgleich – Original (links) / Ausgabedatei (rechts)")
         window.geometry("1140x820")
+        text_exclusion_list = None
+        if text_mismatch_pages:
+            ttk.Label(
+                window,
+                text=("Der automatische Textvergleich hat auf den aufgeführten Seiten Abweichungen erkannt. "
+                      "Prüfen Sie alle Seiten sorgfältig. Optional können Sie einzelne Textvergleiche "
+                      "für dieses PDF künftig auslassen; der Bildvergleich bleibt aktiv."),
+                wraplength=1100,
+            ).pack(fill=tk.X, padx=8, pady=6)
+            choices = ttk.Frame(window)
+            choices.pack(fill=tk.X, padx=8, pady=4)
+            text_exclusion_list = tk.Listbox(
+                choices, selectmode=tk.MULTIPLE, height=min(len(text_mismatch_pages), 4),
+                exportselection=False,
+            )
+            scrollbar = ttk.Scrollbar(choices, orient=tk.VERTICAL, command=text_exclusion_list.yview)
+            text_exclusion_list.configure(yscrollcommand=scrollbar.set)
+            for page in text_mismatch_pages:
+                text_exclusion_list.insert(
+                    tk.END, f"Textvergleich für Seite {page} dieses PDFs künftig auslassen"
+                )
+            text_exclusion_list.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         bar = ttk.Frame(window)
         bar.pack(fill=tk.X)
         canvas = tk.Canvas(window)
@@ -2391,7 +2463,10 @@ class Desktop:
                 return
             if not closed:
                 closed = True
-                answer.put(value)
+                ignored_pages = tuple(
+                    text_mismatch_pages[index] for index in text_exclusion_list.curselection()
+                ) if value and text_exclusion_list is not None else ()
+                answer.put(VisualReviewResult(value, ignored_pages))
                 window.destroy()
 
         def load_image(index: int) -> None:
