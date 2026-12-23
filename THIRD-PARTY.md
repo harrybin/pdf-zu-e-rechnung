@@ -196,6 +196,12 @@ after the replacement. Replacing it with the older Qt 6.10.0 build timed out; co
 that mixed-version combination was not established. These checks cover one unmodified
 alternative library only, not a recipient-modified build or other Qt components.
 
+A subsequent [Windows CI test](https://github.com/harrybin/pdf-zu-e-rechnung/actions/runs/51106484499/job/157815167243)
+rebuilt Qt Widgets from modified Qt 6.10.1 source, replaced the DLL in an isolated
+copy of the packaged app, and verified that its offscreen smoke test emitted the
+marker from the rebuilt library. This does not establish replacement of other Qt
+components.
+
 On the macOS ARM64 CI runner, the same smoke test passed after replacing Qt Widgets in
 an isolated copy of the app with a different official Qt 6.10.1 SDK build. A subsequent
 [CI test](https://github.com/harrybin/pdf-zu-e-rechnung/actions/runs/50633089830) also
